@@ -13,8 +13,10 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 use tracing::{info, warn};
-use zbus::zvariant::{OwnedFd, OwnedObjectPath, Type};
-use zbus::{connection, interface, message::Header, object_server::SignalEmitter};
+use zbus::{
+    OwnedFd, OwnedObjectPath, Type, connection, interface, message::Header,
+    object_server::SignalEmitter,
+};
 mod language;
 
 const BUS_NAME: &str = "org.freedesktop.impl.portal.desktop.aileron";
@@ -67,11 +69,11 @@ pub async fn run() -> Result<()> {
     info!("registering D-Bus portal backend");
 
     let state = Arc::new(PortalState::default());
-    let _conn = connection::Builder::session()?
-        .name(BUS_NAME)?
-        .serve_at(OBJECT_PATH, LanguagePortalBackend::new(state.clone()))?
-        .serve_at(OBJECT_PATH, SpokenLanguagePortalBackend::new(state.clone()))?
-        .serve_at(OBJECT_PATH, VisionPortalBackend::new(state))?
+    let _conn = connection::Builder::session()
+        .name(BUS_NAME)
+        .serve_at(OBJECT_PATH, LanguagePortalBackend::new(state.clone()))
+        .serve_at(OBJECT_PATH, SpokenLanguagePortalBackend::new(state.clone()))
+        .serve_at(OBJECT_PATH, VisionPortalBackend::new(state))
         .build()
         .await?;
 
@@ -1831,7 +1833,7 @@ async fn begin_request(
         );
     }
 
-    let added = match conn
+    let duplicate = match conn
         .object_server()
         .at(
             request_id,
@@ -1839,13 +1841,13 @@ async fn begin_request(
         )
         .await
     {
-        Ok(added) => added,
+        Ok(rejected) => rejected.is_some(),
         Err(e) => {
             finish_request_record(state, request_id);
             return Err(zbus::fdo::Error::Failed(e.to_string()));
         }
     };
-    if !added {
+    if duplicate {
         finish_request_record(state, request_id);
         return Err(zbus::fdo::Error::Failed(format!(
             "request object {request_id} already exists"
@@ -2264,7 +2266,7 @@ async fn begin_session(
         );
     }
 
-    let added = match conn
+    let duplicate = match conn
         .object_server()
         .at(
             session_handle,
@@ -2272,14 +2274,14 @@ async fn begin_session(
         )
         .await
     {
-        Ok(added) => added,
+        Ok(rejected) => rejected.is_some(),
         Err(e) => {
             finish_session_record(state, session_handle);
             end_daemon_session_async(daemon_session_id);
             return Err(zbus::fdo::Error::Failed(e.to_string()));
         }
     };
-    if !added {
+    if duplicate {
         finish_session_record(state, session_handle);
         end_daemon_session_async(daemon_session_id);
         return Err(zbus::fdo::Error::Failed(format!(

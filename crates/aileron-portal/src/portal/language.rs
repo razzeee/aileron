@@ -2,11 +2,14 @@ use super::*;
 use aileron_varlink::aileron_Inference::{
     GenerationEvent, GenerationOptions, VarlinkClientInterface,
 };
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
-pub(super) type Options = HashMap<String, OwnedValue>;
+pub(super) type Options = HashMap<String, OwnedVariant>;
 
-fn option<T: TryFrom<OwnedValue>>(options: &mut Options, key: &str) -> zbus::fdo::Result<Option<T>>
+fn option<T: TryFrom<OwnedVariant>>(
+    options: &mut Options,
+    key: &str,
+) -> zbus::fdo::Result<Option<T>>
 where
     T::Error: std::fmt::Display,
 {
@@ -39,8 +42,8 @@ fn parse_options(mut values: Options) -> zbus::fdo::Result<GenerationOptions> {
     Ok(options)
 }
 
-fn owned(value: impl Into<Value<'static>>) -> OwnedValue {
-    OwnedValue::try_from(value.into()).expect("generated metadata contains no file descriptors")
+fn owned(value: impl Into<Variant<'static>>) -> OwnedVariant {
+    OwnedVariant::try_from(value.into()).expect("generated metadata contains no file descriptors")
 }
 
 pub(super) struct Request {

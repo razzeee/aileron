@@ -1,8 +1,10 @@
 /// aileron-demo — sandboxed GTK4 article summarizer.
+mod blocking_portal;
 mod frontends;
 pub(crate) mod tool_demo;
 mod tts;
 
+use blocking_portal::BlockingProxy;
 use gtk4::prelude::*;
 use gtk4::{Button, DropDown, Label};
 use libadwaita::prelude::*;
@@ -22,7 +24,7 @@ use tts::{
     AudioFormat, CancellationToken, PcmFanout, PhraseSynthesizer, PwPlayback, WavSink,
     run_ordered_synthesis,
 };
-use zbus::zvariant::{Fd, OwnedFd, OwnedObjectPath, OwnedValue, Type, Value};
+use zbus::{Fd, OwnedFd, OwnedObjectPath, OwnedVariant, Type, Variant};
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -31,10 +33,10 @@ const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.SpokenLanguage";
 const VISION_IFACE: &str = "org.freedesktop.portal.Vision";
-static PORTAL_CONNECTION: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+static PORTAL_CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
 static USE_BACKGROUND_EXECUTION: AtomicBool = AtomicBool::new(false);
 
-type PortalOptions = HashMap<String, OwnedValue>;
+type PortalOptions = HashMap<String, OwnedVariant>;
 
 fn empty_options() -> PortalOptions {
     HashMap::new()
@@ -44,12 +46,12 @@ fn text_shorthand_json(text: &str) -> String {
     serde_json::json!([{ "type": "input_text", "text": text }]).to_string()
 }
 
-fn portal_connection() -> zbus::Result<zbus::blocking::Connection> {
+fn portal_connection() -> zbus::Result<zbus::Connection> {
     if let Some(conn) = PORTAL_CONNECTION.get() {
         return Ok(conn.clone());
     }
 
-    let conn = zbus::blocking::Connection::session()?;
+    let conn = zbus::block_on(zbus::Connection::session())?;
     if PORTAL_CONNECTION.set(conn.clone()).is_ok() {
         Ok(conn)
     } else {
@@ -60,8 +62,9 @@ fn portal_connection() -> zbus::Result<zbus::blocking::Connection> {
     }
 }
 
-fn string_option_value(value: &str) -> OwnedValue {
-    OwnedValue::try_from(Value::from(value.to_string())).expect("string options are valid values")
+fn string_option_value(value: &str) -> OwnedVariant {
+    OwnedVariant::try_from(Variant::from(value.to_string()))
+        .expect("string options are valid values")
 }
 
 fn selected_execution_mode() -> &'static str {
@@ -89,11 +92,12 @@ fn segment_options(points: Vec<VisionPointPromptDbus>) -> PortalOptions {
         .collect::<Vec<_>>();
     options.insert(
         "point_prompts".to_string(),
-        OwnedValue::try_from(Value::from(point_prompts)).expect("point prompts are valid values"),
+        OwnedVariant::try_from(Variant::from(point_prompts))
+            .expect("point prompts are valid values"),
     );
     options.insert(
         "box_prompts".to_string(),
-        OwnedValue::try_from(Value::from(Vec::<(f64, f64, f64, f64)>::new()))
+        OwnedVariant::try_from(Variant::from(Vec::<(f64, f64, f64, f64)>::new()))
             .expect("box prompts are valid values"),
     );
     options
@@ -107,7 +111,7 @@ fn generation_options(
     let mut options = execution_options();
     options.insert(
         "maximum_response_tokens".to_string(),
-        OwnedValue::from(maximum_response_tokens),
+        OwnedVariant::from(maximum_response_tokens),
     );
     options.insert(
         "source_language_hint".to_string(),
@@ -130,7 +134,7 @@ fn speech_options(source_language_hint: &str) -> PortalOptions {
 }
 
 fn create_public_session(
-    proxy: &zbus::blocking::Proxy<'_>,
+    proxy: &BlockingProxy<'_>,
     use_case: &str,
     instructions: &str,
 ) -> anyhow::Result<OwnedObjectPath> {
@@ -139,8 +143,8 @@ fn create_public_session(
 }
 
 fn create_public_session_on_connection(
-    proxy: &zbus::blocking::Proxy<'_>,
-    conn: &zbus::blocking::Connection,
+    proxy: &BlockingProxy<'_>,
+    conn: &zbus::Connection,
     use_case: &str,
     instructions: &str,
 ) -> anyhow::Result<OwnedObjectPath> {
@@ -151,8 +155,7 @@ fn create_public_session_on_connection(
     let handle_token = format!("create_{token_suffix}");
     let session_handle_token = format!("session_{token_suffix}");
     let request_path = portal_request_path(conn, &handle_token)?;
-    let request_proxy =
-        zbus::blocking::Proxy::new(conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
+    let request_proxy = BlockingProxy::new(conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
     let mut response_iter = request_proxy.receive_signal("Response")?;
     let mut options = empty_options();
     options.insert(
@@ -181,7 +184,7 @@ fn create_public_session_on_connection(
     Ok(session_handle)
 }
 
-fn portal_request_path(conn: &zbus::blocking::Connection, token: &str) -> anyhow::Result<String> {
+fn portal_request_path(conn: &zbus::Connection, token: &str) -> anyhow::Result<String> {
     let unique = conn
         .unique_name()
         .ok_or_else(|| anyhow::anyhow!("portal connection has no unique bus name"))?
@@ -193,24 +196,23 @@ fn portal_request_path(conn: &zbus::blocking::Connection, token: &str) -> anyhow
 
 fn wait_request_response(
     request_handle: &OwnedObjectPath,
-) -> anyhow::Result<HashMap<String, OwnedValue>> {
+) -> anyhow::Result<HashMap<String, OwnedVariant>> {
     let conn = portal_connection()?;
-    let proxy =
-        zbus::blocking::Proxy::new(&conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
     let mut response_iter = proxy.receive_signal("Response")?;
     wait_request_response_from_iter(&mut response_iter)
 }
 
 fn wait_request_response_from_iter<I>(
     response_iter: &mut I,
-) -> anyhow::Result<HashMap<String, OwnedValue>>
+) -> anyhow::Result<HashMap<String, OwnedVariant>>
 where
     I: Iterator<Item = zbus::Message>,
 {
     let msg = response_iter
         .next()
         .ok_or_else(|| anyhow::anyhow!("request closed without a Response signal"))?;
-    let (response, results): (u32, HashMap<String, OwnedValue>) = msg.body().deserialize()?;
+    let (response, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize()?;
 
     if response != 0 {
         let message = results
@@ -233,11 +235,10 @@ fn close_public_session(session_handle: &OwnedObjectPath) -> zbus::Result<()> {
 }
 
 fn close_public_session_on_connection(
-    conn: &zbus::blocking::Connection,
+    conn: &zbus::Connection,
     session_handle: &OwnedObjectPath,
 ) -> zbus::Result<()> {
-    let proxy =
-        zbus::blocking::Proxy::new(conn, PORTAL_BUS, session_handle.as_str(), SESSION_IFACE)?;
+    let proxy = BlockingProxy::new(conn, PORTAL_BUS, session_handle.as_str(), SESSION_IFACE)?;
     proxy.call("Close", &())
 }
 
@@ -247,11 +248,10 @@ fn close_public_request(request_handle: &OwnedObjectPath) -> zbus::Result<()> {
 }
 
 fn close_public_request_on_connection(
-    conn: &zbus::blocking::Connection,
+    conn: &zbus::Connection,
     request_handle: &OwnedObjectPath,
 ) -> zbus::Result<()> {
-    let proxy =
-        zbus::blocking::Proxy::new(conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
+    let proxy = BlockingProxy::new(conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
     proxy.call("Close", &())
 }
 
@@ -631,14 +631,14 @@ struct CancelOnDrop {
 }
 
 struct PortalOperationGuard {
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
     request: OwnedObjectPath,
     session: OwnedObjectPath,
     armed: bool,
 }
 
 struct ConnectionCloseGuard {
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
     armed: bool,
 }
 
@@ -651,7 +651,7 @@ impl ConnectionCloseGuard {
 impl Drop for ConnectionCloseGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.connection.clone().close();
+            let _ = zbus::block_on(self.connection.clone().close());
         }
     }
 }
@@ -1171,9 +1171,8 @@ fn summarize_streaming(
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
 
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -1392,16 +1391,15 @@ fn send_phrase(
 }
 
 struct PortalPhraseSynthesizer {
-    connection: zbus::blocking::Connection,
+    connection: zbus::Connection,
     session_handle: OwnedObjectPath,
     active_request: Arc<Mutex<Option<OwnedObjectPath>>>,
 }
 
 impl PortalPhraseSynthesizer {
     fn new() -> anyhow::Result<Self> {
-        let conn = zbus::blocking::Connection::session()?;
-        let proxy =
-            zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+        let conn = zbus::block_on(zbus::Connection::session())?;
+        let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
         let session_handle = create_public_session_on_connection(
             &proxy,
             &conn,
@@ -1425,14 +1423,9 @@ impl PhraseSynthesizer for PortalPhraseSynthesizer {
     ) -> anyhow::Result<()> {
         let call_conn = self.connection.clone();
         let signal_conn = call_conn.clone();
-        let proxy =
-            zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let signal_proxy = zbus::blocking::Proxy::new(
-            &signal_conn,
-            PORTAL_BUS,
-            PORTAL_PATH,
-            SPOKEN_LANGUAGE_IFACE,
-        )?;
+        let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+        let signal_proxy =
+            BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
         let mut audio_iter = signal_proxy.receive_signal("AudioReceived")?;
         let expected_session = self.session_handle.clone();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
@@ -1482,12 +1475,8 @@ impl PhraseSynthesizer for PortalPhraseSynthesizer {
             .as_nanos();
         let handle_token = format!("synthesize_{token_suffix}");
         let request_path = portal_request_path(&call_conn, &handle_token)?;
-        let request_proxy = zbus::blocking::Proxy::new(
-            &call_conn,
-            PORTAL_BUS,
-            request_path.as_str(),
-            REQUEST_IFACE,
-        )?;
+        let request_proxy =
+            BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
         let mut response_iter = request_proxy.receive_signal("Response")?;
         options.insert("handle_token".into(), string_option_value(&handle_token));
         let request_handle: OwnedObjectPath =
@@ -1572,7 +1561,7 @@ impl Drop for PortalPhraseSynthesizer {
     fn drop(&mut self) {
         let _ = self.cancel();
         let _ = close_public_session_on_connection(&self.connection, &self.session_handle);
-        let _ = self.connection.clone().close();
+        let _ = zbus::block_on(self.connection.clone().close());
     }
 }
 
@@ -1594,9 +1583,8 @@ fn stream_language_text(
 ) -> anyhow::Result<String> {
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let mut token_iter = sig_proxy.receive_signal("TokenReceived")?;
     let token_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -1810,9 +1798,8 @@ fn stream_guided_call(
     } = request;
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let signal_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let signal_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let mut signal_iter = signal_proxy.receive_all_signals()?;
     let signal_session_handle = session_handle.clone();
     let (event_tx, event_rx) = std::sync::mpsc::channel::<anyhow::Result<GuidedStreamEvent>>();
@@ -1939,9 +1926,8 @@ fn stream_guided_call(
 fn stream_embedding(session_handle: &OwnedObjectPath, text: &str) -> anyhow::Result<Vec<f64>> {
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let mut embedding_iter = sig_proxy.receive_signal("EmbeddingReceived")?;
     let embedding_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -2022,9 +2008,8 @@ fn stream_vision_text(
     let image_fd = Fd::from(&image_file);
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
     let mut text_iter = sig_proxy.receive_signal("VisionTextReceived")?;
     let text_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -2115,9 +2100,8 @@ fn stream_vision_detections(
     let image_fd = Fd::from(&image_file);
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
     let mut detection_iter = sig_proxy.receive_signal("VisionDetectionsReceived")?;
     let detection_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -2199,9 +2183,8 @@ fn stream_vision_masks(
     let image_fd = Fd::from(&image_file);
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
     let mut mask_iter = sig_proxy.receive_signal("VisionMasksReceived")?;
     let mask_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -2286,9 +2269,8 @@ fn stream_vision_depth(
     let image_fd = Fd::from(&image_file);
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy = zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
     let mut depth_iter = sig_proxy.receive_signal("VisionDepthReceived")?;
     let token_suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -2297,7 +2279,7 @@ fn stream_vision_depth(
     let handle_token = format!("depth_{token_suffix}");
     let request_path = portal_request_path(&call_conn, &handle_token)?;
     let request_proxy =
-        zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
+        BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
     let mut response_iter = request_proxy.receive_signal("Response")?;
     let depth_session_handle = session_handle.clone();
     let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
@@ -2387,7 +2369,7 @@ enum VisionDepthStreamEvent {
 
 fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -2442,7 +2424,7 @@ fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow:
 
 fn classify_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -2506,7 +2488,7 @@ fn respond_text_task(
     tx: std::sync::mpsc::Sender<DemoEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
     let session_handle = create_public_session(&proxy, mode.use_case(), mode.instructions())?;
@@ -2544,7 +2526,7 @@ fn guided_chat_turn(
     tx: std::sync::mpsc::Sender<ChatEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let used_existing_session = existing_session.is_some();
 
     let create_session = || -> anyhow::Result<OwnedObjectPath> {
@@ -2773,10 +2755,9 @@ fn transcribe_recording(
 
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy =
-        zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
     let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+        BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
 
     tx.send(SpeechEvent::Phase(SpeechPhase::CreatingSession))?;
     let session_handle = create_public_session(&proxy, use_case, speech_instructions(use_case))?;
@@ -2812,10 +2793,9 @@ fn live_transcribe_recording(
     let source_language_hint = source_language_hint.to_string();
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
-    let proxy =
-        zbus::blocking::Proxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
     let sig_proxy =
-        zbus::blocking::Proxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
+        BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
 
     tx.send(SpeechEvent::Phase(SpeechPhase::CreatingSession))?;
     let session_handle = create_public_session(&proxy, use_case, speech_instructions(use_case))?;
@@ -2878,8 +2858,8 @@ fn live_transcribe_recording(
 }
 
 fn stream_speech_audio(
-    proxy: &zbus::blocking::Proxy<'_>,
-    sig_proxy: &zbus::blocking::Proxy<'_>,
+    proxy: &BlockingProxy<'_>,
+    sig_proxy: &BlockingProxy<'_>,
     session_handle: &OwnedObjectPath,
     audio: &[u8],
     source_language_hint: &str,
@@ -2995,7 +2975,7 @@ fn describe_image(
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
 
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -3026,7 +3006,7 @@ fn ocr_image(
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
 
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -3057,7 +3037,7 @@ fn detect_image(
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
 
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -3083,7 +3063,7 @@ fn segment_image(
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
 
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -3108,7 +3088,7 @@ fn depth_image(
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
 
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
     let session_handle = create_public_session(
@@ -3129,7 +3109,7 @@ fn depth_image(
 
 fn embed_text(text: &str, tx: std::sync::mpsc::Sender<EmbedEvent>) -> anyhow::Result<()> {
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(EmbedEvent::Phase(EmbedPhase::CreatingSession))?;
     let session_handle = create_public_session(
