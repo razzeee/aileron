@@ -20,7 +20,7 @@ glib     = { workspace = true }
 gio      = { workspace = true }
 relm4    = { workspace = true }
 reqwest  = { workspace = true }
-zbus     = { workspace = true }
+zbus     = { workspace = true, features = ["tokio-multithread"] }
 serde    = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }

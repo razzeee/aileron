@@ -1,3 +1,4 @@
+use super::blocking_portal::BlockingProxy;
 use super::{
     LANGUAGE_IFACE, PORTAL_BUS, PORTAL_PATH, ToolDefinitionDbus, ToolResultDbus,
     close_public_session, create_public_session, generation_options, portal_connection,
@@ -8,7 +9,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use zbus::zvariant::OwnedObjectPath;
+use zbus::OwnedObjectPath;
 
 const STORAGE_SCAN_BUDGET: Duration = Duration::from_secs(5);
 const STORAGE_SCAN_ENTRY_LIMIT: usize = 50_000;
@@ -234,7 +235,7 @@ fn run_character_tool_demo(
     ))?;
 
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let session_handle = create_public_session(
         &proxy,
         "language.analyze",
@@ -399,7 +400,7 @@ fn run_linux_diagnostics_tool_demo(
     ))?;
 
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let session_handle = create_public_session(
         &proxy,
         "language.analyze",
@@ -539,7 +540,7 @@ fn run_storage_cleanup_demo(
     ))?;
 
     let conn = portal_connection()?;
-    let proxy = zbus::blocking::Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let session_handle = create_public_session(
         &proxy,
         "language.analyze",

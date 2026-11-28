@@ -9,8 +9,9 @@ use gtk4::{
     Box, Button, CheckButton, DropDown, Label, Orientation, ScrolledWindow, SpinButton, StringList,
     StringObject, TextBuffer, TextView,
 };
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, mpsc};
-use zbus::zvariant::{OwnedFd, OwnedObjectPath};
+use zbus::{OwnedFd, OwnedObjectPath};
 
 #[derive(Default)]
 struct State {
@@ -51,7 +52,7 @@ fn request_options(
 
 async fn connection() -> anyhow::Result<zbus::Connection> {
     // Keep the shared bus identity without running a blocking API on an async worker.
-    Ok(relm4::spawn_blocking(|| portal_connection().map(|conn| conn.into_inner())).await??)
+    Ok(relm4::spawn_blocking(portal_connection).await??)
 }
 
 async fn close_path(path: Option<OwnedObjectPath>, interface: &'static str) {
@@ -226,10 +227,11 @@ async fn generate(
     }
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(PORTAL_BUS)?
-        .path_namespace(PORTAL_PATH)?
-        .build();
-    let mut messages = zbus::MessageStream::for_match_rule(rule, &connection, Some(1024)).await?;
+        .sender(PORTAL_BUS)
+        .path_namespace(PORTAL_PATH)
+        .build()?;
+    let mut messages =
+        zbus::MessageStream::for_match_rule(rule, &connection, NonZeroUsize::new(1024)).await?;
     let returned: OwnedObjectPath = proxy
         .call(
             "StreamResponse",
