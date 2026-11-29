@@ -251,7 +251,7 @@ def main():
 
             denied = create_session(bus, "denied")
             assert denied is not None and denied.response == 2, denied
-            assert "PermissionDenied" in str(denied.results), denied
+            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             print(
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
@@ -469,7 +469,7 @@ def main():
             assert persisted[f"{app_id}/{use_case}"]["allowed"] is False
             denied = create_session(bus, "revoked_permission")
             assert denied is not None and denied.response == 2, denied
-            assert "PermissionDenied" in str(denied.results), denied
+            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
 
             # A new grant must not restore sessions invalidated by revocation.
             management(
