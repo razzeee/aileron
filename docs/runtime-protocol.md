@@ -17,7 +17,7 @@ The daemon starts containers with stdin, stdout, and stderr attached. A runtime 
 
 ### Generation latency
 
-Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference_dispatched|generation_pass|generation_finished'` to inspect a request. Match records by `session_id`; individual generation passes and their final summary also share a `request_id`.
+Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference_dispatched|generation_pass|generation_finished'` to inspect generation latency. Match all four events by `request_id`, even when requests overlap in the same session.
 
 - `resolve_ms` covers session and profile resolution. After resolution, `before_execution_ms` includes `prepare_ms` (getting or starting the runtime) and `lock_wait_ms` (waiting to use it). The existing `runtime_ready` event times cold starts.
 - `generation_pass` reports llama-server's prompt evaluation and token decoding times and token counts. `first_reasoning_ms`, `last_reasoning_ms`, and `first_content_ms` are offsets from the start of that server call. A tool request can have separate selection and answer passes. Missing fields mean the runtime didn't report the measurement or that kind of output wasn't produced.
