@@ -13,7 +13,7 @@ Linux has no equivalent to Apple's `FoundationModels` API. Two concrete blockers
 1. Existing solutions (e.g. ramalama) expose inference over localhost REST, which leaks into the Flatpak network namespace — every sandboxed app on the system can reach it.
 2. There is no programmatic API for model and runtime management; tooling requires `exec + parse stdout`.
 
-Aileron solves both. All IPC is over a Varlink Unix socket. Flatpak sandboxes cannot reach the socket directly; they go through the portal.
+Aileron solves both. The host-side inference API uses a Varlink Unix socket. Flatpak sandboxes cannot reach the socket directly; they go through the portal.
 
 ## Architecture
 
@@ -23,10 +23,6 @@ Aileron solves both. All IPC is over a Varlink Unix socket. Flatpak sandboxes ca
 │  aileron-demo  ──── D-Bus ────────────► │──► org.freedesktop.portal.{Language,SpokenLanguage,Vision}
 └─────────────────────────────────────────┘             │
                                                         │ xdg-desktop-portal frontend
-                                                        │ D-Bus
-                                                 org.freedesktop.impl.portal.{Language,SpokenLanguage,Vision}
-                                                        │
-                                                 aileron-portal backend
                                                         │ Varlink (Unix socket)
                                                  aileron-daemon
                                                         │ stdin/stdout (hardened crun OCI bundle)
@@ -52,7 +48,6 @@ Further reading:
 | Crate | Type | Description |
 |---|---|---|
 | `aileron-daemon` | binary | systemd user service; Varlink socket; container and inference management |
-| `aileron-portal` | binary | xdg-desktop-portal implementation backend; bridges D-Bus ↔ Varlink |
 | `aileron` | binary | GTK4/libadwaita management UI |
 | `aileron-demo` | binary | Sandboxed GTK4 article summarizer; end-to-end demo app |
 | `aileron-varlink` | library | Varlink IDL files and generated bindings |
@@ -99,10 +94,10 @@ sudo apt install skopeo crun   # Debian/Ubuntu
 cargo build --workspace --release
 ```
 
-### Build only the daemon and portal (no GTK required)
+### Build only the daemon (no GTK required)
 
 ```sh
-cargo build -p aileron-daemon -p aileron-portal --release
+cargo build -p aileron-daemon --release
 ```
 
 ## Installation
@@ -119,10 +114,7 @@ systemctl --user enable --now aileron-daemon
 
 The daemon listens on `$XDG_RUNTIME_DIR/aileron.socket`.
 
-The checked-in systemd and D-Bus service files are distro-oriented and start
-`/usr/bin/aileron-daemon` or `/usr/bin/aileron-portal`. If you install binaries
-under `~/.local/bin` for development, adjust `ExecStart=` and `Exec=` in your
-copied user service files before enabling them.
+The packaged user service starts `/usr/bin/aileron-daemon`. Adjust `ExecStart=` if you install the development binary elsewhere.
 
 **Daemon flags:**
 
@@ -134,38 +126,9 @@ copied user service files before enabling them.
 | `--container-memory` | `AILERON_CONTAINER_MEMORY` | `8g` | OCI memory limit for each runtime |
 | `--oci-store` | `AILERON_OCI_STORE` | `$XDG_DATA_HOME/aileron/oci` | Local OCI runtime store |
 
-### Portal backend
-
-```sh
-install -Dm755 target/release/aileron-portal ~/.local/bin/aileron-portal
-
-# systemd user service
-install -Dm644 systemd/aileron-portal.service \
-    ~/.config/systemd/user/aileron-portal.service
-
-# xdg-desktop-portal descriptor (tells the portal frontend which interfaces
-# this backend implements)
-install -Dm644 portal/aileron.portal \
-    ~/.local/share/xdg-desktop-portal/portals/aileron.portal
-
-# xdg-desktop-portal backend preference (selects Aileron for these interfaces)
-install -Dm644 portal/aileron-portals.conf \
-    ~/.config/xdg-desktop-portal/portals.conf
-
-# D-Bus session service activation file
-install -Dm644 \
-    portal/org.freedesktop.impl.portal.desktop.aileron.service \
-    ~/.local/share/dbus-1/services/org.freedesktop.impl.portal.desktop.aileron.service
-
-systemctl --user daemon-reload
-systemctl --user enable --now aileron-portal
-```
-
-System packages should keep the `/usr/bin` service paths, install the portal descriptor under `/usr/share/xdg-desktop-portal/portals/`, a desktop/vendor `portals.conf` entry under `/usr/share/xdg-desktop-portal/`, and the D-Bus activation file under `/usr/share/dbus-1/services/`; the commands above are for a per-user development install.
-
 ### Public portal frontend prototype
 
-The public `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, and `org.freedesktop.portal.Vision` APIs require the patched `xdg-desktop-portal` frontend in this repository. A stock system `xdg-desktop-portal` does not expose these public interfaces yet. Sandboxed apps and the demo should call the public frontend interfaces; the frontend derives the app identity and forwards to the Aileron implementation backend.
+The public `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, and `org.freedesktop.portal.Vision` APIs require the patched `xdg-desktop-portal` frontend in this repository. A stock system `xdg-desktop-portal` does not expose these public interfaces yet. Sandboxed apps and the demo should call the public frontend interfaces; the frontend derives the app identity and connects directly to the daemon over Varlink.
 
 ```sh
 git submodule update --init xdg-desktop-portal
@@ -422,7 +385,7 @@ method CancelActiveRequest(session_id: string) -> ()
 method EndSession(session_id: string) -> ()
 ```
 
-`CreateSession` returns the backend session id and selected profile id; the portal frontend exposes only an opaque public session handle to apps. Missing app permissions fail with `PermissionPromptRequired` so the portal backend can prompt once and persist the decision; explicit denials fail with `PermissionDenied` and are not re-prompted. `instructions` are stored on the session and forwarded to text containers as the container `system` prompt. `StreamTranscribe` reads raw 16 kHz mono f32le PCM from `audio_path` and streams a verbatim transcript for `speech.transcribe` sessions or an English translation for `speech.translate` sessions. `StreamSynthesize` accepts one non-empty phrase on a `speech.synthesize` session and streams base64 `s16le` PCM chunks with stable metadata. `CancelActiveRequest` is the implementation portal's request-close bridge: it terminates active container work for the session without ending that session. Vision methods read PNG or JPEG bytes from `image_path` and pass non-empty per-image `instructions` to the container as the request `prompt`. `StreamEmbed` streams one embedding vector event for `text` with `embedding_pipeline_id`; apps should persist it with stored vectors and only compare vectors whose pipeline ids match. Detection and mask coordinates are normalized `0.0..1.0` rectangles relative to image dimensions; segmentation uses point and box prompts for geometric object selection.
+`CreateSession` returns the backend session id and selected profile id; the portal frontend exposes only an opaque public session handle to apps. Missing app permissions fail with `PermissionPromptRequired` so the frontend can prompt once and persist the decision; explicit denials fail with `PermissionDenied` and are not re-prompted. `instructions` are stored on the session and forwarded to text containers as the container `system` prompt. `StreamTranscribe` reads raw 16 kHz mono f32le PCM from `audio_path` and streams a verbatim transcript for `speech.transcribe` sessions or an English translation for `speech.translate` sessions. `StreamSynthesize` accepts one non-empty phrase on a `speech.synthesize` session and streams base64 `s16le` PCM chunks with stable metadata. `CancelActiveRequest` is the daemon method used when a public request closes: it terminates active container work for the session without ending that session. Vision methods read PNG or JPEG bytes from `image_path` and pass non-empty per-image `instructions` to the container as the request `prompt`. `StreamEmbed` streams one embedding vector event for `text` with `embedding_pipeline_id`; apps should persist it with stored vectors and only compare vectors whose pipeline ids match. Detection and mask coordinates are normalized `0.0..1.0` rectangles relative to image dimensions; segmentation uses point and box prompts for geometric object selection.
 
 Token-generating option structs require `maximum_response_tokens` to be greater than zero and fit in `u32`; `temperature` must be finite and non-negative. `ResponseOptions.source_language_hint` and `target_language_hint` are optional strings for `language.translate`; pass empty strings when unspecified. The daemon forwards `maximum_response_tokens` to containers as `max_tokens` and folds translation hints into the session instructions for `language.translate`.
 
@@ -483,7 +446,7 @@ method KillSession(session_id: string) -> ()
 
 ## D-Bus portal interfaces
 
-`aileron-portal` is the xdg-desktop-portal implementation backend. It registers on the session bus as `org.freedesktop.impl.portal.desktop.aileron` at path `/org/freedesktop/portal/desktop` and serves three task-clustered implementation interfaces. In the upstream xdg-desktop-portal prototype, sandboxed apps call the public `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, and `org.freedesktop.portal.Vision` frontend interfaces; xdg-desktop-portal derives the app identity and forwards to this backend.
+The patched xdg-desktop-portal frontend serves all three public interfaces on `/org/freedesktop/portal/desktop`.
 
 The portal does not talk to containers directly. It translates D-Bus calls into `aileron.Inference` Varlink calls, and the daemon owns permissions, sessions, model assignments, and container stdio.
 
@@ -493,9 +456,9 @@ The portal does not talk to containers directly. It translates D-Bus calls into 
 | `org.freedesktop.portal.SpokenLanguage` | `speech.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamTranscribe`, `StreamSynthesize` |
 | `org.freedesktop.portal.Vision` | `vision.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamDescribe`, `StreamOcr`, `StreamDetect`, `StreamSegment`, `StreamDepth` |
 
-Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public frontend derives the app identity, returns request handles for operations that may prompt, load, or stream, and closes backend sessions when the app calls `Close` on the corresponding `org.freedesktop.portal.Session` object. The implementation backend receives the standard `handle: o` and `session_handle: o` object paths plus internal `app_id: s` strings and is only called by xdg-desktop-portal.
+Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public frontend derives the app identity, returns request handles for operations that may prompt, load, or stream, and closes backend sessions when the app calls `Close` on the corresponding `org.freedesktop.portal.Session` object.
 
-`GetUseCaseAvailability`, `CreateSession`, and `Prewarm` have the same public signatures on each interface. `CreateSession` takes a `parent_window` string so permission prompts can be associated with the triggering app window where the platform supports it. The public frontend and implementation backend both validate that the requested use-case token is one of the selected interface's supported tokens.
+`GetUseCaseAvailability`, `CreateSession`, and `Prewarm` have the same public signatures on each interface. `CreateSession` takes a `parent_window` string so permission prompts can be associated with the triggering app window where the platform supports it. The frontend validates that the requested use-case token is one of the selected interface's supported tokens.
 
 `handle_token` and `session_handle_token` are optional caller-chosen object-path tokens, not bearer credentials, authorization tokens, model IDs, or daemon session IDs. `handle_token` lets the caller predict the returned `org.freedesktop.portal.Request` path as `/org/freedesktop/portal/desktop/request/SENDER/TOKEN` and subscribe to `Response` before making a portal call; this is useful when the response or stream signals may arrive immediately. If the caller does not need to pre-subscribe, it can omit `handle_token` and use the request handle returned by the method. `session_handle_token` is only accepted by `CreateSession`; it lets the caller predict the `org.freedesktop.portal.Session` path that will be returned in the request response as `session_handle`. Use unique, hard-to-guess token strings, and still verify the object path returned by the portal because the frontend may append a suffix if the predicted path is already in use.
 
@@ -555,8 +518,6 @@ Audio and image payloads are passed to the public portal as readable, sealable m
 | `VisionMasksReceived` | `request_handle: o, session_handle: o, masks: a(sdddddsii), done: b` | Mask result during `StreamSegment` on `Vision` |
 | `VisionDepthReceived` | `request_handle: o, session_handle: o, depth: (iiadsdd), done: b` | Estimated meter depth map during `StreamDepth` on `Vision` |
 
-The implementation backend exposes the same task methods with implementation-oriented identifiers: `CreateSession` receives `handle: o`, `session_handle: o`, `app_id: s`, and `parent_window: s`; streaming methods receive `handle: o` and `session_handle: o`; and session close uses the shared `org.freedesktop.impl.portal.Session.Close` path. Public apps should not call the implementation interfaces directly.
-
 The current prototype returns portal/backend cancellations through the request `Response` signal with response code `1`, and stream failures with response code `2`, an `error` string, and when available an `error_name` string such as `aileron.Inference.RequestCancelled` or `aileron.Inference.InvalidInput`. Apps should still branch on availability `code` values before creating sessions.
 
 ## Portal-to-container API boundary
@@ -564,10 +525,9 @@ The current prototype returns portal/backend cancellations through the request `
 There is no direct portal-to-container transport. The complete inference API path is:
 
 1. Sandboxed app calls `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, or `org.freedesktop.portal.Vision` over session D-Bus.
-2. The patched `xdg-desktop-portal` frontend derives the app identity and forwards to `org.freedesktop.impl.portal.Language`, `org.freedesktop.impl.portal.SpokenLanguage`, or `org.freedesktop.impl.portal.Vision` on `aileron-portal`.
-3. `aileron-portal` maps that call to `aileron.Inference` over the daemon's Varlink Unix socket.
-4. `aileron-daemon` validates permissions/options, resolves the assigned profile for the session use-case, and serializes one request at a time to the profile container over stdio.
-5. The container returns newline-delimited JSON chunks on stdout; the daemon aggregates or streams them back through Varlink, and the portal returns a D-Bus value or emits D-Bus signals.
+2. The frontend derives the app identity and calls `aileron.Inference` on the daemon’s Varlink socket.
+3. `aileron-daemon` validates permissions/options, resolves the assigned profile for the session use-case, and serializes one request at a time to the profile container over stdio.
+4. The container returns newline-delimited JSON chunks on stdout; the daemon aggregates or streams them back through Varlink, and the portal returns a D-Bus value or emits D-Bus signals.
 
 The stable API surfaces are the D-Bus portal interface, the Varlink `aileron.Inference` interface, and the container stdio protocol below. Containers should not assume anything about D-Bus, and portal clients should not assume anything about container JSON beyond the semantics exposed by the portal methods.
 

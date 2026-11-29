@@ -1,4 +1,4 @@
-"""Run the real portal frontend, backend, daemon and runtime on a private bus."""
+"""Run the real portal frontend, daemon and runtime on a private bus."""
 import argparse
 import json
 import os
@@ -57,7 +57,6 @@ def call_request(bus, proxy, method, args, options=None):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--frontend",type=Path,required=True)
-    parser.add_argument("--backend",type=Path,required=True)
     parser.add_argument("--daemon",type=Path,required=True)
     parser.add_argument("--image",required=True)
     parser.add_argument("--oci-store",type=Path,required=True)
@@ -72,8 +71,6 @@ def main():
         root=Path(root)
         env,address=isolated_environment(root,args.image,args.model_dir)
         for name in ["portals","config","data/applications"]: (root/name).mkdir(parents=True,exist_ok=True)
-        (root/"portals/aileron.portal").write_text("[portal]\nDBusName=org.freedesktop.impl.portal.desktop.aileron\nInterfaces=org.freedesktop.impl.portal.Language;\n")
-        (root/"portals/ailerontest-portals.conf").write_text("[preferred]\ndefault=aileron;\n")
         (root/"data/applications/org.aileron.Conformance.desktop").write_text("[Desktop Entry]\nType=Application\nName=Aileron conformance\nExec=python3\n")
         env.update(XDG_DATA_HOME=str(root/"data"),XDG_DATA_DIRS=str(root/"data"),
                    XDG_CONFIG_HOME=str(root/"config"),XDG_CONFIG_DIRS=str(root/"config"),
@@ -92,12 +89,7 @@ def main():
                 while not address.exists():
                     if time.monotonic()>deadline: raise RuntimeError("daemon did not start")
                     time.sleep(0.05)
-                children.append(subprocess.Popen([str(args.backend.resolve())],env=env,stdout=log,stderr=log))
                 bus=dbus.bus.BusConnection(env["DBUS_SESSION_BUS_ADDRESS"])
-                deadline=time.monotonic()+20
-                while not bus.name_has_owner("org.freedesktop.impl.portal.desktop.aileron"):
-                    if time.monotonic()>deadline: raise RuntimeError("backend did not start")
-                    time.sleep(0.05)
                 children.append(subprocess.Popen([str(args.frontend.resolve())],env=env,stdout=log,stderr=log))
                 deadline=time.monotonic()+20
                 while not bus.name_has_owner(BUS):

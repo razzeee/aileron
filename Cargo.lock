@@ -108,25 +108,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aileron-portal"
-version = "0.1.0"
-dependencies = [
- "aileron-ipc",
- "aileron-varlink",
- "anyhow",
- "base64",
- "hegeltest",
- "serde",
- "serde_json",
- "thiserror",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "varlink",
- "zbus",
-]
-
-[[package]]
 name = "aileron-runtime"
 version = "0.1.0"
 dependencies = [

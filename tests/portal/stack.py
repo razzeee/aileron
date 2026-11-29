@@ -1,7 +1,7 @@
-"""Public D-Bus -> patched frontend -> Rust backend -> daemon -> OCI stub.
+"""Public D-Bus -> patched frontend -> daemon -> OCI stub.
 
 No installed services, session bus, model downloads or user data are used.
-Run after cargo build -p aileron-daemon -p aileron-portal -p aileron-runtime.
+Run after cargo build -p aileron-daemon -p aileron-runtime.
 """
 
 import argparse
@@ -83,7 +83,6 @@ def main():
 
     app_id = "org.aileron.StackTest"
     use_case = "language.summarize"
-    backend_name = "org.freedesktop.impl.portal.desktop.aileron"
     with (
         tempfile.TemporaryDirectory(prefix="aileron-stack-") as temp,
         ExitStack() as stack,
@@ -195,26 +194,19 @@ def main():
             runtime_id="llm-vision-whisper",
             artifact_path=str(artifacts),
             runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
-            use_cases=[use_case],
+            use_cases=[use_case, "speech.transcribe", "vision.describe"],
             installed_at="2026-01-01T00:00:00Z",
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
-        (data / "assignments.json").write_text(json.dumps({use_case: "ci-stub"}))
+        (data / "assignments.json").write_text(
+            json.dumps(dict.fromkeys(profile["use_cases"], "ci-stub"))
+        )
         (data / "permissions.json").write_text(
             json.dumps(
                 {
                     f"{app_id}/{use_case}": {"allowed": False, "last_used": None},
                 }
             )
-        )
-        portals = Path(env["XDG_DESKTOP_PORTAL_DIR"])
-        (portals / "aileron-test-portals.conf").write_text(
-            "[preferred]\ndefault=aileron;\n"
-        )
-        (portals / "aileron.portal").write_text(
-            f"[portal]\nDBusName={backend_name}\nInterfaces="
-            "org.freedesktop.impl.portal.Language;org.freedesktop.impl.portal.SpokenLanguage;"
-            "org.freedesktop.impl.portal.Vision;\n"
         )
         # No <standard_session_servicedirs/>: even accidental activation stays isolated.
         bus_path = root / "bus"
@@ -234,8 +226,6 @@ def main():
             stack.callback(bus.close)
             daemon = start("daemon", [str(binaries / "aileron-daemon")])
             wait_for((Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket").exists)
-            start("backend", [str(binaries / "aileron-portal")])
-            wait_for(lambda: bus.name_has_owner(backend_name))
             start("permissions", [str(build / "document-portal/xdg-permission-store")])
             wait_for(
                 lambda: bus.name_has_owner(
@@ -246,13 +236,13 @@ def main():
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "Language")
 
-            def create_session(connection, token):
+            def create_session(connection, token, portal="Language", task=use_case):
                 return xdp.Request(
-                    connection, xdp.get_portal_iface(connection, "Language")
+                    connection, xdp.get_portal_iface(connection, portal)
                 ).call(
                     "CreateSession",
                     parent_window="",
-                    use_case=use_case,
+                    use_case=task,
                     instructions="",
                     options={
                         "session_handle_token": dbus.String(token, variant_level=1)
@@ -304,7 +294,7 @@ def main():
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
 
             # Exercise both guided methods through the real daemon/runtime, not
-            # only the frontend's mock backend or a Varlink contract fixture.
+            # only the frontend's Varlink contract fixture.
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
                 events = guided_events[name] = []
@@ -348,6 +338,43 @@ def main():
                     assert "summary" in json.loads(str(events[-1][2])), events
                     assert not guided_events["GuidedToolCallsReceived"], guided_events
             print("PASS: guided snapshots, terminal tool calls and tool-result continuation through the real stub")
+
+            for portal, task, method, signal_name, fd_key, contents, expected in (
+                ("SpokenLanguage", "speech.transcribe", "StreamTranscribe",
+                 "TranscriptionReceived", "audio_fd", bytes(640), "audio received"),
+                ("Vision", "vision.describe", "StreamDescribe", "VisionTextReceived",
+                 "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
+            ):
+                management("aileron.Permissions.SetAppPermission",
+                           app_id=app_id, use_case=task, allowed=True)
+                created = create_session(bus, method, portal, task)
+                assert created.response == 0, created
+                media_session = xdp.Session.from_response(bus, created)
+                events = []
+                match = bus.add_signal_receiver(
+                    lambda *event: events.append(event), signal_name=signal_name,
+                    dbus_interface=f"org.freedesktop.portal.{portal}",
+                    bus_name="org.freedesktop.portal.Desktop",
+                    path="/org/freedesktop/portal/desktop",
+                )
+                fd = os.memfd_create("model-input", os.MFD_ALLOW_SEALING)
+                try:
+                    os.write(fd, contents)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    kwargs = {fd_key: dbus.types.UnixFd(fd)}
+                    if portal == "Vision":
+                        kwargs["instructions"] = ""
+                    response = xdp.Request(bus, xdp.get_portal_iface(bus, portal)).call(
+                        method, session_handle=media_session.handle, **kwargs, options={}
+                    )
+                    assert response.response == 0, response
+                    assert events and events[-1][3], events
+                    assert expected in "".join(str(event[2]) for event in events), events
+                finally:
+                    os.close(fd)
+                    match.remove()
+                    media_session.session_interface.Close(timeout=5)
+            print("PASS: speech and vision stream from sealed media through the real stub")
 
             if args.check_cancellation:
                 # Stop only our own container's stub, then wait for bytes in its

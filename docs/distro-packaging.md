@@ -11,7 +11,6 @@ Package these binaries from the Rust workspace:
 | Binary | Purpose |
 |---|---|
 | `aileron-daemon` | User service, Varlink API, model/runtime manager, OCI bundle launcher |
-| `aileron-portal` | xdg-desktop-portal backend for sandboxed apps |
 | `aileron` | GTK/libadwaita management UI |
 | `aileron-demo` | Optional demo app |
 
@@ -46,7 +45,7 @@ Recommended runtime dependencies:
 - `xdg-desktop-portal` with the public `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, and `org.freedesktop.portal.Vision` frontend interfaces for sandboxed app integration
 - `systemd --user` support for service activation
 
-Until those public model interfaces are available in a released `xdg-desktop-portal`, distributions need to package or carry the patched frontend from the `xdg-desktop-portal` submodule used by this repository. The `aileron-portal` package alone only provides the implementation backend interfaces.
+Until those public model interfaces are available in a released `xdg-desktop-portal`, distributions need to package or carry the patched frontend from the `xdg-desktop-portal` submodule used by this repository. The frontend connects directly to the daemon’s Varlink socket.
 
 Hardware-specific dependencies are supplied by the host GPU stack and by runtime images. Aileron does not require packagers to depend on CUDA, ROCm, or Vulkan globally.
 
@@ -57,14 +56,9 @@ Suggested install locations:
 | Source | Destination |
 |---|---|
 | `target/release/aileron-daemon` | `/usr/bin/aileron-daemon` |
-| `target/release/aileron-portal` | `/usr/bin/aileron-portal` |
 | `target/release/aileron` | `/usr/bin/aileron` |
 | `target/release/aileron-demo` | `/usr/bin/aileron-demo` |
 | `systemd/aileron-daemon.service` | `/usr/lib/systemd/user/aileron-daemon.service` |
-| `systemd/aileron-portal.service` | `/usr/lib/systemd/user/aileron-portal.service` |
-| `portal/aileron.portal` | `/usr/share/xdg-desktop-portal/portals/aileron.portal` |
-| `portal/aileron-portals.conf` | `/usr/share/xdg-desktop-portal/<desktop>-portals.conf` or merged into the distro portal preference file |
-| `portal/org.freedesktop.impl.portal.desktop.aileron.service` | `/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.aileron.service` |
 | `manifests/` | `/usr/share/aileron/manifests/` |
 | packaged runtime rootfs trees | `/usr/lib/aileron/oci/rootfs/<store-key>/` |
 | packaged runtime metadata | `/usr/lib/aileron/oci/metadata/<store-key>.json` |
@@ -79,7 +73,6 @@ Recommended package split:
 | Package | Contents | Notes |
 |---|---|---|
 | `aileron-daemon` | daemon binary, user service, Varlink support files | Depends on `skopeo` and `crun` |
-| `aileron-portal` | portal backend, D-Bus service file, portal descriptor, portal preference snippet | Depends on `xdg-desktop-portal` integration according to distro policy |
 | `aileron` | management UI | Optional on minimal/headless systems |
 | `aileron-manifests` | curated model and runtime manifests under `/usr/share/aileron/manifests/` | Recommended default catalog package |
 | `aileron-runtimes-*` | optional runtime manifests or pre-rendered rootfs trees | Use this when the distro wants offline runtime availability or curated image refs |
@@ -153,11 +146,10 @@ System manifests are discovered from `/usr/share/aileron/manifests` and `/etc/ai
 Enable these user services according to distro policy:
 
 - `aileron-daemon.service`
-- `aileron-portal.service`
 
-The daemon listens on `$XDG_RUNTIME_DIR/aileron.socket`. The portal service connects to that socket and exposes the portal backend over D-Bus.
+The daemon listens on `$XDG_RUNTIME_DIR/aileron.socket`. The portal service connects to that socket and serves the public model interfaces over D-Bus.
 
-The checked-in D-Bus and systemd user service files assume the packaged binaries are installed as `/usr/bin/aileron-daemon` and `/usr/bin/aileron-portal`. If a distribution uses another prefix, patch both the D-Bus `Exec=` line and the systemd `ExecStart=` lines consistently.
+The systemd user service starts `/usr/bin/aileron-daemon`; adjust `ExecStart=` for other prefixes.
 
 Do not run `aileron-daemon` as a system service. It manages per-user permissions, per-user model artifacts, per-user runtime images, and per-user application sessions.
 
