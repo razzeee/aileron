@@ -434,7 +434,14 @@ impl VarlinkInterface for InferenceHandler {
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             match create_session_record(&self.state, app_id, use_case, instructions).await {
-                Ok((session_id, profile_id)) => call.reply(session_id, profile_id),
+                Ok((session_id, profile_id)) => {
+                    let result = call.reply(session_id.clone(), profile_id);
+                    if result.is_err() {
+                        // The peer disappeared before receiving its private session ID.
+                        self.state.0.lock().await.sessions.remove(&session_id);
+                    }
+                    result
+                }
                 Err(CreateSessionError::PermissionPromptRequired(app_id, use_case)) => {
                     call.reply_permission_prompt_required(app_id, use_case)
                 }

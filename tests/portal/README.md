@@ -24,6 +24,8 @@ with private session/system buses and temporary data directories supplied by its
 fixtures. It covers Language, SpokenLanguage and Vision using a private Varlink test daemon,
 including FD validation, signal routing/privacy, request cancellation, session
 ownership, caller disconnect, and late session creation.
+It also checks that allowing or denying the permission dialog persists the
+choice, while dismissing it or failing to launch it does not.
 Other upstream portal suites are not run by this command.
 
 `stack.py` uses the real frontend, daemon, and compiled Rust stub
@@ -39,6 +41,7 @@ inside the daemon's real crun container wrapper. Its CI checks cover:
   process, without a response or tokens for the cancelled request; the session remains.
 - Explicit public session close removing the daemon session.
 - Disconnect of an idle public client removing its daemon session.
+- Frontend shutdown releasing its remaining daemon session.
 - Permission revocation persisted through the management API, removing two existing
   matching daemon sessions and denying new public sessions.
 - Regrant allowing a new session without reviving revoked public session handles;

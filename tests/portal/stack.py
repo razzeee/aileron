@@ -232,7 +232,7 @@ def main():
                     "org.freedesktop.impl.portal.PermissionStore"
                 )
             )
-            start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
+            frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "Language")
 
@@ -502,6 +502,12 @@ def main():
                 "PASS: persisted revocation invalidates existing sessions; "
                 "regrant permits new sessions but does not revive old handles"
             )
+            response = create_session(bus, "shutdown")
+            assert response.response == 0
+            frontend.send_signal(signal.SIGHUP)
+            frontend.wait(timeout=10)
+            wait_for(lambda: management("aileron.Sessions.ListActive")["sessions"] == [])
+            print("PASS: frontend shutdown releases the daemon session")
         except BaseException:
             for name, _, log in processes:
                 log.flush()
