@@ -239,7 +239,7 @@ async fn generate(
                 ));
             }
             let mut runtime = ContainerRequest::new(
-                Uuid::new_v4().to_string(),
+                resolved.request_id.to_string(),
                 if measure {
                     "measure_request"
                 } else if guided {

@@ -101,6 +101,7 @@ impl Drop for MediaBudget<'_> {
 
 #[derive(Debug, Clone)]
 struct ResolvedSessionRuntime {
+    request_id: Uuid,
     request_epoch: u64,
     app_id: String,
     use_case: String,
@@ -1841,6 +1842,7 @@ async fn resolve_session_runtime(
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
+                request_id: Uuid::new_v4(),
                 request_epoch: state.request_epoch(session_id),
                 app_id: session.app_id.clone(),
                 use_case: session.use_case.clone(),
@@ -1861,7 +1863,7 @@ async fn resolve_session_runtime(
     let _ = guard
         .permissions
         .touch(&resolved.app_id, &resolved.use_case);
-    tracing::info!(event = "inference_resolved", session_id, profile_id = %resolved.profile_id,
+    tracing::info!(event = "inference_resolved", session_id, request_id = %resolved.request_id, profile_id = %resolved.profile_id,
         resolve_ms = observability::elapsed_ms(started_at), "resolved inference session");
     Ok(resolved)
 }
@@ -2229,7 +2231,7 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
 
                 let op = op.take().expect("container operation called once");
                 let cancel_watcher = cancellation.spawn_watcher(&handle);
-                tracing::info!(event = "inference_dispatched", method, session_id,
+                tracing::info!(event = "inference_dispatched", method, session_id, request_id = %resolved.request_id,
                     profile_id = %resolved.profile_id,
                     container_source = observability::container_source(spawned),
                     prepare_ms = prepare_time.as_millis() as u64,
