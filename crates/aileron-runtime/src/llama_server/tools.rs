@@ -1,4 +1,5 @@
 use crate::Request;
+use std::time::Instant;
 
 pub(super) fn generate(
     transport: &super::transport::Transport,
@@ -12,7 +13,12 @@ pub(super) fn generate(
         "generate_structured" | "generate_structured_stream"
     );
     if !guided || req.tools.as_ref().is_none_or(Vec::is_empty) {
-        return super::response::translate(req, BufReader::new(transport.generate(body)?), send);
+        return super::response::translate(
+            req,
+            Instant::now(),
+            BufReader::new(transport.generate(body)?),
+            send,
+        );
     }
     // A final-answer grammar can prevent some templates from emitting their
     // tool-call syntax. Select tools first, then constrain a final answer only
@@ -25,6 +31,7 @@ pub(super) fn generate(
     let mut terminal = None;
     super::response::translate(
         &selection_request,
+        Instant::now(),
         BufReader::new(transport.generate(&selection)?),
         |event| {
             if event.get("reasoning").is_some() {
@@ -68,9 +75,13 @@ pub(super) fn generate(
     final_request.max_tokens = Some((budget - used) as u32);
     super::response::translate(
         &final_request,
+        Instant::now(),
         BufReader::new(transport.generate(&final_body)?),
         |mut event| {
             if event["done"] == true {
+                if let Some(passes) = event["timing_passes"].as_array_mut() {
+                    passes.insert(0, terminal["timing_passes"][0].clone());
+                }
                 for key in ["prompt_tokens", "completion_tokens", "total_tokens"] {
                     if let (Some(first), Some(second)) = (
                         terminal["usage"][key].as_u64(),
@@ -309,6 +320,7 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["usage"]["completion_tokens"], 13);
         assert_eq!(events[0]["usage"]["total_tokens"], 44);
+        assert_eq!(events[0]["timing_passes"].as_array().unwrap().len(), 2);
         assert_eq!(events[0]["result"], "{\"answer\":\"42\"}");
     }
     #[test]

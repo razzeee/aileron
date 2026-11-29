@@ -11,6 +11,8 @@ pub mod llama_server;
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Request {
+    #[serde(default)]
+    pub prompt_cache_session: Option<String>,
     #[serde(default = "unknown_id")]
     pub id: String,
     #[serde(default, rename = "type")]

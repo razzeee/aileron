@@ -118,6 +118,10 @@ impl Server {
             .args([
                 "--parallel",
                 "1",
+                // Reuse only this live slot, never restore saved prompts
+                // from previous sessions or allocate a separate RAM cache.
+                "--cache-ram",
+                "0",
                 "--threads-http",
                 "4",
                 // These spellings work on both the native reference revision

@@ -248,6 +248,7 @@ async fn generate(
                     "generate"
                 },
             );
+            runtime.prompt_cache_session = Some(request.session_id.clone());
             runtime.system = Some(apply_translation_hints(
                 &resolved.use_case,
                 resolved.instructions.clone(),
@@ -328,6 +329,8 @@ async fn generate(
                 runtime.tool_context = Some(context.clone());
             }
             let mut reply_error = None;
+            let execution_start = std::time::Instant::now();
+            let mut first_visible_ms = None;
             let result = container.stream_generation(&runtime, |value| {
                 RequestCancellation::for_epoch(state, &request.session_id, resolved.request_epoch)
                     .ensure_not_cancelled()
@@ -368,6 +371,20 @@ async fn generate(
                     events.push(e);
                 }
                 if value["done"] == true {
+                    if let Some(passes) = value["timing_passes"].as_array() {
+                        for (i, pass) in passes.iter().take(2).enumerate() {
+                            let engine = &pass["engine"];
+                            tracing::info!(event = "generation_pass", session_id = %request.session_id,
+                                request_id = %runtime.id, profile_id = %resolved.profile_id, pass = i + 1,
+                                prompt_ms = engine["prompt_ms"].as_f64(), decode_ms = engine["decode_ms"].as_f64(),
+                                evaluated_tokens = engine["prompt_evaluated_tokens"].as_u64(),
+                                cached_tokens = engine["cached_tokens"].as_u64(), decoded_tokens = engine["decoded_tokens"].as_u64(),
+                                first_reasoning_ms = pass["first_reasoning_ms"].as_u64(),
+                                last_reasoning_ms = pass["last_reasoning_ms"].as_u64(),
+                                first_content_ms = pass["first_content_ms"].as_u64(), elapsed_ms = pass["elapsed_ms"].as_u64(),
+                                "model generation pass");
+                        }
+                    }
                     if guided && value.get("tool_calls").is_none() {
                         conversation.lock().unwrap().complete(epoch)?;
                     }
@@ -384,6 +401,9 @@ async fn generate(
                     events.push(e);
                 }
                 for event in events {
+                    if first_visible_ms.is_none() && matches!(event.kind.as_str(), "answer" | "snapshot" | "tool_calls") {
+                        first_visible_ms = Some(observability::elapsed_ms(execution_start));
+                    }
                     if let Err(error) = emit(event) {
                         reply_error = Some(error);
                         anyhow::bail!("generation reply failed");
@@ -391,6 +411,10 @@ async fn generate(
                 }
                 Ok(())
             });
+            tracing::info!(event = "generation_finished", session_id = %request.session_id,
+                profile_id = %resolved.profile_id, request_id = %runtime.id, guided,
+                first_visible_ms, execution_ms = observability::elapsed_ms(execution_start),
+                success = result.is_ok(), "generation finished");
             if let Some(error) = reply_error {
                 return Err(GenerationError::Reply(error));
             }
