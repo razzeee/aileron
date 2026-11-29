@@ -1824,6 +1824,15 @@ async fn resolve_session_runtime(
     session_id: &str,
     validate_use_case: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
+    resolve_request_runtime(state, session_id, Uuid::new_v4(), validate_use_case).await
+}
+
+async fn resolve_request_runtime(
+    state: &SharedState,
+    session_id: &str,
+    request_id: Uuid,
+    validate_use_case: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
     let started_at = std::time::Instant::now();
     let mut guard = state.0.lock().await;
     let resolved = match guard.sessions.get(session_id) {
@@ -1842,7 +1851,7 @@ async fn resolve_session_runtime(
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
-                request_id: Uuid::new_v4(),
+                request_id,
                 request_epoch: state.request_epoch(session_id),
                 app_id: session.app_id.clone(),
                 use_case: session.use_case.clone(),
@@ -2026,7 +2035,6 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
     let mut op = Some(op);
     let mut prepare_time = Duration::ZERO;
     let mut lock_time = Duration::ZERO;
-    let expected_use_case = resolved.use_case.clone();
     let started_at = observability::log_inference_request_started(inference_request_fields(
         method, session_id, &resolved,
     ));
@@ -2079,9 +2087,7 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
             }
             Err(reason) if is_wait_retry(&reason) => {
                 resolved =
-                    match refresh_resolved_session_runtime(state, session_id, &expected_use_case)
-                        .await
-                    {
+                    match refresh_resolved_session_runtime(state, session_id, &resolved).await {
                         Ok(resolved) => resolved,
                         Err(reason) => {
                             return Err(map_observed_failure(
@@ -2270,21 +2276,20 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
         }
 
         terminate_stale_handle(state, &resolved.profile_id, &handle).await;
-        resolved =
-            match refresh_resolved_session_runtime(state, session_id, &expected_use_case).await {
-                Ok(resolved) => resolved,
-                Err(reason) => {
-                    return Err(map_observed_failure(
-                        method,
-                        session_id,
-                        &resolved,
-                        started_at,
-                        observability::container_source(spawned),
-                        &map_failed,
-                        reason,
-                    ));
-                }
-            };
+        resolved = match refresh_resolved_session_runtime(state, session_id, &resolved).await {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                return Err(map_observed_failure(
+                    method,
+                    session_id,
+                    &resolved,
+                    started_at,
+                    observability::container_source(spawned),
+                    &map_failed,
+                    reason,
+                ));
+            }
+        };
         continue;
     }
 }
@@ -2310,10 +2315,10 @@ async fn terminate_stale_handle(state: &SharedState, profile_id: &str, handle: &
 async fn refresh_resolved_session_runtime(
     state: &SharedState,
     session_id: &str,
-    expected_use_case: &str,
+    previous: &ResolvedSessionRuntime,
 ) -> Result<ResolvedSessionRuntime, String> {
-    resolve_session_runtime(state, session_id, |use_case| {
-        if use_case == expected_use_case {
+    resolve_request_runtime(state, session_id, previous.request_id, |use_case| {
+        if use_case == previous.use_case {
             Ok(())
         } else {
             Err("session use-case changed while request was waiting; retry request".to_string())
