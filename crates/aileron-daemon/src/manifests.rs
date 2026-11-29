@@ -724,10 +724,7 @@ fn derive_use_cases(
             .iter()
             .any(|artifact| artifact_filename_extension_is(artifact, "bin"))
     {
-        return Ok(vec![
-            "speech.transcribe".to_string(),
-            "speech.translate".to_string(),
-        ]);
+        return Ok(vec!["speech.transcribe".to_string()]);
     }
     if let Some(model) = metadata {
         if crate::llmfit_metadata::is_supported_vits_tts(model) {
@@ -1467,13 +1464,7 @@ mod tests {
 
         assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
         assert_eq!(manifest.artifacts[0].filename, "model.bin");
-        assert_eq!(
-            manifest.use_cases,
-            vec![
-                "speech.transcribe".to_string(),
-                "speech.translate".to_string()
-            ]
-        );
+        assert_eq!(manifest.use_cases, ["speech.transcribe"]);
     }
 
     #[test]

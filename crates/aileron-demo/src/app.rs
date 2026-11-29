@@ -26,8 +26,10 @@ use tts::{
 };
 use zbus::{Fd, OwnedFd, OwnedObjectPath, OwnedVariant, Type, Variant};
 
+const APP_ID: &str = "org.aileron.Demo";
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 const LANGUAGE_IFACE: &str = "org.freedesktop.portal.Language";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
@@ -51,7 +53,7 @@ fn portal_connection() -> zbus::Result<zbus::Connection> {
         return Ok(conn.clone());
     }
 
-    let conn = zbus::block_on(zbus::Connection::session())?;
+    let conn = open_portal_connection()?;
     if PORTAL_CONNECTION.set(conn.clone()).is_ok() {
         Ok(conn)
     } else {
@@ -60,6 +62,21 @@ fn portal_connection() -> zbus::Result<zbus::Connection> {
             .expect("portal connection was set")
             .clone())
     }
+}
+
+fn open_portal_connection() -> zbus::Result<zbus::Connection> {
+    let conn = zbus::block_on(zbus::Connection::session())?;
+    // Flatpak supplies its own identity. Host processes started from a terminal
+    // may lack desktop launch metadata and must register before their first call.
+    if !Path::new("/.flatpak-info").exists() {
+        let registration = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, REGISTRY_IFACE)
+            .and_then(|proxy| proxy.call::<_, ()>("Register", &(APP_ID, empty_options())));
+        if let Err(error) = registration {
+            // Desktop-launched apps can still be identified by the portal.
+            tracing::debug!(%error, "Could not register Demo with the host portal");
+        }
+    }
+    Ok(conn)
 }
 
 fn string_option_value(value: &str) -> OwnedVariant {
@@ -212,6 +229,10 @@ where
     let msg = response_iter
         .next()
         .ok_or_else(|| anyhow::anyhow!("request closed without a Response signal"))?;
+    portal_response_results(&msg)
+}
+
+fn portal_response_results(msg: &zbus::Message) -> anyhow::Result<HashMap<String, OwnedVariant>> {
     let (response, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize()?;
 
     if response != 0 {
@@ -269,7 +290,7 @@ pub struct AppWidgets;
 
 pub fn run() {
     libadwaita::init().expect("failed to initialise libadwaita");
-    let app = RelmApp::new("org.aileron.Demo");
+    let app = RelmApp::new(APP_ID);
     app.run::<AppModel>(());
 }
 
@@ -940,6 +961,7 @@ enum SpeechPhase {
     CreatingSession,
     LoadingModel,
     Transcribing,
+    Translating,
     LiveRecording,
     LiveChunk,
     Finalizing,
@@ -951,7 +973,8 @@ impl SpeechPhase {
             SpeechPhase::CreatingSession => "Creating Speech session",
             SpeechPhase::LoadingModel => "Loading Speech model",
             SpeechPhase::Transcribing => "Processing audio",
-            SpeechPhase::LiveRecording => "Live transcription running",
+            SpeechPhase::Translating => "Translating transcript",
+            SpeechPhase::LiveRecording => "Live speech processing",
             SpeechPhase::LiveChunk => "Processing live audio",
             SpeechPhase::Finalizing => "Finalizing transcript",
         }
@@ -962,6 +985,7 @@ impl SpeechPhase {
             SpeechPhase::CreatingSession => "Opening a Speech session through the portal...",
             SpeechPhase::LoadingModel => "Starting the local Speech container if it is cold...",
             SpeechPhase::Transcribing => "Sending recorded microphone audio to the Speech model...",
+            SpeechPhase::Translating => "Sending the transcript to the text translation model...",
             SpeechPhase::LiveRecording => {
                 "Recording microphone audio. Interim text may change after the final pass."
             }
@@ -1141,6 +1165,10 @@ fn friendly_error_text(message: &str) -> String {
 }
 
 fn concise_error(message: &str) -> String {
+    if message == "app id is required" {
+        return "The portal could not identify Aileron Demo. Install its org.aileron.Demo.desktop entry or launch it from the desktop menu.".to_string();
+    }
+
     if message.contains("org.freedesktop.portal.Desktop")
         && message.contains("activation request failed: unknown unit")
     {
@@ -1398,7 +1426,7 @@ struct PortalPhraseSynthesizer {
 
 impl PortalPhraseSynthesizer {
     fn new() -> anyhow::Result<Self> {
-        let conn = zbus::block_on(zbus::Connection::session())?;
+        let conn = open_portal_connection()?;
         let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
         let session_handle = create_public_session_on_connection(
             &proxy,
@@ -1581,79 +1609,90 @@ fn stream_language_text(
     options: PortalOptions,
     token_tx: Option<std::sync::mpsc::Sender<DemoEvent>>,
 ) -> anyhow::Result<String> {
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let mut token_iter = sig_proxy.receive_signal("TokenReceived")?;
-    let token_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let token_event_tx = stream_event_tx.clone();
+    let conn = portal_connection()?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+    let input_json = text_shorthand_json(prompt);
+    stream_portal_text(
+        &proxy,
+        session_handle,
+        "TokenReceived",
+        options,
+        |options| {
+            proxy.call(
+                "StreamResponse",
+                &(session_handle, &input_json, Vec::<OwnedFd>::new(), options),
+            )
+        },
+        |token, _| {
+            if let Some(tx) = &token_tx {
+                tx.send(DemoEvent::Token(token.to_string()))?;
+            }
+            Ok(())
+        },
+    )
+}
 
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut token_iter {
-                let (_sig_request, sig_session, token, done): (
+fn stream_portal_text(
+    proxy: &BlockingProxy<'_>,
+    session_handle: &OwnedObjectPath,
+    signal: &'static str,
+    mut options: PortalOptions,
+    request: impl FnOnce(PortalOptions) -> zbus::Result<OwnedObjectPath>,
+    mut receive: impl FnMut(&str, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<String> {
+    let conn = portal_connection()?;
+    let token_suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let handle_token = format!("text_{token_suffix}");
+    let request_path = portal_request_path(&conn, &handle_token)?;
+    let request_proxy = BlockingProxy::new(&conn, PORTAL_BUS, &request_path, REQUEST_IFACE)?;
+    let mut responses = request_proxy.receive_signal("Response")?;
+    let mut text_signals = proxy.receive_signal(signal)?;
+    options.insert("handle_token".into(), string_option_value(&handle_token));
+    let handle = request(options)?;
+    anyhow::ensure!(
+        handle.as_str() == request_path,
+        "unexpected text request handle: {handle}"
+    );
+
+    enum Signal {
+        Text(Option<zbus::Message>),
+        Response(Option<zbus::Message>),
+    }
+    let mut content = String::new();
+    let mut terminal = false;
+    let mut request_done = false;
+    while !terminal || !request_done {
+        let text = async { Signal::Text(text_signals.next_async().await) };
+        let response = async { Signal::Response(responses.next_async().await) };
+        let event = if terminal {
+            zbus::block_on(response)
+        } else if request_done {
+            zbus::block_on(text)
+        } else {
+            zbus::block_on(futures_lite::future::race(text, response))
+        };
+        match event {
+            Signal::Text(Some(msg)) => {
+                let (request, session, token, done): (
                     OwnedObjectPath,
                     OwnedObjectPath,
                     String,
                     bool,
                 ) = msg.body().deserialize()?;
-                if sig_session.as_str() != token_session_handle.as_str() {
-                    continue;
-                }
-                token_event_tx.send(Ok(TokenStreamEvent::Token(token, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = token_event_tx.send(Err(error));
-        }
-    });
-
-    let input_json = text_shorthand_json(prompt);
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamResponse",
-        &(session_handle, &input_json, Vec::<OwnedFd>::new(), options),
-    );
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(TokenStreamEvent::RequestDone(result)));
-    });
-
-    let mut content = String::new();
-    let mut terminal_content = None::<String>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                TokenStreamEvent::Token(token, done) => {
+                if request == handle && session == *session_handle {
                     content.push_str(&token);
-                    if let Some(tx) = &token_tx {
-                        tx.send(DemoEvent::Token(token))?;
-                    }
-                    if done {
-                        terminal_content = Some(content.clone());
-                    }
+                    receive(&token, &content)?;
+                    terminal = done;
                 }
-                TokenStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("token stream ended before the request completed");
             }
-        }
-        if request_done && let Some(content) = terminal_content.take() {
-            return Ok(content);
+            Signal::Response(Some(msg)) => {
+                portal_response_results(&msg)?;
+                request_done = true;
+            }
+            _ => anyhow::bail!("text stream ended before the request completed"),
         }
     }
+    Ok(content)
 }
 
 enum TokenStreamEvent {
@@ -2734,224 +2773,148 @@ enum SpeechTranscriptMode {
     Append,
 }
 
-fn speech_instructions(use_case: &str) -> &'static str {
-    if use_case == "speech.translate" {
-        "Translate the provided audio into English accurately."
+fn process_speech_recording(
+    path: &Path,
+    source_language_hint: &str,
+    target_language: Option<&str>,
+    stop: Option<&AtomicBool>,
+    tx: std::sync::mpsc::Sender<SpeechEvent>,
+) -> anyhow::Result<()> {
+    let target_language = target_language.map(str::trim);
+    let native_english = target_language.is_some_and(|target| {
+        target.is_empty()
+            || target.eq_ignore_ascii_case("English")
+            || target.eq_ignore_ascii_case("en")
+    });
+    let (speech_use_case, instructions) = if native_english {
+        (
+            "speech.translate",
+            "Translate the provided audio into English accurately.",
+        )
     } else {
-        "Transcribe the provided audio accurately."
-    }
-}
+        (
+            "speech.transcribe",
+            "Transcribe the provided audio accurately.",
+        )
+    };
 
-fn transcribe_recording(
-    path: &PathBuf,
-    use_case: &str,
-    source_language_hint: &str,
-    tx: std::sync::mpsc::Sender<SpeechEvent>,
-) -> anyhow::Result<()> {
-    let audio = std::fs::read(path)?;
-    if audio.is_empty() {
-        anyhow::bail!("recording is empty");
-    }
-
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-    let sig_proxy =
-        BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-
+    let conn = portal_connection()?;
+    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
     tx.send(SpeechEvent::Phase(SpeechPhase::CreatingSession))?;
-    let session_handle = create_public_session(&proxy, use_case, speech_instructions(use_case))?;
-
+    let session = create_public_session(&proxy, speech_use_case, instructions)?;
+    let mut text_session = None;
     let result: anyhow::Result<()> = (|| {
-        tx.send(SpeechEvent::Phase(SpeechPhase::LoadingModel))?;
-        tx.send(SpeechEvent::Phase(SpeechPhase::Transcribing))?;
-        stream_speech_audio(
-            &proxy,
-            &sig_proxy,
-            &session_handle,
-            &audio,
-            source_language_hint,
-            &tx,
-            SpeechTranscriptMode::Replace,
-        )?;
-        Ok(())
-    })();
-
-    end_speech_session(&session_handle);
-    result?;
-    tx.send(SpeechEvent::Done)?;
-    Ok(())
-}
-
-fn live_transcribe_recording(
-    path: PathBuf,
-    use_case: &str,
-    source_language_hint: &str,
-    stop: Arc<AtomicBool>,
-    tx: std::sync::mpsc::Sender<SpeechEvent>,
-) -> anyhow::Result<()> {
-    let source_language_hint = source_language_hint.to_string();
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-    let sig_proxy =
-        BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-
-    tx.send(SpeechEvent::Phase(SpeechPhase::CreatingSession))?;
-    let session_handle = create_public_session(&proxy, use_case, speech_instructions(use_case))?;
-
-    let result: anyhow::Result<()> = (|| {
-        tx.send(SpeechEvent::Phase(SpeechPhase::LiveRecording))?;
-        let mut offset = 0_u64;
-        while !stop.load(Ordering::Acquire) {
-            let len = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata.len(),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    std::thread::sleep(std::time::Duration::from_millis(LIVE_SPEECH_POLL_MS));
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let aligned_len = len - (len % 4);
-            if aligned_len.saturating_sub(offset) >= LIVE_SPEECH_MIN_CHUNK_BYTES {
-                let chunk = read_audio_range(&path, offset, aligned_len)?;
-                offset = aligned_len;
-                if !chunk.is_empty() {
-                    tx.send(SpeechEvent::Phase(SpeechPhase::LiveChunk))?;
-                    stream_speech_audio(
-                        &proxy,
-                        &sig_proxy,
-                        &session_handle,
-                        &chunk,
-                        &source_language_hint,
-                        &tx,
-                        SpeechTranscriptMode::Append,
-                    )?;
-                    tx.send(SpeechEvent::Phase(SpeechPhase::LiveRecording))?;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(LIVE_SPEECH_POLL_MS));
+        if let Some(target) = target_language.filter(|_| !native_english) {
+            let language_proxy =
+                BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
+            text_session = Some((
+                create_public_session(
+                    &language_proxy,
+                    "language.translate",
+                    "Translate the supplied transcript. Preserve its meaning, names, numbers, and tone. Return only the translation.",
+                )
+                .map_err(|error| anyhow::anyhow!("Could not open a text translation session for {target}: {error}"))?,
+                target,
+            ));
         }
 
-        tx.send(SpeechEvent::Phase(SpeechPhase::Finalizing))?;
-        let audio = std::fs::read(&path)?;
-        if audio.is_empty() {
-            anyhow::bail!("recording is empty");
-        }
-        tx.send(SpeechEvent::Transcript(String::new()))?;
-        stream_speech_audio(
-            &proxy,
-            &sig_proxy,
-            &session_handle,
-            &audio,
-            &source_language_hint,
-            &tx,
-            SpeechTranscriptMode::Replace,
-        )?;
-        Ok(())
-    })();
-
-    end_speech_session(&session_handle);
-    result?;
-    tx.send(SpeechEvent::Done)?;
-    Ok(())
-}
-
-fn stream_speech_audio(
-    proxy: &BlockingProxy<'_>,
-    sig_proxy: &BlockingProxy<'_>,
-    session_handle: &OwnedObjectPath,
-    audio: &[u8],
-    source_language_hint: &str,
-    tx: &std::sync::mpsc::Sender<SpeechEvent>,
-    mode: SpeechTranscriptMode,
-) -> anyhow::Result<String> {
-    let audio_file = media_file_from_bytes(audio)?;
-    let audio_fd = Fd::from(&audio_file);
-    let mut transcription_iter = sig_proxy.receive_signal("TranscriptionReceived")?;
-    let transcript_session_handle = session_handle.clone();
-    let tx_transcript = tx.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let transcript_event_tx = stream_event_tx.clone();
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut transcription_iter {
-                let (_sig_request, sig_session, text, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    String,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != transcript_session_handle.as_str() {
-                    continue;
-                }
-                transcript_event_tx.send(Ok(SpeechStreamEvent::Text(text, done)))?;
-                if done {
-                    break;
-                }
+        let process_audio = |audio: &[u8], mode: SpeechTranscriptMode| -> anyhow::Result<()> {
+            let audio_file = media_file_from_bytes(audio)?;
+            let audio_fd = Fd::from(&audio_file);
+            let transcript = stream_portal_text(
+                &proxy,
+                &session,
+                "TranscriptionReceived",
+                speech_options(source_language_hint),
+                |options| proxy.call("StreamTranscribe", &(&session, audio_fd, options)),
+                |token, transcript| {
+                    if text_session.is_none() {
+                        mode.send(&tx, token, transcript)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            if let Some((language_session, target)) = &text_session
+                && !transcript.trim().is_empty()
+            {
+                tx.send(SpeechEvent::Phase(SpeechPhase::Translating))?;
+                let translation = stream_language_text(
+                    language_session,
+                    &transcript,
+                    generation_options(4096, source_language_hint, target),
+                    None,
+                )?;
+                let translation = translation.trim();
+                anyhow::ensure!(!translation.is_empty(), "Text translation returned no text");
+                match mode {
+                    SpeechTranscriptMode::Append => {
+                        mode.send(&tx, &format!(" {translation}"), "")?
+                    }
+                    SpeechTranscriptMode::Replace => mode.send(&tx, "", translation)?,
+                };
             }
             Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = transcript_event_tx.send(Err(error));
-        }
-    });
+        };
 
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamTranscribe",
-        &(
-            session_handle,
-            audio_fd,
-            speech_options(source_language_hint),
-        ),
-    );
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(SpeechStreamEvent::RequestDone(result)));
-    });
-
-    let mut transcript = String::new();
-    let mut terminal_transcript = None::<String>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                SpeechStreamEvent::Text(text, done) => {
-                    transcript.push_str(&text);
-                    match mode {
-                        SpeechTranscriptMode::Replace => {
-                            tx_transcript.send(SpeechEvent::Transcript(transcript.clone()))?;
-                        }
-                        SpeechTranscriptMode::Append => {
-                            if !text.is_empty() {
-                                tx_transcript.send(SpeechEvent::AppendTranscript(text))?;
-                            }
-                        }
+        if let Some(stop) = stop {
+            tx.send(SpeechEvent::Phase(SpeechPhase::LiveRecording))?;
+            let mut offset = 0_u64;
+            while !stop.load(Ordering::Acquire) {
+                let len = match std::fs::metadata(path) {
+                    Ok(metadata) => metadata.len(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::thread::sleep(Duration::from_millis(LIVE_SPEECH_POLL_MS));
+                        continue;
                     }
-                    if done {
-                        terminal_transcript = Some(transcript.clone());
-                    }
+                    Err(error) => return Err(error.into()),
+                };
+                let aligned_len = len - (len % 4);
+                if aligned_len.saturating_sub(offset) >= LIVE_SPEECH_MIN_CHUNK_BYTES {
+                    let chunk = read_audio_range(path, offset, aligned_len)?;
+                    offset = aligned_len;
+                    tx.send(SpeechEvent::Phase(SpeechPhase::LiveChunk))?;
+                    process_audio(&chunk, SpeechTranscriptMode::Append)?;
+                    tx.send(SpeechEvent::Phase(SpeechPhase::LiveRecording))?;
                 }
-                SpeechStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("speech stream ended before the request completed");
+                std::thread::sleep(Duration::from_millis(LIVE_SPEECH_POLL_MS));
             }
+            tx.send(SpeechEvent::Phase(SpeechPhase::Finalizing))?;
+            tx.send(SpeechEvent::Transcript(String::new()))?;
+        } else {
+            tx.send(SpeechEvent::Phase(SpeechPhase::LoadingModel))?;
+            tx.send(SpeechEvent::Phase(SpeechPhase::Transcribing))?;
         }
-        if request_done && let Some(transcript) = terminal_transcript.take() {
-            return Ok(transcript);
-        }
+
+        let audio = std::fs::read(path)?;
+        anyhow::ensure!(!audio.is_empty(), "recording is empty");
+        process_audio(&audio, SpeechTranscriptMode::Replace)
+    })();
+
+    let _ = close_public_session(&session);
+    if let Some((session, _)) = text_session {
+        let _ = close_public_session(&session);
     }
+    result?;
+    tx.send(SpeechEvent::Done)?;
+    Ok(())
 }
 
-enum SpeechStreamEvent {
-    Text(String, bool),
-    RequestDone(anyhow::Result<()>),
+impl SpeechTranscriptMode {
+    fn send(
+        self,
+        tx: &std::sync::mpsc::Sender<SpeechEvent>,
+        token: &str,
+        transcript: &str,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Replace => tx.send(SpeechEvent::Transcript(transcript.to_string()))?,
+            Self::Append if !token.is_empty() => {
+                tx.send(SpeechEvent::AppendTranscript(token.to_string()))?;
+            }
+            Self::Append => {}
+        }
+        Ok(())
+    }
 }
 
 fn read_audio_range(path: &Path, start: u64, end: u64) -> anyhow::Result<Vec<u8>> {
@@ -2963,10 +2926,6 @@ fn read_audio_range(path: &Path, start: u64, end: u64) -> anyhow::Result<Vec<u8>
     let mut bytes = vec![0_u8; len as usize];
     file.read_exact(&mut bytes)?;
     Ok(bytes)
-}
-
-fn end_speech_session(session_handle: &OwnedObjectPath) {
-    let _ = close_public_session(session_handle);
 }
 
 fn describe_image(

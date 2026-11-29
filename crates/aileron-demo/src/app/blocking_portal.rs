@@ -37,11 +37,17 @@ impl<'a> BlockingProxy<'a> {
 
 pub(super) struct SignalIterator(Option<SignalStream<'static>>);
 
+impl SignalIterator {
+    pub(super) async fn next_async(&mut self) -> Option<Message> {
+        self.0.as_mut()?.next().await
+    }
+}
+
 impl Iterator for SignalIterator {
     type Item = Message;
 
     fn next(&mut self) -> Option<Self::Item> {
-        block_on(self.0.as_mut()?.next())
+        block_on(self.next_async())
     }
 }
 

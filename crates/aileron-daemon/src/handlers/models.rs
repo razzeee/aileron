@@ -85,7 +85,7 @@ impl VarlinkInterface for ModelsHandler {
                                 image_ref: image.image_ref.clone(),
                             })
                             .collect(),
-                        use_cases: profile.effective_use_cases(),
+                        use_cases: profile.use_cases.clone(),
                         specializations: Some(profile.specializations.clone()),
                         assigned_use_cases,
                         size_bytes: profile_artifact_size_bytes(&profile.artifact_path),
@@ -761,8 +761,8 @@ fn catalog_profile_is_compatible(profile: &manifests::CatalogProfileInfo) -> boo
 }
 
 fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<()> {
-    for use_case in profile.effective_use_cases() {
-        if !profile_can_handle_use_case(profile, &use_case) {
+    for use_case in &profile.use_cases {
+        if !profile_can_handle_use_case(profile, use_case) {
             anyhow::bail!(
                 "profile {} cannot provide {use_case}: vision-foundation requires a task-matched Ultralytics model.pt artifact",
                 profile.profile_id
@@ -2885,7 +2885,7 @@ async fn register_profile(
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let mut guard = state.0.lock().await;
     let profile_id = profile.profile_id.clone();
-    let suggested = profile.effective_use_cases();
+    let suggested = profile.use_cases.clone();
     let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
     *epoch = epoch.saturating_add(1);
     state.set_profile_epoch(&profile_id, *epoch);
@@ -3407,11 +3407,11 @@ mod tests {
     }
 
     #[test]
-    fn whisper_transcribe_profile_supports_speech_translate() {
+    fn speech_translation_requires_an_explicit_use_case() {
         let profile =
             profile_with_runtime_and_use_cases("llm-vision-whisper", &["speech.transcribe"]);
 
-        assert!(profile_supports_use_case(&profile, "speech.translate"));
+        assert!(!profile_supports_use_case(&profile, "speech.translate"));
         assert!(!profile_supports_use_case(&profile, "speech.synthesize"));
     }
 
