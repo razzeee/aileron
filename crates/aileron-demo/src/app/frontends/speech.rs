@@ -1,6 +1,4 @@
-use super::super::{
-    SpeechEvent, friendly_error, live_transcribe_recording, temp_audio_path, transcribe_recording,
-};
+use super::super::{SpeechEvent, friendly_error, process_speech_recording, temp_audio_path};
 use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{
@@ -35,6 +33,7 @@ struct SpeechUi {
     live_transcribe_button: Button,
     live_translate_button: Button,
     source_language_hint_entry: Entry,
+    target_language_entry: Entry,
     status_spinner: Spinner,
     status_title: Label,
     status_detail: Label,
@@ -50,7 +49,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
     vbox.append(
         &Label::builder()
-            .label("Record microphone audio, transcribe it after capture, or stream provisional Speech results while recording.")
+            .label("Record microphone audio to transcribe it or translate it into the target language. Live mode shows provisional results while you record.")
             .xalign(0.0)
             .wrap(true)
             .build(),
@@ -77,19 +76,32 @@ pub(crate) fn build_page() -> gtk4::Widget {
     button_row.append(&live_translate_button);
     vbox.append(&button_row);
 
-    let hint_row = Box::new(Orientation::Horizontal, 8);
-    hint_row.append(
-        &Label::builder()
-            .label("Source language hint")
-            .xalign(0.0)
-            .build(),
-    );
+    let language_fields = gtk4::Grid::builder()
+        .column_spacing(8)
+        .row_spacing(8)
+        .build();
+    let source_label = Label::with_mnemonic("_Source language hint");
+    source_label.set_xalign(0.0);
     let source_language_hint_entry = Entry::builder()
         .placeholder_text("Optional, e.g. de or en")
         .hexpand(true)
         .build();
-    hint_row.append(&source_language_hint_entry);
-    vbox.append(&hint_row);
+    source_label.set_mnemonic_widget(Some(&source_language_hint_entry));
+    language_fields.attach(&source_label, 0, 0, 1, 1);
+    language_fields.attach(&source_language_hint_entry, 1, 0, 1, 1);
+
+    let target_label = Label::with_mnemonic("_Target language");
+    target_label.set_xalign(0.0);
+    let target_language_entry = Entry::builder()
+        .text("English")
+        .placeholder_text("Language name, e.g. Spanish")
+        .tooltip_text("Applies to Translate Audio and Live Translate. Leave blank for English.")
+        .hexpand(true)
+        .build();
+    target_label.set_mnemonic_widget(Some(&target_language_entry));
+    language_fields.attach(&target_label, 0, 1, 1, 1);
+    language_fields.attach(&target_language_entry, 1, 1, 1, 1);
+    vbox.append(&language_fields);
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -131,7 +143,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .hexpand(true)
         .vexpand(true)
         .build();
-    vbox.append(&Label::builder().label("Transcript").xalign(0.0).build());
+    vbox.append(&Label::builder().label("Result").xalign(0.0).build());
     vbox.append(
         &ScrolledWindow::builder()
             .child(&transcript_view)
@@ -151,6 +163,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         live_transcribe_button,
         live_translate_button,
         source_language_hint_entry,
+        target_language_entry,
         status_spinner,
         status_title,
         status_detail,
@@ -175,28 +188,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
         &ui,
         &last_audio,
         &ui.transcribe_button,
-        "speech.transcribe",
+        false,
         "transcribing",
     );
-    wire_asr_action(
-        &ui,
-        &last_audio,
-        &ui.translate_button,
-        "speech.translate",
-        "translating",
-    );
-    wire_live_action(
-        &ui,
-        &last_audio,
-        &ui.live_transcribe_button,
-        "speech.transcribe",
-    );
-    wire_live_action(
-        &ui,
-        &last_audio,
-        &ui.live_translate_button,
-        "speech.translate",
-    );
+    wire_asr_action(&ui, &last_audio, &ui.translate_button, true, "translating");
+    wire_live_action(&ui, &last_audio, &ui.live_transcribe_button, false);
+    wire_live_action(&ui, &last_audio, &ui.live_translate_button, true);
 
     scrollable_page(&vbox)
 }
@@ -264,7 +261,7 @@ fn wire_asr_action(
     ui: &SpeechUi,
     last_audio: &Rc<RefCell<Option<PathBuf>>>,
     action_button: &Button,
-    use_case: &'static str,
+    translate: bool,
     verb: &'static str,
 ) {
     let ui = ui.clone();
@@ -281,18 +278,24 @@ fn wire_asr_action(
         ui.transcript_buffer.set_text("");
         ui.status_spinner.start();
         ui.status_title.set_text("Creating Speech session");
-        ui.status_detail.set_text(&format!(
-            "Opening an {use_case} session through the portal..."
-        ));
+        ui.status_detail
+            .set_text("Opening a Speech session through the portal...");
         set_processing_controls(&ui);
         let source_language_hint = ui.source_language_hint_entry.text().trim().to_string();
+        let target_language = translate.then(|| ui.target_language_entry.text());
 
         let (tx, rx) = std::sync::mpsc::channel::<SpeechEvent>();
         start_speech_event_pump(ui.clone(), last_audio.clone(), rx);
 
         let error_tx = tx.clone();
         std::thread::spawn(move || {
-            if let Err(e) = transcribe_recording(&path, use_case, &source_language_hint, tx) {
+            if let Err(e) = process_speech_recording(
+                &path,
+                &source_language_hint,
+                target_language.as_deref(),
+                None,
+                tx,
+            ) {
                 eprintln!("[aileron-demo] speech error: {e}");
                 let _ = error_tx.send(SpeechEvent::Error(friendly_error(&e)));
             }
@@ -304,7 +307,7 @@ fn wire_live_action(
     ui: &SpeechUi,
     last_audio: &Rc<RefCell<Option<PathBuf>>>,
     action_button: &Button,
-    use_case: &'static str,
+    translate: bool,
 ) {
     let ui = ui.clone();
     let last_audio = last_audio.clone();
@@ -334,20 +337,25 @@ fn wire_live_action(
         *last_audio.borrow_mut() = None;
         ui.transcript_buffer.set_text("");
         ui.status_spinner.start();
-        ui.status_title.set_text("Live transcription running");
+        ui.status_title.set_text("Live speech processing");
         ui.status_detail
             .set_text("Speak now. Interim text may change after the final pass.");
         set_recording_controls(&ui);
         let source_language_hint = ui.source_language_hint_entry.text().trim().to_string();
+        let target_language = translate.then(|| ui.target_language_entry.text());
 
         let (tx, rx) = std::sync::mpsc::channel::<SpeechEvent>();
         start_speech_event_pump(ui.clone(), last_audio.clone(), rx);
 
         let error_tx = tx.clone();
         std::thread::spawn(move || {
-            if let Err(e) =
-                live_transcribe_recording(path, use_case, &source_language_hint, stop, tx)
-            {
+            if let Err(e) = process_speech_recording(
+                &path,
+                &source_language_hint,
+                target_language.as_deref(),
+                Some(&stop),
+                tx,
+            ) {
                 eprintln!("[aileron-demo] live speech error: {e}");
                 let _ = error_tx.send(SpeechEvent::Error(friendly_error(&e)));
             }
@@ -427,6 +435,7 @@ fn set_recording_controls(ui: &SpeechUi) {
     ui.live_transcribe_button.set_sensitive(false);
     ui.live_translate_button.set_sensitive(false);
     ui.source_language_hint_entry.set_sensitive(false);
+    ui.target_language_entry.set_sensitive(false);
 }
 
 fn set_processing_controls(ui: &SpeechUi) {
@@ -437,6 +446,7 @@ fn set_processing_controls(ui: &SpeechUi) {
     ui.live_transcribe_button.set_sensitive(false);
     ui.live_translate_button.set_sensitive(false);
     ui.source_language_hint_entry.set_sensitive(false);
+    ui.target_language_entry.set_sensitive(false);
 }
 
 fn set_idle_controls(ui: &SpeechUi, has_audio: bool) {
@@ -447,6 +457,7 @@ fn set_idle_controls(ui: &SpeechUi, has_audio: bool) {
     ui.live_transcribe_button.set_sensitive(true);
     ui.live_translate_button.set_sensitive(true);
     ui.source_language_hint_entry.set_sensitive(true);
+    ui.target_language_entry.set_sensitive(true);
 }
 
 fn start_pw_record(path: &Path) -> std::io::Result<Child> {

@@ -9,8 +9,6 @@ use sha2::{Digest, Sha256};
 
 use crate::hardware::Variant;
 
-const ML_RUNTIME_ID: &str = "llm-vision-whisper";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeImage {
     pub variant: String,
@@ -79,8 +77,15 @@ impl ProfileStore {
             }
             let data = std::fs::read_to_string(&path)
                 .with_context(|| format!("read profile {}", path.display()))?;
-            let profile: Profile = serde_json::from_str(&data)
+            let mut profile: Profile = serde_json::from_str(&data)
                 .with_context(|| format!("parse profile {}", path.display()))?;
+            if profile.supports_use_case("speech.translate")
+                && let Some(manifest_path) =
+                    crate::manifests::find_model_manifest(&profile.profile_id)?
+            {
+                let manifest = crate::manifests::read_model_manifest_path(&manifest_path)?;
+                profile.apply_catalog_speech_capability(&manifest);
+            }
             profiles.insert(profile.profile_id.clone(), profile);
         }
 
@@ -133,21 +138,28 @@ impl ProfileStore {
 }
 
 impl Profile {
-    pub fn effective_use_cases(&self) -> Vec<String> {
-        let mut use_cases = self.use_cases.clone();
-        if self.implies_use_case("speech.translate")
-            && !use_cases
-                .iter()
-                .any(|use_case| use_case == "speech.translate")
-        {
-            use_cases.push("speech.translate".to_string());
-        }
-        use_cases
-    }
-
     pub fn supports_use_case(&self, use_case: &str) -> bool {
         self.use_cases.iter().any(|supported| supported == use_case)
-            || self.implies_use_case(use_case)
+    }
+
+    fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
+        // Apply catalog corrections to older installs of the same runtime and artifacts.
+        if self.runtime_id == manifest.runtime_id
+            && !manifest.artifacts.is_empty()
+            && self.artifact_hashes.len() == manifest.artifacts.len()
+            && manifest.artifacts.iter().all(|declared| {
+                self.artifact_hashes.iter().any(|installed| {
+                    installed.filename == declared.filename
+                        && installed.sha256.eq_ignore_ascii_case(&declared.sha256)
+                })
+            })
+            && !manifest
+                .use_cases
+                .iter()
+                .any(|case| case == "speech.translate")
+        {
+            self.use_cases.retain(|case| case != "speech.translate");
+        }
     }
 
     pub fn runtime_image_for(&self, detected: Variant) -> Option<&str> {
@@ -186,15 +198,6 @@ impl Profile {
             }
         }
         candidates
-    }
-
-    fn implies_use_case(&self, use_case: &str) -> bool {
-        use_case == "speech.translate"
-            && self.runtime_id == ML_RUNTIME_ID
-            && self
-                .use_cases
-                .iter()
-                .any(|supported| supported == "speech.transcribe")
     }
 }
 
@@ -340,6 +343,42 @@ mod tests {
             installed_at: "2026-06-14T00:00:00Z".to_string(),
             source: "user".to_string(),
         }
+    }
+
+    #[test]
+    fn catalog_translation_correction_only_applies_to_matching_artifacts() {
+        let mut profile = profile_with_runtime_images(Vec::new());
+        profile.use_cases.push("speech.translate".to_string());
+        profile.artifact_hashes.push(ArtifactHash {
+            role: "model".to_string(),
+            filename: "model.bin".to_string(),
+            sha256: "a".repeat(64),
+        });
+        let mut manifest = crate::manifests::parse_model_manifest_json(
+            &serde_json::json!({
+                "profile_id": "profile",
+                "model_id": "model",
+                "runtime_id": "runtime",
+                "tier": "balanced",
+                "use_cases": ["speech.transcribe"],
+                "artifacts": [{
+                    "role": "model",
+                    "url": "https://example.org/model.bin",
+                    "filename": "model.bin",
+                    "sha256": "b".repeat(64),
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        profile.apply_catalog_speech_capability(&manifest);
+        assert!(profile.supports_use_case("speech.translate"));
+
+        manifest.artifacts[0].sha256 = "A".repeat(64);
+        profile.apply_catalog_speech_capability(&manifest);
+        assert!(profile.supports_use_case("speech.transcribe"));
+        assert!(!profile.supports_use_case("speech.translate"));
     }
 
     #[test]

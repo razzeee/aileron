@@ -2573,6 +2573,12 @@ fn validate_runtime_profile_compatibility(
     use_case: &str,
     profile: &crate::profiles::Profile,
 ) -> Result<(), String> {
+    if use_case == "speech.translate" && !profile.supports_use_case(use_case) {
+        return Err(format!(
+            "profile {} cannot translate speech into English; assign a translation-capable model",
+            profile.profile_id
+        ));
+    }
     if profile.runtime_id != "vision-foundation" {
         return Ok(());
     }
