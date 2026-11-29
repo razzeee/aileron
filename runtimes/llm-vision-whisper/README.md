@@ -109,3 +109,23 @@ Use digest-pinned refs, such as `image@sha256:...`, for distribution manifests.
 | `N_GPU_LAYERS` | `0` on CPU; `-1` on GPU variants unless llmfit selects CPU-only or the manifest sets an explicit value | llama.cpp layers to offload; daemon starts GPU variants at `-1` and retries lower values unless explicitly set |
 | `N_THREADS` | all cores on CPU, up to 4 on accelerators | CPU helper threads used by llama.cpp and whisper.cpp |
 | `AILERON_DEVICE` | `cpu` | Device selected by the daemon (`cpu`, `cuda`, `rocm`, or `vulkan`) |
+
+For text-generation-only profiles on Vulkan, the adapter bounds the physical
+prompt batch when a single render device reports its VRAM capacity. Long prompts
+are processed in chunks within the same `N_CTX` context window. Profiles that
+support embeddings retain full-context batches so that one input can be pooled
+as a whole.
+
+To benchmark an already authorized `language.summarize` app, run:
+
+```sh
+python3 runtimes/llm-vision-whisper/bench/time_generation.py \
+  --socket "$XDG_RUNTIME_DIR/aileron.socket" --app-id org.aileron.Benchmark --tokens 1024
+```
+
+The report separates prewarm time, time to the first answer, and completion
+time. A `null` first-answer time means no answer text arrived; check the finish
+reason and token usage. For supported thinking models, `--include-reasoning`
+also records time to the first reasoning event. By default each repetition
+uses a fresh session. Pass `--reuse-session` to measure repeated prompts with
+session-scoped prefix reuse.

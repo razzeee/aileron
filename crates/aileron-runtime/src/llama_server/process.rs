@@ -42,6 +42,43 @@ fn number(name: &str, default: i32, min: i32) -> Result<i32> {
     Ok(value)
 }
 
+fn single_gpu_vram_bytes() -> Option<u64> {
+    // With multiple render nodes we cannot tell which device llama-server
+    // will use. Unknown capacity keeps the existing launch configuration.
+    let mut devices = std::fs::read_dir("/dev/dri").ok()?.filter_map(|entry| {
+        let name = entry.ok()?.file_name();
+        name.to_str()?
+            .strip_prefix("renderD")?
+            .parse::<u32>()
+            .ok()?;
+        Some(name)
+    });
+    let device = devices.next()?;
+    if devices.next().is_some() {
+        return None;
+    }
+    let path = Path::new("/sys/class/drm")
+        .join(device)
+        .join("device/mem_info_vram_total");
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|bytes| *bytes > 0)
+}
+
+fn physical_batch_size(ctx: i32, model_bytes: u64, vram_bytes: Option<u64>) -> i32 {
+    let Some(vram) = vram_bytes else { return ctx };
+    // Generation can prefill in pieces. Leave room for the KV cache and the
+    // compute graph when weights alone occupy at least half the device.
+    ctx.min(if model_bytes >= vram.div_ceil(2) {
+        256
+    } else {
+        1024
+    })
+}
+
 fn stop(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
@@ -105,6 +142,15 @@ impl Server {
         let projector =
             PathBuf::from(env::var("MMPROJ_PATH").unwrap_or_else(|_| "/model/mmproj.gguf".into()));
         let has_vision = projector.is_file();
+        let ubatch = if device == "vulkan"
+            && gpu != 0
+            && !has_vision
+            && env::var("AILERON_TEXT_GENERATION_ONLY").as_deref() == Ok("1")
+        {
+            physical_batch_size(ctx, model.metadata()?.len(), single_gpu_vram_bytes())
+        } else {
+            ctx
+        };
         let directory = tempfile::Builder::new()
             .prefix("aileron-llama-")
             .tempdir_in("/tmp")?;
@@ -148,7 +194,7 @@ impl Server {
                 "--batch-size",
                 &ctx.to_string(),
                 "--ubatch-size",
-                &ctx.to_string(),
+                &ubatch.to_string(),
             ]);
         if has_vision {
             let projector = projector.canonicalize()?;
@@ -264,6 +310,15 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_generation_batch_respects_context_and_known_capacity() {
+        assert_eq!(physical_batch_size(16384, 5, Some(6)), 256);
+        assert_eq!(physical_batch_size(16384, 3, Some(6)), 256);
+        assert_eq!(physical_batch_size(16384, 1, Some(6)), 1024);
+        assert_eq!(physical_batch_size(128, 3, Some(6)), 128);
+        assert_eq!(physical_batch_size(16384, 3, None), 16384);
+    }
 
     #[test]
     fn child_logs_cannot_trigger_early_readiness() {

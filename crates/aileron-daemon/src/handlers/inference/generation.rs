@@ -267,8 +267,8 @@ async fn generate(
                 options.source_language_hint.as_deref().unwrap_or_default(),
                 options.target_language_hint.as_deref().unwrap_or_default(),
             ));
-            runtime.prompt = Some(prompt.clone());
-            runtime.input = input.clone();
+            runtime.prompt = Some(prompt);
+            runtime.input = input;
             runtime.max_tokens = Some(max_tokens);
             runtime.temperature = options.temperature;
             runtime.thinking = options.thinking.clone();
@@ -320,25 +320,24 @@ async fn generate(
                     .map(Some)
                     .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()));
             }
+            let prompt = runtime.prompt.as_deref().unwrap_or_default();
+            let input = runtime.input.as_deref();
             let (epoch, context) = if let Some(results) = request.results {
                 let results: Vec<_> = results.into_iter().map(varlink_tool_result).collect();
                 let prepared = conversation
                     .lock()
                     .unwrap()
-                    .continue_with(&results, &prompt, input.as_deref())
+                    .continue_with(&results, prompt, input)
                     .map_err(|e| GenerationError::InvalidInput(e.to_string()))?;
                 runtime.tool_results = Some(results);
                 prepared
             } else if guided {
-                conversation
-                    .lock()
-                    .unwrap()
-                    .start(&prompt, input.as_deref())
+                conversation.lock().unwrap().start(prompt, input)
             } else {
                 (0, Value::Null)
             };
             if guided {
-                runtime.tool_context = Some(context.clone());
+                runtime.tool_context = Some(context);
             }
             let mut reply_error = None;
             let execution_start = std::time::Instant::now();
@@ -374,10 +373,11 @@ async fn generate(
                 if let Some(calls) = value.get("tool_calls") {
                     let calls: Vec<crate::container::ToolCall> =
                         serde_json::from_value(calls.clone())?;
-                    conversation
-                        .lock()
-                        .unwrap()
-                        .remember(epoch, &context, &calls)?;
+                    conversation.lock().unwrap().remember(
+                        epoch,
+                        runtime.tool_context.as_ref().unwrap_or(&Value::Null),
+                        &calls,
+                    )?;
                     let mut e = event("tool_calls");
                     e.tool_calls = Some(varlink_tool_calls(calls));
                     events.push(e);

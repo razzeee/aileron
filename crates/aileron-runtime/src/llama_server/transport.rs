@@ -17,6 +17,9 @@ impl Transport {
         Ok(Self {
             client: Client::builder()
                 .unix_socket(socket.to_owned())
+                // A server can close its connection after a completed stream.
+                // Reconnect to the same private socket instead of replaying a POST.
+                .pool_max_idle_per_host(0)
                 .no_proxy()
                 .redirect(Policy::none())
                 .connect_timeout(Duration::from_secs(2))
@@ -121,6 +124,61 @@ mod tests {
         thread,
     };
 
+    fn consume_request(reader: &mut impl BufRead) {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; length]).unwrap();
+    }
+
+    #[test]
+    fn followup_request_does_not_reuse_a_closing_stream_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let worker = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                consume_request(&mut reader);
+                let event = b"data: [DONE]\n\n";
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", event.len()).unwrap();
+                socket.write_all(event).unwrap();
+                // The response is complete. This connection closes without
+                // serving another request, even if a client has sent one.
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut byte = [0];
+                assert_eq!(
+                    reader.read(&mut byte).unwrap(),
+                    0,
+                    "request reused stream socket"
+                );
+            }
+        });
+        let client = Transport::new(&path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .generate(&serde_json::json!({}))
+                    .unwrap()
+                    .text()
+                    .unwrap(),
+                "data: [DONE]\n\n"
+            );
+        }
+        worker.join().unwrap();
+    }
+
     #[test]
     fn unix_transport_decodes_chunked_body_and_refuses_redirects() {
         for kind in ["stream", "redirect", "context"] {
@@ -130,19 +188,7 @@ mod tests {
             let worker = thread::spawn(move || {
                 let (mut socket, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(socket.try_clone().unwrap());
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                consume_request(&mut reader);
                 if kind == "redirect" {
                     socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/escape\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 } else if kind == "context" {
