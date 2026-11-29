@@ -1823,6 +1823,7 @@ async fn resolve_session_runtime(
     session_id: &str,
     validate_use_case: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
+    let started_at = std::time::Instant::now();
     let mut guard = state.0.lock().await;
     let resolved = match guard.sessions.get(session_id) {
         Some(session) => {
@@ -1860,6 +1861,8 @@ async fn resolve_session_runtime(
     let _ = guard
         .permissions
         .touch(&resolved.app_id, &resolved.use_case);
+    tracing::info!(event = "inference_resolved", session_id, profile_id = %resolved.profile_id,
+        resolve_ms = observability::elapsed_ms(started_at), "resolved inference session");
     Ok(resolved)
 }
 
@@ -2019,6 +2022,8 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
 ) -> Result<T, E> {
     let cancellation = RequestCancellation::for_epoch(state, session_id, resolved.request_epoch);
     let mut op = Some(op);
+    let mut prepare_time = Duration::ZERO;
+    let mut lock_time = Duration::ZERO;
     let expected_use_case = resolved.use_case.clone();
     let started_at = observability::log_inference_request_started(inference_request_fields(
         method, session_id, &resolved,
@@ -2061,9 +2066,10 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
             tokio::time::sleep(Duration::from_millis(25)).await;
             continue;
         }
-        let (handle, spawned) = match model_container(state, session_id, &resolved, execution_mode)
-            .await
-        {
+        let preparing = std::time::Instant::now();
+        let prepared = model_container(state, session_id, &resolved, execution_mode).await;
+        prepare_time += preparing.elapsed();
+        let (handle, spawned) = match prepared {
             Ok(container) => container,
             Err(reason) if is_startup_finalizing_retry(&reason) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2102,7 +2108,10 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
             }
         };
         {
-            let mut container = match lock_container_for_session(cancellation, &handle, spawned) {
+            let locking = std::time::Instant::now();
+            let locked = lock_container_for_session(cancellation, &handle, spawned);
+            lock_time += locking.elapsed();
+            let mut container = match locked {
                 Ok(container) => container,
                 Err(LockContainerError::Retry) => continue,
                 Err(LockContainerError::Failed(reason)) => {
@@ -2220,6 +2229,13 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
 
                 let op = op.take().expect("container operation called once");
                 let cancel_watcher = cancellation.spawn_watcher(&handle);
+                tracing::info!(event = "inference_dispatched", method, session_id,
+                    profile_id = %resolved.profile_id,
+                    container_source = observability::container_source(spawned),
+                    prepare_ms = prepare_time.as_millis() as u64,
+                    lock_wait_ms = lock_time.as_millis() as u64,
+                    before_execution_ms = observability::elapsed_ms(started_at),
+                    "inference ready to execute");
                 let mut result = op(&mut container, &handle, spawned);
                 cancel_watcher.stop();
                 if result.is_err()

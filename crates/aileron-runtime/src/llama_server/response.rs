@@ -1,4 +1,5 @@
 use std::io::BufRead;
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -10,6 +11,7 @@ const MAX_STRUCTURED_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) fn translate(
     req: &Request,
+    started: Instant,
     input: impl BufRead,
     mut send: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
@@ -20,6 +22,10 @@ pub(super) fn translate(
     let mut answer = String::new();
     let mut finish = None;
     let mut usage = None;
+    let mut engine = Value::Null;
+    let mut first_reasoning_ms = None;
+    let mut last_reasoning_ms = None;
+    let mut first_content_ms = None;
     let mut tool_calls = super::tools::Calls::default();
     let mut tool_reasoning = String::new();
     read_events(input, |data| {
@@ -33,6 +39,15 @@ pub(super) fn translate(
         if let Some(value) = chunk.get("usage").filter(|v| v.is_object()) {
             usage = Some(value.clone());
         }
+        if let Some(timings) = chunk.get("timings") {
+            engine = json!({
+                "prompt_ms": timings["prompt_ms"].as_f64(),
+                "decode_ms": timings["predicted_ms"].as_f64(),
+                "prompt_evaluated_tokens": timings["prompt_n"].as_u64(),
+                "cached_tokens": timings["cache_n"].as_u64(),
+                "decoded_tokens": timings["predicted_n"].as_u64(),
+            });
+        }
         let choices = chunk["choices"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("server event has no choices array"))?;
@@ -43,6 +58,22 @@ pub(super) fn translate(
                 "unexpected server choice index"
             );
             let delta = &choice["delta"];
+            if delta["reasoning_content"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+            {
+                let ms = started.elapsed().as_millis() as u64;
+                first_reasoning_ms.get_or_insert(ms);
+                last_reasoning_ms = Some(ms);
+            }
+            if first_content_ms.is_none()
+                && (delta["content"].as_str().is_some_and(|s| !s.is_empty())
+                    || delta["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty()))
+            {
+                first_content_ms = Some(started.elapsed().as_millis() as u64);
+            }
             if req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                 && let Some(text) = delta["reasoning_content"].as_str()
             {
@@ -96,6 +127,11 @@ pub(super) fn translate(
     let finish =
         finish.ok_or_else(|| anyhow::anyhow!("server completed without a finish reason"))?;
     let mut terminal = json!({"id":req.id,"done":true,"finish_reason":finish});
+    terminal["timing_passes"] = json!([{
+        "first_reasoning_ms":first_reasoning_ms, "last_reasoning_ms":last_reasoning_ms,
+        "first_content_ms":first_content_ms, "engine":engine,
+        "elapsed_ms":started.elapsed().as_millis() as u64
+    }]);
     if let Some(usage) = usage {
         terminal["usage"] = usage;
     }
@@ -138,7 +174,7 @@ mod tests {
         }
         let req: Request = serde_json::from_value(json!({"id":"test","type":kind})).unwrap();
         let mut output = Vec::new();
-        let result = translate(&req, Cursor::new(data), |v| {
+        let result = translate(&req, Instant::now(), Cursor::new(data), |v| {
             output.push(v);
             Ok(())
         });
@@ -165,6 +201,11 @@ mod tests {
         assert_eq!(output[0], json!({"id":"test","token":"answer"}));
         assert_eq!(output[1]["usage"]["completion_tokens"], 42);
         assert_eq!(output[1]["finish_reason"], "length");
+        let pass = &output[1]["timing_passes"][0];
+        assert!(pass["first_reasoning_ms"].is_u64());
+        assert!(pass["last_reasoning_ms"].is_u64());
+        assert!(pass["first_content_ms"].is_u64());
+        assert!(!output[1].to_string().contains("secret"));
     }
 
     #[test]
@@ -237,7 +278,7 @@ mod tests {
         );
         let data = format!("data: {chunk}\n\ndata: [DONE]\n\n");
         let mut events = Vec::new();
-        translate(&req, Cursor::new(data), |event| {
+        translate(&req, Instant::now(), Cursor::new(data), |event| {
             events.push(event);
             Ok(())
         })

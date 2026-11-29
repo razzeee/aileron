@@ -3202,6 +3202,8 @@ fn describe_spawn_attempt(attempt: &RuntimeSpawnAttempt) -> String {
 #[derive(Serialize)]
 pub(crate) struct ContainerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prompt_cache_session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) tool_context: Option<Value>,
     pub(crate) id: String,
     r#type: String,
@@ -3253,6 +3255,7 @@ pub(crate) struct ContainerRequest {
 impl ContainerRequest {
     pub(crate) fn new(id: String, request_type: &str) -> Self {
         Self {
+            prompt_cache_session: None,
             tool_context: None,
             thinking: None,
             reasoning_effort: None,
@@ -5244,6 +5247,34 @@ for line in sys.stdin:
         assert!(!snapshots[0].1);
         assert!(snapshots[1].1);
         assert_eq!(snapshots[0].0, snapshots[1].0);
+
+        // The daemon mints the session IDs. Only consecutive text turns from
+        // the same session may share evaluated prompt tokens on this slot.
+        for (session, expect_reuse) in [
+            ("one", false),
+            ("one", true),
+            ("two", false),
+            ("one", false),
+        ] {
+            let mut request = ContainerRequest::new(Uuid::new_v4().to_string(), "generate");
+            request.prompt_cache_session = Some(session.into());
+            request.prompt = Some("Answer briefly: what color is the sky?".into());
+            request.max_tokens = Some(1);
+            let mut cached_tokens = None;
+            container
+                .stream_generation(&request, |event| {
+                    if event["done"] == true {
+                        cached_tokens =
+                            event["timing_passes"][0]["engine"]["cached_tokens"].as_u64();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(
+                cached_tokens.expect("server cache telemetry") > 0,
+                expect_reuse
+            );
+        }
 
         let oversized = "word ".repeat(5000);
         let error = container

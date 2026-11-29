@@ -81,6 +81,7 @@ pub fn run() -> Result<()> {
     provenance["reasoning"] = capabilities.json();
     eprintln!("[aileron-runtime-metadata] {provenance}");
     eprintln!("[llama-server-adapter] ready");
+    let mut last_session = None;
     for line in std::io::stdin().lock().lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -107,6 +108,7 @@ pub fn run() -> Result<()> {
             continue;
         }
         if req.request_type == "embed" {
+            last_session = None;
             match embeddings::embed(&server.transport, &req) {
                 Ok(value) => send(value)?,
                 Err(error) => {
@@ -164,6 +166,18 @@ pub fn run() -> Result<()> {
         }
         // The rendered HTTP body owns the input now. Keep only response context
         // while decoding, especially for large base64 images and tool history.
+        // Multimodal placeholder tokens alone cannot establish image identity.
+        let session = req.prompt_cache_session.take().filter(|id| {
+            !id.is_empty()
+                && body["messages"].as_array().is_some_and(|messages| {
+                    messages
+                        .iter()
+                        .all(|message| !message["content"].is_array())
+                })
+        });
+        body["cache_prompt"] = json!(session.is_some() && session == last_session);
+        // A failed or only partly evaluated turn must not authorize reuse.
+        last_session = None;
         req.input = None;
         req.image = None;
         req.tool_context = None;
@@ -201,6 +215,7 @@ pub fn run() -> Result<()> {
             // Broken transport state must not be reused or partially replayed.
             return Err(error);
         }
+        last_session = session;
     }
     Ok(())
 }

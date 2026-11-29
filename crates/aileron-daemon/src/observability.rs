@@ -289,7 +289,7 @@ pub(crate) fn inference_failure_code(reason: &str) -> &'static str {
     }
 }
 
-fn elapsed_ms(started_at: Instant) -> u64 {
+pub(crate) fn elapsed_ms(started_at: Instant) -> u64 {
     started_at.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
