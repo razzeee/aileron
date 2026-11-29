@@ -47,6 +47,8 @@ Recommended runtime dependencies:
 
 Until those public model interfaces are available in a released `xdg-desktop-portal`, distributions need to package or carry the patched frontend from the `xdg-desktop-portal` submodule used by this repository. The frontend connects directly to the daemon’s Varlink socket.
 
+For interactive model permission prompts, ship `zenity` or `kdialog` with the frontend. If neither helper is available, the frontend cannot prompt for a new permission.
+
 On upgrade, retire the old `aileron-portal` binary, its user unit and D-Bus activation file, and its model portal descriptor and preference entries. Preserve preferences for unrelated desktop portals.
 
 Hardware-specific dependencies are supplied by the host GPU stack and by runtime images. Aileron does not require packagers to depend on CUDA, ROCm, or Vulkan globally.
