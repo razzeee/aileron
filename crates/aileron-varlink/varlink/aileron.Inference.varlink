@@ -154,7 +154,7 @@ type VisionDepthMap (
 method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability: ModelAvailability)
 
 # Create an inference session with stable system instructions.
-method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string)
+method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
 
 # Optionally start the container for the session's assigned profile before the
 # first user-visible response. First inference also starts it on demand; Prewarm
@@ -165,18 +165,18 @@ method Prewarm(session_id: string) -> ()
 # input_json is either content-part shorthand or a role-message array. A role-message
 # array is [{"role":"user|assistant|system|tool","content":[parts...]}].
 # media_paths contains readable request-scoped media paths referenced by fd_index.
-method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions) -> (event: GenerationEvent)
+method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 
 # Stream schema-valid guided output snapshots and tool calls as generation events.
 # The completed event is the final reply and has continues=false.
 # prompt is plain text or content-part/role-message JSON. media_paths contains readable request-scoped media paths referenced by fd_index.
-method StreamRespondGuided(session_id: string, prompt: string, media_paths: []string, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions) -> (event: GenerationEvent)
+method StreamRespondGuided(session_id: string, prompt: string, media_paths: []string, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 
 # Stream guided generation after the app executes or rejects requested tools.
-method StreamSubmitToolResultsGuided(session_id: string, prompt: string, media_paths: []string, results: []ToolResult, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions) -> (event: GenerationEvent)
+method StreamSubmitToolResultsGuided(session_id: string, prompt: string, media_paths: []string, results: []ToolResult, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 
 # Generation streams carry answer, reasoning, snapshot, tool-call and completion events.
-method GetReasoningCapabilities(session_id: string) -> (capabilities: ReasoningCapabilities)
+method GetReasoningCapabilities(session_id: string, request_number: ?int) -> (capabilities: ReasoningCapabilities)
 
 # Measure an initial generation request without changing conversation history.
 # guided selects the same input/field semantics as StreamRespondGuided.
@@ -192,47 +192,52 @@ type RequestMeasurement (
 # Stream embedding vectors for text. Session must have been created with use_case: language.embed
 # embedding: the embedding vector for the supplied text
 # embedding_pipeline_id: stable compatibility id; only compare vectors with the same value
-method StreamEmbed(session_id: string, text: string, options: EmbedOptions) -> (embedding: []float, embedding_pipeline_id: string)
+method StreamEmbed(session_id: string, text: string, options: EmbedOptions, request_number: ?int) -> (embedding: []float, embedding_pipeline_id: string)
 
 # Stream transcript or translation segments. Session must have been created with
 # use_case: speech.transcribe (verbatim, source language) or speech.translate (translated to English).
 # audio_path: readable path for 16 kHz mono f32le PCM bytes
 # The final reply has continues=false.
-method StreamTranscribe(session_id: string, audio_path: string, options: SpeechOptions) -> (token: string)
+method StreamTranscribe(session_id: string, audio_path: string, options: SpeechOptions, request_number: ?int) -> (token: string)
 
 # Stream validated interleaved PCM chunks. Session must have been created with
 # use_case: speech.synthesize. The final reply has continues=false.
-method StreamSynthesize(session_id: string, text: string, options: SynthesisOptions) -> (chunk: AudioChunk)
+method StreamSynthesize(session_id: string, text: string, options: SynthesisOptions, request_number: ?int) -> (chunk: AudioChunk)
 
 # Stream image description tokens. Session must have been created with vision.describe
 # image_path: readable path for PNG or JPEG bytes
 # instructions: optional per-image instructions
-method StreamDescribe(session_id: string, image_path: string, instructions: string, options: VisionOptions) -> (token: string)
+method StreamDescribe(session_id: string, image_path: string, instructions: string, options: VisionOptions, request_number: ?int) -> (token: string)
 
 # Stream OCR text tokens. Session must have been created with vision.ocr
 # image_path: readable path for PNG or JPEG bytes
 # instructions: optional per-image instructions
-method StreamOcr(session_id: string, image_path: string, instructions: string, options: VisionOptions) -> (token: string)
+method StreamOcr(session_id: string, image_path: string, instructions: string, options: VisionOptions, request_number: ?int) -> (token: string)
 
 # Stream identified objects in an image. Session must have been created with vision.detect
 # Coordinates are normalized to 0.0..1.0, relative to the image dimensions.
 # image_path: readable path for PNG or JPEG bytes
 # instructions: optional per-image instructions
-method StreamDetect(session_id: string, image_path: string, instructions: string, options: VisionOptions) -> (detections: []VisionDetection)
+method StreamDetect(session_id: string, image_path: string, instructions: string, options: VisionOptions, request_number: ?int) -> (detections: []VisionDetection)
 
 # Stream instance masks for an image. Session must have been created with vision.segment
 # Coordinates and prompt geometry are normalized to 0.0..1.0, relative to image dimensions.
 # image_path: readable path for PNG or JPEG bytes
 # instructions: optional per-image instructions; use points/boxes for geometric object selection.
-method StreamSegment(session_id: string, image_path: string, instructions: string, options: VisionSegmentOptions) -> (masks: []VisionMask)
+method StreamSegment(session_id: string, image_path: string, instructions: string, options: VisionSegmentOptions, request_number: ?int) -> (masks: []VisionMask)
 
 # Stream a dense depth map for an image. Session must have been created with vision.depth
 # image_path: readable path for PNG or JPEG bytes
 # instructions: optional per-image instructions
-method StreamDepth(session_id: string, image_path: string, instructions: string, options: VisionOptions) -> (depth: VisionDepthMap)
+method StreamDepth(session_id: string, image_path: string, instructions: string, options: VisionOptions, request_number: ?int) -> (depth: VisionDepthMap)
 
 # Stop active and pending work for a session without ending it. Later requests remain usable.
 method CancelActiveRequest(session_id: string) -> ()
+
+# For clients using strictly increasing positive request_number values per session.
+# Cancel that number, including before admission; repeated cancellation is idempotent.
+# Numbered requests are dispatched serially. Unnumbered calls use the legacy protocol.
+method CancelRequest(session_id: string, request_number: int) -> ()
 
 # End a session. The per-profile container remains pooled until idle timeout.
 method EndSession(session_id: string) -> ()

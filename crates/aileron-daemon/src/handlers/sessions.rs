@@ -155,6 +155,7 @@ mod tests {
 
     fn session(session_id: &str, profile_id: &str) -> Session {
         Session {
+            numbered_requests: Default::default(),
             tools: Default::default(),
             session_id: session_id.to_string(),
             app_id: "org.aileron.Test".to_string(),

@@ -235,6 +235,7 @@ mod tests {
             guard.sessions.insert(
                 id.into(),
                 crate::state::Session {
+                    numbered_requests: Default::default(),
                     session_id: id.into(),
                     app_id: app.into(),
                     use_case: case.into(),
@@ -256,7 +257,7 @@ mod tests {
         populate_sessions(&state).await;
         let tokens =
             ["active", "queued", "cold"].map(|id| RequestCancellation::for_session(&state, id));
-        for token in tokens {
+        for token in &tokens {
             assert!(token.ensure_not_cancelled().is_ok());
         }
 
@@ -264,7 +265,7 @@ mod tests {
             .await
             .unwrap();
 
-        for token in tokens {
+        for token in &tokens {
             assert_eq!(
                 token.ensure_not_cancelled(),
                 Err(request_execution::request_cancelled_reason())
@@ -290,7 +291,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(state.0.lock().await.sessions.len(), 2);
-        for token in tokens {
+        for token in &tokens {
             assert!(token.is_cancelled());
         }
     }
@@ -319,7 +320,7 @@ mod tests {
         .unwrap_err();
 
         assert!(error.is::<crate::permissions::UncertainCommit>());
-        for token in tokens {
+        for token in &tokens {
             assert!(token.is_cancelled());
         }
         let guard = state.0.lock().await;

@@ -4,6 +4,7 @@
 //! closure and per-session request epochs stop both active and still-loading
 //! inference without cancelling later requests in the same session.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread;
 use std::time::Duration;
@@ -40,34 +41,61 @@ impl Drop for ActiveContainerRequest<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct RequestCancellation<'a> {
-    state: &'a SharedState,
-    session_id: &'a str,
+#[derive(Clone)]
+pub(crate) struct RequestCancellation {
+    state: SharedState,
+    session_id: Arc<str>,
     epoch: u64,
+    scoped: Option<Arc<AtomicBool>>,
+    peer: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
-impl<'a> RequestCancellation<'a> {
-    #[cfg(test)]
-    pub(crate) fn for_session(state: &'a SharedState, session_id: &'a str) -> Self {
-        Self::for_epoch(state, session_id, state.request_epoch(session_id))
-    }
-
-    pub(crate) fn for_epoch(state: &'a SharedState, session_id: &'a str, epoch: u64) -> Self {
+impl RequestCancellation {
+    pub(crate) fn new(
+        state: &SharedState,
+        session_id: &str,
+        scoped: Option<Arc<AtomicBool>>,
+    ) -> Self {
         Self {
-            state,
-            session_id,
-            epoch,
+            state: state.clone(),
+            session_id: session_id.into(),
+            epoch: state.request_epoch(session_id),
+            peer: scoped
+                .as_ref()
+                .and_then(|_| crate::service::connection_peer()),
+            scoped,
         }
     }
 
-    pub(crate) fn is_cancelled(self) -> bool {
-        self.state.is_request_cancelled(self.session_id, self.epoch)
+    #[cfg(test)]
+    pub(crate) fn for_session(state: &SharedState, session_id: &str) -> Self {
+        Self::new(state, session_id, None)
     }
 
-    pub(crate) fn ensure_not_cancelled(self) -> Result<(), String> {
+    #[cfg(test)]
+    fn for_epoch(state: &SharedState, session_id: &str, epoch: u64) -> Self {
+        Self {
+            epoch,
+            ..Self::for_session(state, session_id)
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(crate::service::peer_disconnected)
+            || self
+                .scoped
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            || self
+                .state
+                .is_request_cancelled(&self.session_id, self.epoch)
+    }
+
+    pub(crate) fn ensure_not_cancelled(&self) -> Result<(), String> {
         if self.is_cancelled() {
-            Err(if self.state.is_session_cancelled(self.session_id) {
+            Err(if self.state.is_session_cancelled(&self.session_id) {
                 request_cancelled_reason()
             } else {
                 "container returned error request_cancelled: active request was stopped".to_owned()
@@ -78,7 +106,7 @@ impl<'a> RequestCancellation<'a> {
     }
 
     pub(crate) fn ensure_not_cancelled_or_terminate_spawned(
-        self,
+        &self,
         handle: &ContainerHandle,
         spawned: bool,
     ) -> Result<(), String> {
@@ -92,8 +120,8 @@ impl<'a> RequestCancellation<'a> {
         }
     }
 
-    pub(crate) fn spawn_watcher(self, handle: &ContainerHandle) -> CancelWatcher {
-        spawn_cancel_watcher(self.state, self.session_id, self.epoch, handle)
+    pub(crate) fn spawn_watcher(&self, handle: &ContainerHandle) -> CancelWatcher {
+        spawn_cancel_watcher(self.clone(), handle)
     }
 }
 
@@ -130,7 +158,7 @@ pub(crate) async fn finish_terminating_container_handles(
 }
 
 pub(crate) fn request_cancelled_reason() -> String {
-    "container returned error request_cancelled: session was closed".to_string()
+    "container returned error request_cancelled: request was cancelled".to_string()
 }
 
 pub(crate) fn background_preempted_reason() -> String {
@@ -166,19 +194,15 @@ impl Drop for CancelWatcher {
 }
 
 fn spawn_cancel_watcher(
-    state: &SharedState,
-    session_id: &str,
-    epoch: u64,
+    cancellation: RequestCancellation,
     handle: &ContainerHandle,
 ) -> CancelWatcher {
-    let state = state.clone();
-    let session_id = session_id.to_string();
     let handle = handle.clone();
     let stop = Arc::new((StdMutex::new(false), Condvar::new()));
     let thread_stop = stop.clone();
     let thread = thread::spawn(move || {
         loop {
-            if state.is_request_cancelled(&session_id, epoch) {
+            if cancellation.is_cancelled() {
                 handle.terminate();
                 break;
             }

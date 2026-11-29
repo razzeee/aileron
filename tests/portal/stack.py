@@ -151,7 +151,7 @@ def main():
                 assert time.monotonic() < deadline, "stack readiness/cleanup timed out"
                 time.sleep(0.02)
 
-        def management(method, **parameters):
+        def management(method, *, expected_error=None, **parameters):
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(5)
                 connection.connect(
@@ -167,6 +167,9 @@ def main():
                     assert chunk, "daemon closed management connection without replying"
                     response += chunk
                 result = json.loads(response.split(b"\0", 1)[0])
+                if expected_error:
+                    assert result.get("error") == expected_error, result
+                    return
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
@@ -263,11 +266,55 @@ def main():
                 use_case=use_case,
                 allowed=True,
             )
+            direct = management(
+                "aileron.Inference.CreateSession",
+                app_id=app_id,
+                use_case=use_case,
+                instructions="",
+            )
+            assert direct["request_scoped_cancellation"]
+            direct_id = direct["session_id"]
+            management(
+                "aileron.Inference.CancelRequest",
+                session_id=direct_id,
+                request_number=1,
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities",
+                session_id=direct_id,
+                request_number=1,
+                expected_error="aileron.Inference.RequestCancelled",
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities",
+                session_id=direct_id,
+                request_number=2,
+            )
+            print(
+                "PASS: cancel before daemon admission rejects the late numbered request"
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities", session_id=direct_id
+            )
+            management("aileron.Inference.EndSession", session_id=direct_id)
             allowed = create_session(bus, "allowed")
             assert allowed is not None and allowed.response == 0, allowed
             session = xdp.Session.from_response(bus, allowed)
             sessions = management("aileron.Sessions.ListActive")["sessions"]
             assert len(sessions) == 1 and sessions[0]["app_id"] == app_id, sessions
+            management(
+                "aileron.Inference.CancelRequest",
+                session_id=sessions[0]["session_id"],
+                request_number=1,
+            )
+            first = xdp.Request(bus, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_text","text":"cancelled before admission"}]',
+                media_fds=dbus.Array([], signature="h"),
+                options={},
+            )
+            assert first.response != 0, first
             tokens = []
             match = bus.add_signal_receiver(
                 lambda *event: tokens.append(event),
@@ -401,6 +448,30 @@ def main():
                     fcntl.ioctl(pipe, termios.FIONREAD, queued)
                     return bool(queued[0] and replies) or bool(close_errors)
 
+                # The runtime is stopped inside a later request. A delayed cancel
+                # for the first request on this session must leave it running.
+                surviving = xdp.Request(bus, interface)
+                interface.StreamResponse(
+                    session.handle,
+                    '[{"type":"input_text","text":"surviving request"}]',
+                    dbus.Array([], signature="h"),
+                    {"handle_token": surviving.handle_token},
+                    reply_handler=lambda handle: replies.append(str(handle)),
+                    error_handler=close_errors.append,
+                )
+                xdp.wait_for(queued_at_runtime)
+                assert not close_errors and replies == [surviving.handle]
+                for _ in range(2):
+                    management(
+                        "aileron.Inference.CancelRequest",
+                        session_id=sessions[0]["session_id"],
+                        request_number=1,
+                    )
+                resume_stub()
+                xdp.wait_for(lambda: surviving.response is not None)
+                assert surviving.response.response == 0, surviving.response
+                replies.clear()
+                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
                 interface.StreamResponse(
                     session.handle,
                     '[{"type":"input_text","text":"cancel this request"}]',
@@ -427,6 +498,49 @@ def main():
                     str(event[0]) == cancelled.handle for event in tokens
                 ), tokens
                 assert len(management("aileron.Sessions.ListActive")["sessions"]) == 1
+                later = xdp.Request(bus, interface).call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json='[{"type":"input_text","text":"next request"}]',
+                    media_fds=dbus.Array([], signature="h"),
+                    options={},
+                )
+                assert later.response == 0, later
+                # Disconnect a raw numbered peer without sending CancelRequest or
+                # closing the public session, while its runtime cannot reply.
+                pid, disconnected_fd = find_stub(daemon.pid, rootfs / "entrypoint")
+                stack.callback(os.close, disconnected_fd)
+                signal.pidfd_send_signal(disconnected_fd, signal.SIGSTOP)
+                with (
+                    socket.socket(socket.AF_UNIX) as peer,
+                    open(f"/proc/{pid}/fd/0", "rb", buffering=0) as input_pipe,
+                ):
+                    peer.connect(
+                        str(Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket")
+                    )
+                    peer.sendall(
+                        json.dumps(
+                            {
+                                "method": "aileron.Inference.StreamResponse",
+                                "parameters": {
+                                    "session_id": sessions[0]["session_id"],
+                                    "request_number": 100,
+                                    "input_json": '[{"type":"input_text","text":"disconnect"}]',
+                                    "media_paths": [],
+                                    "options": {},
+                                },
+                            }
+                        ).encode()
+                        + b"\0"
+                    )
+                    poll_input = select.poll()
+                    poll_input.register(input_pipe, select.POLLIN)
+                    assert poll_input.poll(
+                        5000
+                    ), "numbered request never reached runtime"
+                exited = select.poll()
+                exited.register(disconnected_fd, select.POLLIN)
+                assert exited.poll(5000), "Varlink disconnect did not stop runtime"
                 print(
                     "PASS: public Request.Close cancels queued daemon work and terminates the stub"
                 )
@@ -469,7 +583,10 @@ def main():
             assert persisted[f"{app_id}/{use_case}"]["allowed"] is False
             denied = create_session(bus, "revoked_permission")
             assert denied is not None and denied.response == 2, denied
-            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
+            assert (
+                denied.results["error_name"]
+                == "org.freedesktop.DBus.Error.AccessDenied"
+            ), denied
 
             # A new grant must not restore sessions invalidated by revocation.
             management(
