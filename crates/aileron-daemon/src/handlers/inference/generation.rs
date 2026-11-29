@@ -114,7 +114,9 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
     let result = generate(state, request, false, |incoming| {
         let done = incoming.kind == "completed";
         if wants_events {
-            return call.emit(incoming, !done);
+            let visible = has_output(&incoming);
+            call.emit(incoming, !done)?;
+            return Ok(visible);
         }
         if incoming.kind == "answer" {
             aggregate
@@ -132,8 +134,9 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
             aggregate.finish_reason = incoming.finish_reason;
             aggregate.usage = incoming.usage;
             call.emit(aggregate.clone(), false)?;
+            return Ok(has_output(&aggregate));
         }
-        Ok(())
+        Ok(false)
     })
     .await;
     match result {
@@ -142,11 +145,20 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
     }
 }
 
+fn has_output(event: &GenerationEvent) -> bool {
+    event.text.as_ref().is_some_and(|text| !text.is_empty())
+        || event.snapshot_json.is_some()
+        || event
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+}
+
 pub(super) async fn measure(
     state: &SharedState,
     request: Request,
 ) -> Result<aileron_varlink::aileron_Inference::RequestMeasurement, GenerationError> {
-    generate(state, request, true, |_| Ok(()))
+    generate(state, request, true, |_| Ok(false))
         .await?
         .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()))
 }
@@ -155,7 +167,7 @@ async fn generate(
     state: &SharedState,
     request: Request,
     measure: bool,
-    mut emit: impl FnMut(GenerationEvent) -> varlink::Result<()>,
+    mut emit: impl FnMut(GenerationEvent) -> varlink::Result<bool>,
 ) -> Result<Option<aileron_varlink::aileron_Inference::RequestMeasurement>, GenerationError> {
     let options = request.options;
     let (max_tokens, mode) = validate_token_options(
@@ -401,12 +413,15 @@ async fn generate(
                     events.push(e);
                 }
                 for event in events {
-                    if first_visible_ms.is_none() && matches!(event.kind.as_str(), "answer" | "snapshot" | "tool_calls") {
-                        first_visible_ms = Some(observability::elapsed_ms(execution_start));
-                    }
-                    if let Err(error) = emit(event) {
-                        reply_error = Some(error);
-                        anyhow::bail!("generation reply failed");
+                    match emit(event) {
+                        Ok(true) => {
+                            first_visible_ms.get_or_insert_with(|| observability::elapsed_ms(execution_start));
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            reply_error = Some(error);
+                            anyhow::bail!("generation reply failed");
+                        }
                     }
                 }
                 Ok(())
