@@ -1,4 +1,5 @@
 /// Varlink handler for `aileron.Inference`.
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -1585,7 +1586,7 @@ fn media_part(
         .ok_or_else(|| format!("content part {index} fd_index {fd_index} is out of range"))?;
     let data = read_media_path(path, budget)
         .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
-    Ok(build(base64_encode(&data), mime_type))
+    Ok(build(STANDARD.encode(&data), mime_type))
 }
 
 fn render_text_prompt(input: &[InputMessage]) -> String {
@@ -1624,29 +1625,6 @@ fn push_text_content(out: &mut String, message: &InputMessage) {
         out.push_str(text);
         wrote_text = true;
     }
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0b0011_1111) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 enum GenerationError {
@@ -1872,6 +1850,7 @@ async fn resolve_request_runtime(
     let _ = guard
         .permissions
         .touch(&resolved.app_id, &resolved.use_case);
+    drop(guard);
     tracing::info!(event = "inference_resolved", session_id, request_id = %resolved.request_id, profile_id = %resolved.profile_id,
         resolve_ms = observability::elapsed_ms(started_at), "resolved inference session");
     Ok(resolved)
@@ -2574,7 +2553,7 @@ fn profile_runtime(
         ));
     }
     validate_runtime_profile_compatibility(use_case, profile)?;
-    let runtime_options = profile_runtime_options(profile);
+    let runtime_options = profile_runtime_options(profile, use_case);
     Ok((
         profile.profile_id.clone(),
         guard
@@ -2684,16 +2663,35 @@ fn hex_lower(bytes: &[u8]) -> String {
     output
 }
 
-fn profile_runtime_options(profile: &crate::profiles::Profile) -> HashMap<String, String> {
-    let llmfit_model_id = profile_llmfit_model_id(profile);
+fn profile_runtime_options(
+    profile: &crate::profiles::Profile,
+    use_case: &str,
+) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
-    if crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
-        crate::llmfit_metadata::apply_llama_runtime_options(
-            &llmfit_model_id,
-            &mut runtime_options,
-            &crate::llmfit_metadata::detect_system(),
-        );
+    if !crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
+        return runtime_options;
     }
+    // A container is pooled by profile, so size for every supported operation,
+    // including embeddings requested by a later session.
+    if is_language_generation_use_case(use_case)
+        && !profile.use_cases.is_empty()
+        && profile
+            .use_cases
+            .iter()
+            .all(|use_case| is_language_generation_use_case(use_case))
+    {
+        runtime_options.insert("AILERON_TEXT_GENERATION_ONLY".into(), "1".into());
+    } else {
+        runtime_options.remove("AILERON_TEXT_GENERATION_ONLY");
+    }
+    if runtime_options.contains_key("N_CTX") && runtime_options.contains_key("N_GPU_LAYERS") {
+        return runtime_options;
+    }
+    crate::llmfit_metadata::apply_llama_runtime_options(
+        &profile_llmfit_model_id(profile),
+        &mut runtime_options,
+        &crate::llmfit_metadata::detect_system(),
+    );
     runtime_options
 }
 
@@ -2779,13 +2777,25 @@ fn parse_execution_mode(value: &str) -> Result<RequestExecutionMode, String> {
     }
 }
 
+fn is_language_generation_use_case(use_case: &str) -> bool {
+    matches!(
+        use_case,
+        "language.summarize"
+            | "language.translate"
+            | "language.rephrase"
+            | "language.classify"
+            | "language.extract"
+            | "language.analyze"
+    )
+}
+
 fn ensure_language_generation_use_case(use_case: &str) -> Result<(), String> {
-    match use_case {
-        "language.summarize" | "language.translate" | "language.rephrase" | "language.classify"
-        | "language.extract" | "language.analyze" => Ok(()),
-        _ => Err(format!(
+    if is_language_generation_use_case(use_case) {
+        Ok(())
+    } else {
+        Err(format!(
             "full text generation requires a language generation use-case, got {use_case}"
-        )),
+        ))
     }
 }
 
@@ -3246,10 +3256,74 @@ mod tests {
             source: "test".to_string(),
         };
 
-        let runtime_options = profile_runtime_options(&profile);
+        let runtime_options = profile_runtime_options(&profile, "vision.segment");
 
         assert!(!runtime_options.contains_key("N_CTX"));
         assert!(!runtime_options.contains_key("N_GPU_LAYERS"));
+    }
+
+    #[test]
+    fn only_text_generation_profiles_opt_in_to_smaller_vulkan_batches() {
+        let mut profile = test_vision_profile("bench", "model");
+        profile.runtime_id = "llm-vision-whisper".into();
+        profile.runtime_options = HashMap::from([
+            ("N_CTX".into(), "4096".into()),
+            ("N_GPU_LAYERS".into(), "-1".into()),
+        ]);
+        let marker = "AILERON_TEXT_GENERATION_ONLY";
+        profile.use_cases = vec!["language.summarize".into(), "language.translate".into()];
+        assert_eq!(
+            profile_runtime_options(&profile, "language.summarize")
+                .get(marker)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!profile_runtime_options(&profile, "language.embed").contains_key(marker));
+        profile.runtime_options.insert(marker.into(), "1".into());
+        for other in [
+            "language.embed",
+            "vision.describe",
+            "speech.transcribe",
+            "unknown",
+        ] {
+            profile.use_cases.push(other.into());
+            assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+            profile.use_cases.pop();
+        }
+        profile.use_cases.clear();
+        assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+    }
+
+    #[test]
+    #[ignore = "benchmark using the host's real hardware detection"]
+    fn benchmark_profile_runtime_options() {
+        let vision = test_vision_profile("sam2.1-hiera-tiny", "facebook/sam2.1-hiera-tiny");
+        let mut language =
+            test_vision_profile("benchmark", "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B");
+        language.llmfit_model_id = language.model_id.clone();
+        language.runtime_id = "llm-vision-whisper".into();
+        language.use_cases = vec!["language.summarize".into()];
+        let mut configured = language.clone();
+        configured
+            .runtime_options
+            .insert("N_CTX".into(), "2048".into());
+        configured
+            .runtime_options
+            .insert("N_GPU_LAYERS".into(), "0".into());
+        for (case, profile) in [
+            ("vision", vision),
+            ("language", language),
+            ("configured", configured),
+        ] {
+            for request in 1..=6 {
+                let start = std::time::Instant::now();
+                std::hint::black_box(profile_runtime_options(&profile, "language.summarize"));
+                println!(
+                    "{case} request={request} sizing_ns={}",
+                    start.elapsed().as_nanos()
+                );
+            }
+        }
     }
 
     #[test]

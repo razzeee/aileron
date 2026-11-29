@@ -73,7 +73,7 @@
 ///   {"id":"<uuid>","result":"{\"depth\":{...}}","done":true}
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +81,7 @@ use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError, TryLockResult}
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use base64::Engine;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -1131,10 +1131,16 @@ fn wait_for_runtime_ready(
 }
 
 fn write_request_line(writer: &mut impl Write, req: &ContainerRequest) -> Result<()> {
-    serde_json::to_writer(&mut *writer, req)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    Ok(())
+    let mut frame = BufWriter::new(writer);
+    let result = (|| {
+        serde_json::to_writer(&mut frame, req)?;
+        frame.write_all(b"\n")?;
+        frame.flush()?;
+        Ok(())
+    })();
+    // On a partial write, don't let Drop retry buffered request bytes.
+    let _ = frame.into_parts();
+    result
 }
 
 fn vision_request(
@@ -1145,7 +1151,7 @@ fn vision_request(
     execution_mode: &str,
 ) -> ContainerRequest {
     let mut req = ContainerRequest::new(id, request_type);
-    req.image = Some(base64_encode(image));
+    req.image = Some(STANDARD.encode(image));
     req.execution_mode = Some(execution_mode.to_string());
     if !instructions.trim().is_empty() {
         req.prompt = Some(instructions.to_string());
@@ -1162,7 +1168,7 @@ fn write_transcribe_request(
     execution_mode: &str,
 ) -> Result<()> {
     let mut req = ContainerRequest::new(id.to_string(), "transcribe");
-    req.audio = Some(base64_encode(audio));
+    req.audio = Some(STANDARD.encode(audio));
     req.task = Some(task.to_string());
     req.execution_mode = Some(execution_mode.to_string());
     req.language_hint = language_hint
@@ -2539,32 +2545,6 @@ fn value_type_name(v: &Value) -> &'static str {
         Value::Array(_) => "array",
         Value::Object(_) => "object",
     }
-}
-
-fn base64_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = *chunk.get(1).unwrap_or(&0);
-        let b2 = *chunk.get(2).unwrap_or(&0);
-
-        out.push(TABLE[(b0 >> 2) as usize] as char);
-        out.push(TABLE[(((b0 & 0b0000_0011) << 4) | (b1 >> 4)) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[(((b1 & 0b0000_1111) << 2) | (b2 >> 6)) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(b2 & 0b0011_1111) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-
-    out
 }
 
 // ── Pool ──────────────────────────────────────────────────────────────────────
@@ -4259,8 +4239,10 @@ mod tests {
     #[hegel::test]
     fn base64_encoding_uses_expected_length_alphabet_and_padding(tc: TestCase) {
         let data = tc.draw(gs::binary().max_size(128));
-        let encoded = base64_encode(&data);
+        let request = vision_request("test".into(), "describe", &data, "", "interactive");
+        let encoded = request.image.unwrap();
 
+        assert_eq!(STANDARD.decode(&encoded).unwrap(), data);
         assert_eq!(encoded.len(), data.len().div_ceil(3) * 4);
         assert!(
             encoded
@@ -4272,6 +4254,65 @@ mod tests {
             1 => assert!(encoded.ends_with("==")),
             2 => assert!(encoded.ends_with('=')),
             _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn small_request_is_one_pipe_write_and_failed_writes_are_not_retried() {
+        #[derive(Default)]
+        struct Pipe {
+            writes: usize,
+            flushes: usize,
+            fail: bool,
+            data: Vec<u8>,
+        }
+        impl Write for Pipe {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                if self.fail {
+                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+                }
+                self.data.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+        let mut request = ContainerRequest::new("test".into(), "generate");
+        request.prompt = Some("first\nsecond".into());
+        let mut pipe = Pipe::default();
+        write_request_line(&mut pipe, &request).unwrap();
+        assert_eq!(pipe.writes, 1);
+        assert_eq!(pipe.flushes, 1);
+        assert_eq!(pipe.data.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&pipe.data).unwrap()["prompt"],
+            "first\nsecond"
+        );
+        let mut broken = Pipe {
+            fail: true,
+            ..Default::default()
+        };
+        assert!(write_request_line(&mut broken, &request).is_err());
+        assert_eq!(broken.writes, 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark media preparation on realistic payload sizes"]
+    fn benchmark_vision_request_preparation() {
+        for size in [1024 * 1024, 16 * 1024 * 1024] {
+            let image = vec![0x93; size];
+            for _ in 0..6 {
+                let start = std::time::Instant::now();
+                let request = vision_request("bench".into(), "describe", &image, "", "interactive");
+                std::hint::black_box(&request);
+                println!(
+                    "image_bytes={size} preparation_us={}",
+                    start.elapsed().as_micros()
+                );
+            }
         }
     }
 
