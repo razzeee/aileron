@@ -122,7 +122,11 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         let done = incoming.kind == "completed";
         if wants_events {
             let visible = has_output(&incoming);
-            call.emit(incoming, !done)?;
+            if done {
+                aggregate = incoming;
+            } else {
+                call.emit(incoming, true)?;
+            }
             return Ok(visible);
         }
         if incoming.kind == "answer" {
@@ -140,14 +144,13 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         if done {
             aggregate.finish_reason = incoming.finish_reason;
             aggregate.usage = incoming.usage;
-            call.emit(aggregate.clone(), false)?;
             return Ok(has_output(&aggregate));
         }
         Ok(false)
     })
     .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => call.emit(aggregate, false),
         Err(error) => call.fail(error),
     }
 }

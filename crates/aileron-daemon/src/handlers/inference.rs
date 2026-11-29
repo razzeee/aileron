@@ -917,7 +917,7 @@ async fn stream_transcription(
     let mut media_budget = MediaBudget::default();
     let audio_bytes =
         read_media_path(&audio_path, &mut media_budget).map_err(SpeechError::InvalidInput)?;
-    with_locked_container(
+    let terminal = with_locked_container(
         "StreamTranscribe",
         state,
         &session_id,
@@ -981,11 +981,11 @@ async fn stream_transcription(
             if wants_more {
                 call.set_continues(false);
             }
-            call.reply(pending_token.unwrap_or_default())
-                .map_err(SpeechError::Reply)
+            Ok(pending_token.unwrap_or_default())
         },
     )
-    .await
+    .await?;
+    call.reply(terminal).map_err(SpeechError::Reply)
 }
 
 async fn stream_synthesis(
@@ -1005,7 +1005,7 @@ async fn stream_synthesis(
     .await
     .map_err(SpeechError::from)?;
 
-    with_locked_container(
+    let terminal = with_locked_container(
         "StreamSynthesize",
         state,
         &session_id,
@@ -1074,20 +1074,19 @@ async fn stream_synthesis(
                 let (sample_rate, channels, sample_format) = terminal_metadata
                     .expect("validated synthesis stream has at least one audio chunk");
                 call.set_continues(false);
-                call.reply(AudioChunk {
+                Ok(AudioChunk {
                     audio_base64: String::new(),
                     sample_rate,
                     channels,
                     sample_format,
                 })
-                .map_err(SpeechError::Reply)
             } else {
-                call.reply(pending_chunk.expect("validated synthesis stream has audio"))
-                    .map_err(SpeechError::Reply)
+                Ok(pending_chunk.expect("validated synthesis stream has audio"))
             }
         },
     )
-    .await
+    .await?;
+    call.reply(terminal).map_err(SpeechError::Reply)
 }
 
 fn validate_synthesis_input(text: &str, options: &SynthesisOptions) -> Result<(), String> {
@@ -1147,7 +1146,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
     let mut media_budget = MediaBudget::default();
     let image_bytes =
         read_media_path(&image_path, &mut media_budget).map_err(VisionError::InvalidInput)?;
-    with_locked_container(
+    let terminal = with_locked_container(
         method,
         state,
         &session_id,
@@ -1227,11 +1226,11 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
             if wants_more {
                 call.set_continues(false);
             }
-            call.reply_token(pending_token.unwrap_or_default())
-                .map_err(VisionError::Reply)
+            Ok(pending_token.unwrap_or_default())
         },
     )
-    .await
+    .await?;
+    call.reply_token(terminal).map_err(VisionError::Reply)
 }
 
 fn forward_text_stream_token<C: TextStreamCall + ?Sized>(
