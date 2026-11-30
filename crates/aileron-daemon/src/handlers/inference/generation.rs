@@ -217,6 +217,14 @@ async fn generate(
         normalize_stream_input(&request.input, &request.media_paths, &mut media_budget).map(Some)
     }
     .map_err(GenerationError::InvalidInput)?;
+    if !request.media_paths.is_empty() {
+        let _ = state
+            .0
+            .lock()
+            .await
+            .permissions
+            .touch(&resolved.app_id, "vision.image_to_text");
+    }
     let prompt = input
         .as_deref()
         .map(render_text_prompt)

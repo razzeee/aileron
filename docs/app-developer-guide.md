@@ -38,7 +38,7 @@ finish-args:
 
 The `\x20` in the double-quoted YAML string is a space. Flatpak 1.18 writes policy values as lists in `/.flatpak-info`. Without the space the frontend reads `1;` instead of an integer and falls back to entitlement version 0.
 
-Include grants for each portal your app uses, including non-model portals such as the file chooser. With version-1 entitlements, a missing interface grant causes `org.freedesktop.portal.Error.NotAllowed` before the request reaches Aileron. A grant still leaves the user's per-app, per-use-case permission decision to Aileron.
+Include grants for each portal your app uses, including non-model portals such as the file chooser. Sending images through `Language1` requires both the `Language1` and `Vision1` entitlements. With version-1 entitlements, a missing grant causes `org.freedesktop.portal.Error.NotAllowed` before inference. Aileron separately records the user's decision for each app and capability.
 
 ## Use Cases
 

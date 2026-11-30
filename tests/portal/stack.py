@@ -83,6 +83,8 @@ def main():
 
     app_id = "org.aileron.StackTest"
     use_case = "language.summarize"
+    generation_tasks = [use_case, "language.translate", "language.rephrase",
+                        "language.classify", "language.extract", "language.analyze"]
     with (
         tempfile.TemporaryDirectory(prefix="aileron-stack-") as temp,
         ExitStack() as stack,
@@ -198,7 +200,7 @@ def main():
             runtime_id="llm-vision-whisper",
             artifact_path=str(artifacts),
             runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
-            use_cases=[use_case, "language.translate", "speech.transcribe", "vision.describe"],
+            use_cases=[*generation_tasks, "speech.transcribe", "vision.describe", "vision.ocr"],
             installed_at="2026-01-01T00:00:00Z",
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
@@ -253,12 +255,10 @@ def main():
                     },
                 )
 
-            denied = create_session(bus, "denied")
-            assert denied is not None and denied.response == 2, denied
-            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
-            denied = create_session(bus, "translation_denied", task="language.translate")
-            assert denied.response == 2
-            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied"
+            for task in generation_tasks:
+                denied = create_session(bus, task.replace(".", "_"), task=task)
+                assert denied is not None and denied.response == 2, denied
+                assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             print(
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
@@ -310,6 +310,9 @@ def main():
                 expected_error="aileron.Inference.InvalidInput",
             )
             assert "image-to-text" in rejected["reason"], rejected
+            for task in ("vision.ocr", "vision.describe"):
+                denied = create_session(bus, task.replace(".", "_"), "experimental.Vision1", task)
+                assert denied.response == 2 and denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied"
             management(
                 "aileron.Inference.CancelRequest",
                 session_id=direct_id,
@@ -659,6 +662,20 @@ def main():
                 denied.results["error_name"]
                 == "org.freedesktop.DBus.Error.AccessDenied"
             ), denied
+
+            guided = dict(prompt="Summarize", media_fds=dbus.Array([], signature="h"),
+                          fields=fields, tools=tools)
+            for method, params in (
+                ("GetReasoningCapabilities", {}),
+                ("StreamRespondGuided", guided),
+                ("StreamSubmitToolResultsGuided", {**guided, "results": tool_results}),
+            ):
+                request = xdp.Request(bus, interface)
+                response = request.call(method, session_handle=revoked_sessions[0].handle,
+                                        **params, options={})
+                assert response.response == 2 and "SessionNotFound" in str(response.results), response
+                for events in [tokens, *guided_events.values()]:
+                    assert not any(str(event[0]) == request.handle for event in events)
 
             # A new grant must not restore sessions invalidated by revocation.
             management(
