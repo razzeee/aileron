@@ -158,12 +158,12 @@ with the context window to decide whether to trim or split the document. An
 oversized input can still be measured successfully. Counts are specific to the
 session's runtime/model and are not a reservation or a generation guarantee.
 
-The llama-server runtime currently measures text-only initial requests exactly
-by applying its chat template and tokenizer, without generating tokens. It
+The llama-server runtime measures text and, with a compatible projector,
+image inputs exactly without generating tokens. It
 includes tool definitions and any schema text inserted by the template. Tool
 selection omits the final-answer grammar, just as generation does; subsequent
-tool/answer passes depend on future output and are not measured. Media-bearing
-requests and unsupported runtimes fail rather than returning a text-only count.
+tool/answer passes depend on future output and are not measured. Unsupported
+modalities and runtimes fail rather than returning a partial count.
 Tool-result continuations are not supported by this measurement method.
 
 Measurement may load the runtime. Use the normal Request lifecycle and

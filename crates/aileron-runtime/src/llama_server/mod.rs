@@ -151,7 +151,7 @@ pub fn run() -> Result<()> {
                 )?;
                 return Err(error);
             }
-            match measurement::measure(&server.transport, &body) {
+            match measurement::measure(&server.transport, body, &properties) {
                 Ok(measurement) => {
                     send(json!({"id":req.id,"measurement":measurement,"done":true}))?
                 }

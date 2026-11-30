@@ -157,15 +157,17 @@ claim an exact count when modality preprocessing or tokenization is unavailable;
 return a terminal error instead. This operation measures initial requests, not
 tool-result continuations or future generation passes, and is not a reservation.
 
-The llama-server adapter uses `/props`, `/apply-template`, and `/tokenize` on its
-container-private Unix socket. These do not perform inference. The pinned
-server's template endpoint uses the same chat request parser as generation;
-tokenization enables special tokens and special-token parsing as generation
-does. Image/audio counting is unsupported. For tool selection, the adapter
+The llama-server adapter reads context capacity from `/props` at startup and
+posts the initial generation body to `/v1/chat/completions/input_tokens` on its
+container-private Unix socket. The pinned server counts the templated input,
+including image tokens when a compatible projector is loaded, without generating
+a completion. Audio counting is unsupported. For tool selection, the adapter
 removes the final-answer grammar just as it does during generation. The later
 answer pass cannot be measured before the model produces its first response.
-Measurement failures use `unsupported_request` or `measurement_failed`; no
-partial count is returned. Other runtimes may reject this optional operation.
+An image request without a projector returns `unsupported_modality`. Request
+validation and server errors are reported without a partial count; an invalid
+count or missing capacity returns `measurement_failed`. Other runtimes may
+reject this optional operation.
 
 ## Structured Generation
 
