@@ -42,8 +42,11 @@ impl Assignments {
     }
 
     fn save_to_path(&self, path: &Path) -> Result<()> {
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_string_pretty(&self)?)?;
+        let parent = path.parent().unwrap();
+        std::fs::create_dir_all(parent)?;
+        let pending = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer_pretty(pending.as_file(), self)?;
+        pending.persist(path)?;
         Ok(())
     }
 
@@ -58,7 +61,7 @@ impl Assignments {
         self.save()
     }
 
-    fn assign_in_memory(&mut self, use_case: String, profile_id: String) {
+    pub(crate) fn assign_in_memory(&mut self, use_case: String, profile_id: String) {
         self.0.insert(use_case, profile_id);
     }
 

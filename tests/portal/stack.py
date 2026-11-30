@@ -99,18 +99,22 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
         sessions.append(xdp.Session.from_response(bus, response))
 
     speech = xdp.get_portal_iface(bus, portal)
-    for session, voice, success in [(sessions[0], "first", False), (sessions[0], "", True),
-                                    (sessions[1], "replacement", True)]:
+
+    def synthesize(session, voice, success):
         result = xdp.Request(bus, speech).call(
             "StreamSynthesize", session_handle=session.handle, text="Hello.", options={"voice_id": voice}
         )
         assert (result.response == 0) == success, result
         if not success:
             assert "replaced" in result.results["error"], result
-    for session in sessions:
-        session.close(wait_for_impl=False)
+
+    synthesize(sessions[0], "first", False)
+    synthesize(sessions[0], "", True)
+    synthesize(sessions[1], "replacement", True)
 
     manifest["artifacts"][0]["sha256"] = hashlib.sha256(b"other").hexdigest()
+    manifest["voices"] = [dict(id="other", name="Other")]
+    manifest["use_cases"].append("language.translate")
 
     class WeightHandler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -118,28 +122,35 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
             self.end_headers()
             self.wfile.write(b"other")
 
-    # Force registration to fail after a verified download replaces the old bundle.
+    assignments = data_dir / "assignments.json"
+    old_assignments = json.loads(assignments.read_text())
     installed = data_dir / "profiles" / f"{profile_id}.json"
-    saved = installed.with_suffix(".saved")
     with HTTPServer(("127.0.0.1", 0), WeightHandler) as server:
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
             manifest["artifacts"][0]["url"] = f"http://127.0.0.1:{server.server_port}/model.bin"
             (catalog / f"{profile_id}.json").write_text(json.dumps(manifest))
-            installed.rename(saved)
-            installed.mkdir()
-            try:
-                error = management("aileron.Models.InstallManifest", profile_id=profile_id,
-                                   expected_error="aileron.Models.InstallFailed")
-                assert "write profile" in error["reason"], error
-            finally:
-                installed.rmdir()
-                saved.rename(installed)
+            for path, reason in [(assignments, "automatic use-case assignments"), (installed, "write profile")]:
+                saved = path.with_suffix(".saved")
+                path.rename(saved)
+                path.mkdir()
+                try:
+                    error = management("aileron.Models.InstallManifest", profile_id=profile_id,
+                                       expected_error="aileron.Models.InstallFailed")
+                    assert reason in error["reason"], error
+                finally:
+                    path.rmdir()
+                    saved.rename(path)
+                assert json.loads(assignments.read_text()) == old_assignments
+                assert (artifact_dir / "model.bin").read_bytes() == b"stub"
+                synthesize(sessions[0], "first", False)
+                synthesize(sessions[1], "replacement", True)
         finally:
             server.shutdown()
             thread.join()
-    assert (artifact_dir / "model.bin").read_bytes() == b"stub"
+    for session in sessions:
+        session.close(wait_for_impl=False)
 
     manifest["profile_id"] = "other-speakers"
     for target in [model_id, "stub-speaker-family", f"{model_id}/child"]:
@@ -386,7 +397,6 @@ def main():
                 "aileron.Inference.GetReasoningCapabilities", session_id=direct_id
             )
             management("aileron.Inference.EndSession", session_id=direct_id)
-            check_synthesis_voices(env, bus, app_id, management, create_session)
             allowed = create_session(bus, "allowed")
             assert allowed is not None and allowed.response == 0, allowed
             session = xdp.Session.from_response(bus, allowed)
@@ -709,6 +719,7 @@ def main():
                 "PASS: persisted revocation invalidates existing sessions; "
                 "regrant permits new sessions but does not revive old handles"
             )
+            check_synthesis_voices(env, bus, app_id, management, create_session)
             response = create_session(bus, "shutdown")
             assert response.response == 0
             frontend.send_signal(signal.SIGHUP)

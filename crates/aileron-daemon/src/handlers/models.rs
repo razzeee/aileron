@@ -2991,36 +2991,56 @@ fn register_profile(
     staged: Option<ArtifactStagingDir>,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let profile_id = profile.profile_id.clone();
-    let suggested = profile.use_cases.clone();
-    let target = profile.artifact_path.clone();
-    if let Some(staged) = staged {
-        staged.publish(&target, || guard.profiles.insert(profile))?;
-    } else {
-        guard.profiles.insert(profile)?;
-    }
-    let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
-    *epoch = epoch.saturating_add(1);
-    state.set_profile_epoch(&profile_id, *epoch);
-
+    let mut assignments = guard.assignments.clone();
     let mut auto_assigned = Vec::new();
     let mut conflicts = Vec::new();
-    for use_case in suggested {
-        manifests::validate_use_cases(std::slice::from_ref(&use_case))?;
-        match guard.assignments.get(&use_case) {
+    for use_case in &profile.use_cases {
+        match assignments.get(use_case) {
             None => {
-                guard
-                    .assignments
-                    .assign(use_case.clone(), profile_id.clone())?;
-                auto_assigned.push(use_case);
+                assignments.assign_in_memory(use_case.clone(), profile_id.clone());
+                auto_assigned.push(use_case.clone());
             }
             Some(current) if current == profile_id => {}
             Some(current) => conflicts.push(UseCaseConflict {
-                use_case,
+                use_case: use_case.clone(),
                 current_profile: current.to_string(),
                 new_profile: profile_id.clone(),
             }),
         }
     }
+    if !auto_assigned.is_empty() {
+        assignments
+            .save()
+            .context("save automatic use-case assignments")?;
+    }
+
+    // A cold start may already be mounting this path outside the state lock.
+    // Invalidate its plan before exchanging files, even if we later roll back.
+    let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
+    let previous = *epoch;
+    *epoch = epoch.saturating_add(1);
+    state.set_profile_epoch(&profile_id, *epoch);
+    let target = profile.artifact_path.clone();
+    let registration = match staged {
+        Some(staged) => staged.publish(&target, || guard.profiles.insert(profile)),
+        None => guard.profiles.insert(profile),
+    };
+    if let Err(error) = registration {
+        // Only the runtime generation changed; the old voice list is still installed.
+        for session in guard.sessions.values_mut() {
+            if session.profile_id == profile_id && session.voice_profile_epoch == Some(previous) {
+                session.voice_profile_epoch = Some(*epoch);
+            }
+        }
+        if !auto_assigned.is_empty() {
+            guard
+                .assignments
+                .save()
+                .context(format!("restore assignments after {error:#}"))?;
+        }
+        return Err(error);
+    }
+    guard.assignments = assignments;
 
     Ok((auto_assigned, conflicts))
 }
@@ -3597,6 +3617,29 @@ mod tests {
             Default::default(),
             Default::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn failed_artifact_exchange_invalidates_in_flight_startup_generation() {
+        let state = install_test_state();
+        let root = tempfile::tempdir().unwrap();
+        let mut profile = profile_with_use_cases(&[]);
+        let target = root.path().join("installed");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("speaker"), "original").unwrap();
+        let staged = ArtifactStagingDir::new(&target).unwrap();
+        std::fs::write(staged.0.join("speaker"), "replacement").unwrap();
+        profile.artifact_path = target.clone();
+        profile.model_id.clear(); // Reject registration after the artifact exchange.
+        let id = profile.profile_id.clone();
+        let starting_epoch = state.current_profile_epoch(&id);
+        let mut guard = state.0.lock().await;
+        assert!(register_profile(&state, &mut guard, profile, Some(staged)).is_err());
+        assert_ne!(state.current_profile_epoch(&id), starting_epoch);
+        assert_eq!(
+            std::fs::read_to_string(target.join("speaker")).unwrap(),
+            "original"
+        );
     }
 
     async fn serve_weight_response(

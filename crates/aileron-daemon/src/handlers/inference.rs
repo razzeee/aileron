@@ -836,7 +836,9 @@ async fn create_session_record(
             "assigned profile {profile_id} is not installed"
         ))
     })?;
-    let voices = (use_case == "speech.synthesize").then(|| profile.voices.clone());
+    let voices = (use_case == "speech.synthesize"
+        && profile.runtime_id != crate::llmfit_metadata::VITS_RUNTIME_ID)
+        .then(|| profile.voices.clone());
 
     if !guard.config.allow_all {
         match guard.permissions.check(&app_id, &use_case) {
