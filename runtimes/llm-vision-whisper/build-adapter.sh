@@ -14,7 +14,6 @@ fi
 export CARGO_BUILD_JOBS="$LLAMA_BUILD_JOBS"
 args=(--locked --release -p aileron-runtime --no-default-features --features "$features")
 if [[ $RUNTIME_VARIANT == rocm ]]; then
-    export CMAKE_ARGS="-DAMDGPU_TARGETS=${AMDGPU_TARGETS:?missing AMDGPU_TARGETS} ${CMAKE_ARGS:-}"
     cargo build "${args[@]}" --lib
     cargo rustc "${args[@]}" --bin "$bin" -- -C link-arg=-no-pie
 else
