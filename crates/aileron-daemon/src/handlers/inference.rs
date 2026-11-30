@@ -1556,19 +1556,24 @@ fn normalize_stream_input(
     media_paths: &[String],
     budget: &mut MediaBudget<'_>,
 ) -> Result<Vec<InputMessage>, String> {
-    parse_generation_input(input_json, &mut |fd_index| {
+    parse_generation_input(input_json, &mut |fd_index, signature| {
         let path = media_paths
             .get(fd_index)
             .ok_or_else(|| format!("media fd_index {fd_index} is out of range"))?;
         let data = read_media_path(path, budget)
             .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
+        if !data.starts_with(signature) {
+            return Err(format!(
+                "media fd_index {fd_index} does not match its declared image format"
+            ));
+        }
         Ok(STANDARD.encode(data))
     })
 }
 
 fn check_image_references(input_json: &str, media_count: i64) -> Result<(), String> {
     let mut references = std::collections::HashSet::new();
-    parse_generation_input(input_json, &mut |index| {
+    parse_generation_input(input_json, &mut |index, _signature| {
         if media_count <= 0 || index as u64 >= media_count as u64 {
             return Err(format!("media fd_index {index} is out of range"));
         }
@@ -1583,7 +1588,7 @@ fn check_image_references(input_json: &str, media_count: i64) -> Result<(), Stri
 
 fn parse_generation_input(
     input_json: &str,
-    image_data: &mut impl FnMut(usize) -> Result<String, String>,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
 ) -> Result<Vec<InputMessage>, String> {
     let value: Value =
         serde_json::from_str(input_json).map_err(|e| format!("invalid input_json: {e}"))?;
@@ -1641,7 +1646,7 @@ fn normalize_guided_input(
 fn normalize_message(
     value: &Value,
     index: usize,
-    image_data: &mut impl FnMut(usize) -> Result<String, String>,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
 ) -> Result<InputMessage, String> {
     let object = value
         .as_object()
@@ -1674,7 +1679,7 @@ fn normalize_message(
 fn normalize_part(
     value: &Value,
     index: usize,
-    image_data: &mut impl FnMut(usize) -> Result<String, String>,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
 ) -> Result<InputPart, String> {
     let object = value
         .as_object()
@@ -1701,15 +1706,17 @@ fn normalize_part(
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| format!("content part {index} is missing a valid fd_index"))?;
             let mime_type = non_empty_string(object, "mime_type", index)?;
-            if !mime_type.eq_ignore_ascii_case("image/png")
-                && !mime_type.eq_ignore_ascii_case("image/jpeg")
-            {
+            let signature: &[u8] = if mime_type.eq_ignore_ascii_case("image/png") {
+                b"\x89PNG\r\n\x1a\n"
+            } else if mime_type.eq_ignore_ascii_case("image/jpeg") {
+                b"\xff\xd8\xff"
+            } else {
                 return Err(format!(
                     "content part {index} has unsupported MIME type {mime_type}"
                 ));
-            }
+            };
             Ok(InputPart::InputImage {
-                image: image_data(fd_index)?,
+                image: image_data(fd_index, signature)?,
                 mime_type,
             })
         }
@@ -3207,11 +3214,13 @@ mod tests {
         assert_eq!(render_text_prompt(&input), "hello");
     }
 
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+
     #[test]
     fn stream_input_embeds_media_fd_parts() {
         let dir = tempfile::tempdir().unwrap();
         let media_path = dir.path().join("image.png");
-        std::fs::write(&media_path, [1_u8, 2, 3]).unwrap();
+        std::fs::write(&media_path, STANDARD.decode(PIXEL_PNG).unwrap()).unwrap();
         let media_paths = vec![media_path.display().to_string()];
 
         let input = normalize_stream_input(
@@ -3224,10 +3233,29 @@ mod tests {
         assert_eq!(
             input[0].content,
             vec![InputPart::InputImage {
-                image: "AQID".to_string(),
+                image: PIXEL_PNG.to_string(),
                 mime_type: "image/png".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn stream_input_rejects_mislabeled_images() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let paths = [file.path().display().to_string()];
+        for bytes in [
+            b"not an image".to_vec(),
+            STANDARD.decode(PIXEL_PNG).unwrap(),
+        ] {
+            std::fs::write(file.path(), bytes).unwrap();
+            let error = normalize_stream_input(
+                r#"[{"type":"input_image","fd_index":0,"mime_type":"image/jpeg"}]"#,
+                &paths,
+                &mut MediaBudget::default(),
+            )
+            .unwrap_err();
+            assert!(error.contains("does not match its declared image format"));
+        }
     }
 
     #[test]
@@ -3874,7 +3902,8 @@ mod tests {
     #[test]
     fn media_budget_retains_normalized_media_until_request_drop() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), [1_u8, 2, 3]).unwrap();
+        let png = STANDARD.decode(PIXEL_PNG).unwrap();
+        std::fs::write(file.path(), &png).unwrap();
         let used = AtomicUsize::new(0);
         let mut budget = MediaBudget {
             used: &used,
@@ -3886,7 +3915,7 @@ mod tests {
             &paths,
             &mut budget,
         ).unwrap();
-        assert!(used.load(Ordering::Relaxed) >= 2 * (3 + 3 * 4));
+        assert!(used.load(Ordering::Relaxed) >= 2 * (png.len() + 3 * PIXEL_PNG.len()));
         drop(input);
         assert!(used.load(Ordering::Relaxed) > 0);
         drop(budget);
@@ -3896,7 +3925,8 @@ mod tests {
     #[test]
     fn media_budget_releases_after_partial_normalization_error() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), [1_u8, 2, 3]).unwrap();
+        let png = STANDARD.decode(PIXEL_PNG).unwrap();
+        std::fs::write(file.path(), &png).unwrap();
         let used = AtomicUsize::new(0);
         {
             let mut budget = MediaBudget {
