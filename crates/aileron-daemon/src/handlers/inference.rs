@@ -1701,7 +1701,9 @@ fn normalize_part(
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| format!("content part {index} is missing a valid fd_index"))?;
             let mime_type = non_empty_string(object, "mime_type", index)?;
-            if !matches!(mime_type.as_str(), "image/png" | "image/jpeg") {
+            if !mime_type.eq_ignore_ascii_case("image/png")
+                && !mime_type.eq_ignore_ascii_case("image/jpeg")
+            {
                 return Err(format!(
                     "content part {index} has unsupported MIME type {mime_type}"
                 ));
@@ -3235,6 +3237,8 @@ mod tests {
         assert!(check_image_references(audio, 1).is_err());
         assert!(check_image_references(&image.replace("image/png", "image/gif"), 1).is_err());
         assert!(check_image_references(&image.replace("image/png", "image/jpeg"), 1).is_ok());
+        assert!(check_image_references(&image.replace("image/png", "Image/PnG"), 1).is_ok());
+        assert!(check_image_references(&image.replace("image/png", "image/JPEG"), 1).is_ok());
         assert!(check_image_references(image, 2).is_err());
         assert!(check_image_references(image, 0).is_err());
         assert!(check_image_references(image, 1).is_ok());
