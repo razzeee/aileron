@@ -39,6 +39,8 @@ pub struct ModelManifest {
     pub min_ram_gb: f64,
     #[serde(default)]
     pub runtime_images: Vec<RuntimeImage>,
+    #[serde(default)]
+    pub voices: Vec<aileron_varlink::inference::SynthesisVoice>,
     pub use_cases: Vec<String>,
     #[serde(default)]
     pub specializations: Vec<String>,
@@ -79,6 +81,8 @@ struct RawModelManifest {
     #[serde(default)]
     runtime_images: Vec<RuntimeImage>,
     #[serde(default)]
+    voices: Vec<aileron_varlink::inference::SynthesisVoice>,
+    #[serde(default)]
     use_cases: Vec<String>,
     #[serde(default)]
     specializations: Vec<String>,
@@ -98,6 +102,7 @@ impl ModelManifest {
             runtime_options: self.runtime_options,
             artifact_path,
             runtime_images: self.runtime_images,
+            voices: self.voices,
             use_cases: self.use_cases,
             specializations: self.specializations,
             artifact_hashes: self
@@ -412,6 +417,7 @@ pub(crate) fn generated_llmfit_model_manifest(
             .expect("generated model compatibility was checked")
             .to_string(),
         runtime_options: generated_runtime_options(model),
+        voices: Vec::new(),
         tier: generated_catalog_tier(model).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
@@ -555,6 +561,20 @@ fn parse_model_manifest_json_with_profile_id_hint(
         validate_variant(&image.variant)?;
         validate_non_empty("runtime_images[].image_ref", &image.image_ref)?;
     }
+    let mut voice_ids = HashSet::new();
+    for voice in &manifest.voices {
+        validate_non_empty("voices[].id", &voice.id)?;
+        validate_non_empty("voices[].name", &voice.name)?;
+        if voice.id.len() > crate::container::MAX_SYNTHESIS_VOICE_ID_BYTES
+            || voice.id.chars().any(char::is_control)
+            || voice.name.chars().any(char::is_control)
+        {
+            bail!("invalid synthesis voice: {}", voice.id);
+        }
+        if !voice_ids.insert(&voice.id) {
+            bail!("duplicate synthesis voice: {}", voice.id);
+        }
+    }
     let mut artifact_roles = HashSet::new();
     let mut artifact_filenames = HashSet::new();
     for artifact in &manifest.artifacts {
@@ -608,6 +628,7 @@ fn normalize_model_manifest(
         disk_size_gb: raw.disk_size_gb,
         min_ram_gb: raw.min_ram_gb,
         runtime_images: raw.runtime_images,
+        voices: raw.voices,
         use_cases,
         specializations: raw.specializations,
         artifacts,
@@ -989,6 +1010,34 @@ mod tests {
     use hegel::generators as gs;
 
     #[test]
+    fn synthesis_voices_survive_install_and_reload() {
+        let mut manifest = serde_json::json!({
+            "profile_id": "two-speakers",
+            "runtime_id": "speech-runtime",
+            "use_cases": ["speech.synthesize"],
+            "artifacts": [{
+                "filename": "model.bin",
+                "url": "https://example.org/model.bin",
+                "sha256": "a".repeat(64)
+            }],
+            "voices": [{"id":"b","name":"First speaker"}, {"id":"a","name":"Second speaker"}]
+        });
+        let profile = parse_model_manifest_json(&manifest.to_string())
+            .unwrap()
+            .into_profile(PathBuf::from("/model"));
+        let mut saved = serde_json::to_value(profile).unwrap();
+        assert_eq!(saved["voices"], manifest["voices"]);
+        saved.as_object_mut().unwrap().remove("voices");
+        let legacy: crate::profiles::Profile = serde_json::from_value(saved).unwrap();
+        assert!(legacy.voices.is_empty());
+
+        for id in ["", "bad\nid", "a", &"é".repeat(65)] {
+            manifest["voices"][0]["id"] = id.into();
+            assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        }
+    }
+
+    #[test]
     fn resolves_detected_variant_with_cpu_fallback() {
         let runtime = RuntimeManifest {
             runtime_id: ML_RUNTIME_ID.to_string(),
@@ -1180,6 +1229,7 @@ mod tests {
             llmfit_model_id: "llmfit".to_string(),
             runtime_id: "runtime".to_string(),
             runtime_options: HashMap::from([("VISION_HANDLER".to_string(), "gemma4".to_string())]),
+            voices: Vec::new(),
             tier: "balanced".to_string(),
             disk_size_gb: 1.0,
             min_ram_gb: 2.0,
@@ -1515,6 +1565,7 @@ mod tests {
             llmfit_model_id: String::new(),
             runtime_id: "stub".to_string(),
             runtime_options: Default::default(),
+            voices: Vec::new(),
             tier: String::new(),
             disk_size_gb: 99.0,
             min_ram_gb: 0.0,

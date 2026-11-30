@@ -31,9 +31,9 @@ use aileron_varlink::aileron_Inference::{
     Call_StreamDetect, Call_StreamEmbed, Call_StreamOcr, Call_StreamRespondGuided,
     Call_StreamResponse, Call_StreamSegment, Call_StreamSubmitToolResultsGuided,
     Call_StreamSynthesize, Call_StreamTranscribe, EmbedOptions, GuidedField, ModelAvailability,
-    SpeechOptions, SynthesisOptions, ToolCall, ToolDefinition, ToolResult, VarlinkCallError,
-    VarlinkInterface, VisionBoxPrompt, VisionDepthMap, VisionDetection, VisionMask, VisionOptions,
-    VisionPointPrompt, VisionSegmentOptions,
+    SpeechOptions, SynthesisOptions, SynthesisVoice, ToolCall, ToolDefinition, ToolResult,
+    VarlinkCallError, VarlinkInterface, VisionBoxPrompt, VisionDepthMap, VisionDetection,
+    VisionMask, VisionOptions, VisionPointPrompt, VisionSegmentOptions,
 };
 
 pub struct InferenceHandler {
@@ -434,8 +434,8 @@ impl VarlinkInterface for InferenceHandler {
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             match create_session_record(&self.state, app_id, use_case, instructions).await {
-                Ok((session_id, profile_id)) => {
-                    let result = call.reply(session_id.clone(), profile_id, Some(true));
+                Ok((session_id, profile_id, voices)) => {
+                    let result = call.reply(session_id.clone(), profile_id, Some(true), voices);
                     if result.is_err() {
                         // The peer disappeared before receiving its private session ID.
                         self.state.0.lock().await.sessions.remove(&session_id);
@@ -811,7 +811,7 @@ async fn create_session_record(
     app_id: String,
     use_case: String,
     instructions: String,
-) -> Result<(String, String), CreateSessionError> {
+) -> Result<(String, String, Option<Vec<SynthesisVoice>>), CreateSessionError> {
     let mut guard = state.0.lock().await;
 
     if app_id.trim().is_empty() {
@@ -829,11 +829,12 @@ async fn create_session_record(
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
-    if guard.profiles.get(&profile_id).is_none() {
-        return Err(CreateSessionError::ModelUnavailable(format!(
+    let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
+        CreateSessionError::ModelUnavailable(format!(
             "assigned profile {profile_id} is not installed"
-        )));
-    }
+        ))
+    })?;
+    let voices = (use_case == "speech.synthesize").then(|| profile.voices.clone());
 
     if !guard.config.allow_all {
         match guard.permissions.check(&app_id, &use_case) {
@@ -876,7 +877,7 @@ async fn create_session_record(
     });
     guard.sessions.insert(session_id.clone(), session);
     state.clear_session_cancelled(&session_id);
-    Ok((session_id, profile_id))
+    Ok((session_id, profile_id, voices))
 }
 
 fn is_supported_use_case(use_case: &str) -> bool {
@@ -3362,6 +3363,7 @@ mod tests {
     #[test]
     fn profile_runtime_options_do_not_apply_llama_options_to_other_runtimes() {
         let profile = crate::profiles::Profile {
+            voices: Vec::new(),
             profile_id: "test-profile".to_string(),
             model_id: "test-model".to_string(),
             llmfit_model_id: "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf".to_string(),
@@ -3504,6 +3506,7 @@ mod tests {
 
     fn test_vision_profile(profile_id: &str, model_id: &str) -> crate::profiles::Profile {
         crate::profiles::Profile {
+            voices: Vec::new(),
             profile_id: profile_id.to_string(),
             model_id: model_id.to_string(),
             llmfit_model_id: String::new(),

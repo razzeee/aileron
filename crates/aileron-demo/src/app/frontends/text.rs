@@ -9,9 +9,37 @@ use gtk4::{
     Align, Box, Button, CheckButton, DropDown, Entry, FileDialog, Label, Orientation,
     ScrolledWindow, Spinner, TextBuffer, TextView,
 };
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+
+fn voice_dialog(
+    voices: Vec<(String, String)>,
+    selection: std::sync::mpsc::Sender<Option<String>>,
+) -> libadwaita::AlertDialog {
+    let names: Vec<_> = std::iter::once("Default voice")
+        .chain(voices.iter().map(|(_, name)| name.as_str()))
+        .collect();
+    let picker = DropDown::from_strings(&names);
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading("Voice for spoken summary")
+        .extra_child(&picker)
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("speak", "Speak");
+    dialog.set_default_response(Some("speak"));
+    dialog.set_close_response("cancel");
+    dialog.connect_response(None, move |_, response| {
+        let id = match (response, picker.selected()) {
+            ("speak", 0) => Some(String::new()),
+            ("speak", index) => voices.get(index as usize - 1).map(|(id, _)| id.clone()),
+            _ => None,
+        };
+        let _ = selection.send(id);
+    });
+    dialog
+}
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let text_box = Box::new(Orientation::Vertical, 12);
@@ -283,6 +311,20 @@ pub(crate) fn build_page() -> gtk4::Widget {
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
                 loop {
                     match rx.try_recv() {
+                        Ok(DemoEvent::ChooseVoice { voices, selection }) => {
+                            if active_cancel_for_poll
+                                .borrow()
+                                .as_ref()
+                                .is_none_or(|token| token.is_cancelled())
+                            {
+                                let _ = selection.send(None);
+                                continue;
+                            }
+                            status_spinner.stop();
+                            status_title.set_text("Choose a voice");
+                            status_detail.set_text("Select a voice for this spoken summary.");
+                            voice_dialog(voices, selection).present(Some(&summarize_button));
+                        }
                         Ok(DemoEvent::Phase(phase)) => {
                             status_title.set_text(phase.title());
                             status_detail.set_text(phase.detail());
@@ -319,10 +361,15 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             status_detail.set_text("The local model returned a complete response.");
                             output_buffer_clone.set_text(&content);
                         }
-                        Ok(DemoEvent::Error(message)) => {
+                        Ok(event @ (DemoEvent::Error(_) | DemoEvent::Cancelled)) => {
                             status_spinner.stop();
-                            status_title.set_text("Task failed");
-                            status_detail.set_text(&message);
+                            if let DemoEvent::Error(message) = event {
+                                status_title.set_text("Task failed");
+                                status_detail.set_text(&message);
+                            } else {
+                                status_title.set_text("Summary cancelled");
+                                status_detail.set_text("No speech was generated.");
+                            }
                             summarize_button.set_sensitive(true);
                             summarize_button.set_label(mode.ready_label());
                             cancel_button.set_sensitive(false);
@@ -386,4 +433,32 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
     scrollable_page(&text_box)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn voice_picker_returns_ids_default_and_cancel() {
+        libadwaita::init().unwrap();
+        for (index, response, expected) in [
+            (1, "speak", Some("opaque-id")),
+            (0, "speak", Some("")),
+            (1, "cancel", None),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let dialog = voice_dialog(vec![("opaque-id".into(), "Display name".into())], tx);
+            let picker = dialog
+                .extra_child()
+                .unwrap()
+                .downcast::<DropDown>()
+                .unwrap();
+            assert_eq!(picker.selected(), 0);
+            picker.set_selected(index);
+            dialog.emit_by_name::<()>("response", &[&response]);
+            assert_eq!(rx.try_recv().unwrap().as_deref(), expected);
+        }
+    }
 }

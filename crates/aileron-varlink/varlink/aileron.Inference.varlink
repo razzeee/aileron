@@ -53,6 +53,8 @@ type SpeechOptions (
   execution_mode: string
 )
 
+type SynthesisVoice (id: string, name: string)
+
 type SynthesisOptions (
   voice_id: string,
   language_hint: string,
@@ -154,7 +156,9 @@ type VisionDepthMap (
 method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability: ModelAvailability)
 
 # Create an inference session with stable system instructions.
-method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
+# For speech.synthesize, voices lists the selected profile's named voices.
+# The default (empty ID) is implicit even when voices is absent or empty.
+method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool, voices: ?[]SynthesisVoice)
 
 # Optionally start the container for the session's assigned profile before the
 # first user-visible response. First inference also starts it on demand; Prewarm

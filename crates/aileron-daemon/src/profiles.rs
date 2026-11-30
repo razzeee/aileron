@@ -41,6 +41,8 @@ pub struct Profile {
     pub artifact_path: PathBuf,
     #[serde(default)]
     pub runtime_images: Vec<RuntimeImage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<aileron_varlink::inference::SynthesisVoice>,
     pub use_cases: Vec<String>,
     #[serde(default)]
     pub specializations: Vec<String>,
@@ -337,6 +339,7 @@ mod tests {
             runtime_options: HashMap::new(),
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images,
+            voices: Vec::new(),
             use_cases: vec!["speech.transcribe".to_string()],
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),

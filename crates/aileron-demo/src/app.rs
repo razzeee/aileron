@@ -157,6 +157,7 @@ fn create_public_session(
 ) -> anyhow::Result<OwnedObjectPath> {
     let conn = portal_connection()?;
     create_public_session_on_connection(proxy, &conn, use_case, instructions)
+        .map(|(handle, _)| handle)
 }
 
 fn create_public_session_on_connection(
@@ -164,7 +165,7 @@ fn create_public_session_on_connection(
     conn: &zbus::Connection,
     use_case: &str,
     instructions: &str,
-) -> anyhow::Result<OwnedObjectPath> {
+) -> anyhow::Result<(OwnedObjectPath, PortalOptions)> {
     let token_suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -198,7 +199,7 @@ fn create_public_session_on_connection(
             request_handle.as_str()
         );
     }
-    Ok(session_handle)
+    Ok((session_handle, results))
 }
 
 fn portal_request_path(conn: &zbus::Connection, token: &str) -> anyhow::Result<String> {
@@ -631,11 +632,16 @@ trait Pipe: Sized {
 impl Pipe for String {}
 
 enum DemoEvent {
+    ChooseVoice {
+        voices: Vec<(String, String)>,
+        selection: std::sync::mpsc::Sender<Option<String>>,
+    },
     Phase(DemoPhase),
     Status(String),
     Token(String),
     Json(String),
     Text(String),
+    Cancelled,
     Error(String),
     Done,
 }
@@ -1201,6 +1207,16 @@ fn summarize_streaming(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
+    let speech_output = if let Some(output) = speech_output {
+        tx.send(DemoEvent::Status("Opening speech session…".into()))?;
+        let Some(synthesizer) = PortalPhraseSynthesizer::new(&tx, &cancel)? else {
+            tx.send(DemoEvent::Cancelled)?;
+            return Ok(());
+        };
+        Some((output, synthesizer))
+    } else {
+        None
+    };
     let call_conn = portal_connection()?;
     let signal_conn = call_conn.clone();
 
@@ -1268,17 +1284,13 @@ fn summarize_streaming(
         }
     });
 
-    let speech_worker = speech_output.map(|output| {
+    let speech_worker = speech_output.map(|(output, synthesizer)| {
         let (phrase_tx, phrase_rx) = std::sync::mpsc::sync_channel::<String>(8);
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let speech_cancel = cancel.clone();
         let speech_status = tx.clone();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
-                speech_status.send(DemoEvent::Status(
-                    "Opening speech.synthesize and loading the speech model...".into(),
-                ))?;
-                let synthesizer = PortalPhraseSynthesizer::new()?;
                 let mut sinks: Vec<Box<dyn tts::PcmSink>> = vec![Box::new(PwPlayback::new())];
                 if let Some(path) = output.wav_path {
                     sinks.push(Box::new(WavSink::new(path)));
@@ -1426,24 +1438,46 @@ fn send_phrase(
 struct PortalPhraseSynthesizer {
     connection: zbus::Connection,
     session_handle: OwnedObjectPath,
+    voice_id: String,
     active_request: Arc<Mutex<Option<OwnedObjectPath>>>,
 }
 
 impl PortalPhraseSynthesizer {
-    fn new() -> anyhow::Result<Self> {
+    fn new(
+        tx: &std::sync::mpsc::Sender<DemoEvent>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<Option<Self>> {
         let conn = open_portal_connection()?;
         let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let session_handle = create_public_session_on_connection(
+        let (session_handle, mut results) = create_public_session_on_connection(
             &proxy,
             &conn,
             "speech.synthesize",
-            "Speak submitted text clearly using the default voice.",
+            "Speak submitted text clearly.",
         )?;
-        Ok(Self {
+        let mut synthesizer = Self {
             connection: conn,
             session_handle,
+            voice_id: String::new(),
             active_request: Arc::new(Mutex::new(None)),
-        })
+        };
+        let voices = results
+            .remove("voices")
+            .map(Vec::<(String, String)>::try_from)
+            .transpose()?
+            .unwrap_or_default();
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        if !voices.is_empty() {
+            let (selection, receiver) = std::sync::mpsc::channel();
+            tx.send(DemoEvent::ChooseVoice { voices, selection })?;
+            let Some(id) = receiver.recv()? else {
+                return Ok(None);
+            };
+            synthesizer.voice_id = id;
+        }
+        Ok(Some(synthesizer))
     }
 }
 
@@ -1500,7 +1534,7 @@ impl PhraseSynthesizer for PortalPhraseSynthesizer {
         });
 
         let mut options = execution_options();
-        options.insert("voice_id".into(), string_option_value(""));
+        options.insert("voice_id".into(), string_option_value(&self.voice_id));
         options.insert("language_hint".into(), string_option_value(""));
         let token_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)

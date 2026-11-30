@@ -491,6 +491,7 @@ impl VarlinkInterface for ModelsHandler {
                 llmfit_model_id: String::new(),
                 runtime_id,
                 runtime_options: Default::default(),
+                voices: Vec::new(),
                 tier: String::new(),
                 disk_size_gb: 0.0,
                 min_ram_gb: 0.0,
@@ -3380,6 +3381,7 @@ mod tests {
 
     fn profile_with_runtime_and_use_cases(runtime_id: &str, use_cases: &[&str]) -> Profile {
         Profile {
+            voices: Vec::new(),
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             llmfit_model_id: String::new(),
@@ -3397,6 +3399,7 @@ mod tests {
 
     fn llmfit_test_manifest() -> ModelManifest {
         ModelManifest {
+            voices: Vec::new(),
             profile_id: "llama3.2-3b".to_string(),
             model_id: "llama3.2-3b".to_string(),
             llmfit_model_id: "meta-llama/Llama-3.2-3B-Instruct".to_string(),

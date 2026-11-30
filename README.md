@@ -186,6 +186,8 @@ Model manifests live under `models/`. A compact single-artifact text GGUF manife
 
 For manifests loaded from disk, Aileron derives `profile_id` and `model_id` from the JSON filename when those fields are omitted. For example, `models/llama3.2-3b-instruct-q4-k-m.json` becomes `llama3.2-3b-instruct-q4-k-m`. For ad-hoc JSON without a filename, Aileron falls back to `llmfit_model_id` by lowercasing it and replacing every character outside `[a-z0-9._-]` with `_`, without collapsing repeated underscores. Single GGUF artifacts default to `role: "model"`, `filename: "model.gguf"`, `runtime_id: "llm-vision-whisper"`, and conservative language use-cases derived from llmfit metadata when available. Compatible llmfit VITS Safetensors entries are generated separately with `runtime_id: "tts-vits"` and only `speech.synthesize`; installation resolves a revision-pinned, root-level Transformers snapshot containing `config.json`, `vocab.json`, and one complete Safetensors weight layout.
 
+A `speech.synthesize` manifest can declare the named voices included with its model using `"voices": [{"id": "speaker-1", "name": "Alex"}]`. Use unique, non-empty IDs accepted by the runtime, in picker order. Omit the field for default-only profiles; the empty `voice_id` always selects the default.
+
 Fully explicit manifests are still supported and are required when a runtime, filename, or use-case choice cannot be inferred safely:
 
 ```json
@@ -354,6 +356,7 @@ type ResponseOptions (maximum_response_tokens: int, temperature: float, source_l
 type GuidedOptions (maximum_response_tokens: int, temperature: float, execution_mode: string)
 type EmbedOptions (execution_mode: string)
 type SpeechOptions (source_language_hint: string, execution_mode: string)
+type SynthesisVoice (id: string, name: string)
 type SynthesisOptions (voice_id: string, language_hint: string, execution_mode: string)
 type AudioChunk (audio_base64: string, sample_rate: int, channels: int, sample_format: string)
 type VisionOptions (execution_mode: string)
@@ -369,7 +372,7 @@ type VisionMask (label: string, confidence: float, x: float, y: float, width: fl
 type VisionDepthMap (width: int, height: int, values: []float, unit: string, minimum: float, maximum: float)
 
 method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability: ModelAvailability)
-method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
+method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool, voices: ?[]SynthesisVoice)
 method Prewarm(session_id: string) -> ()
 method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 method StreamRespondGuided(session_id: string, prompt: string, media_paths: []string, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
@@ -469,7 +472,7 @@ Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public 
 | Method | Parameters | Returns | Notes |
 |---|---|---|---|
 | `GetUseCaseAvailability` | `use_case: s, options: a{sv}` | `(is_available: b, code: s, reason: s)` | Checks whether an assigned profile has local artifacts and a runtime image; `code` is a stable availability status string for app control flow |
-| `CreateSession` | `parent_window: s, use_case: s, instructions: s, options: a{sv}` | `handle: o` | Creates a session bound to the assigned profile; the request response contains `session_handle: o` |
+| `CreateSession` | `parent_window: s, use_case: s, instructions: s, options: a{sv}` | `handle: o` | Creates a session bound to the assigned profile; returns `session_handle: o` in the request response and optionally `voices: a(ss)` (ID, display name) for `speech.synthesize` |
 | `Prewarm` | `session_handle: o, options: a{sv}` | `handle: o` | Optional latency optimization that starts the container for the session's assigned profile before the first user-visible operation; first inference starts it on demand if skipped; close the request to stop waiting for completion |
 
 ### Language1 Methods
