@@ -7,8 +7,9 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends ca-certificates libgl1 libglib2.0-0; \
     rm -rf /var/lib/apt/lists/*
 
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torchvision==0.22.1 \
-    && pip install --no-cache-dir numpy==2.3.1 pillow opencv-python-headless ultralytics==8.4.115 \
+RUN numpy_version=$(python -c 'from importlib.metadata import version; print(version("numpy"))') \
+    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "numpy==$numpy_version" torchvision==0.22.1 \
+    && pip install --no-cache-dir "numpy==$numpy_version" pillow opencv-python-headless ultralytics==8.4.115 \
     && pip check \
     && python -c 'from ultralytics import SAM, YOLO; from torchvision.ops import nms'
 
