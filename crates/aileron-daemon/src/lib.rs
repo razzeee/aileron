@@ -42,6 +42,7 @@ pub async fn run_main() -> anyhow::Result<()> {
     let _socket_lock = aileron_ipc::server::prepare_socket()?;
 
     let shared = state::SharedState::load(config).await?;
+    handlers::models::recover_runtime_activations(&shared.2.lock().await.oci_store)?;
     service::run(shared).await?;
 
     Ok(())

@@ -31,6 +31,9 @@ use aileron_varlink::aileron_Models::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod activation;
+pub(crate) use activation::recover_runtime_activations;
+use activation::replace_runtime_rootfs;
 mod blob_cache;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
@@ -1537,6 +1540,7 @@ async fn remove_oci_runtime_rootfs(store: &Path, image_id: &str) -> anyhow::Resu
     let key = image_id.to_owned();
     tokio::task::spawn_blocking(move || {
         let _guard = blob_cache::lock();
+        activation::recover(&store, &key)?;
         remove_runtime_tree(&store.join("rootfs").join(&key))?;
         let _ = std::fs::remove_file(store.join("metadata").join(format!("{key}.json")));
         Ok(())
@@ -2508,59 +2512,6 @@ fn runtime_pull_is_cancelled(
     runtime_cancelled || profile_cancelled
 }
 
-fn replace_runtime_rootfs(
-    store: &Path,
-    key: &str,
-    rootfs_tmp: &Path,
-    write_metadata: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let rootfs_final = store.join("rootfs").join(key);
-    if !rootfs_final.exists() {
-        std::fs::rename(rootfs_tmp, &rootfs_final)?;
-        if let Err(error) = write_metadata() {
-            remove_runtime_tree(&rootfs_final).context("failed to remove rejected runtime")?;
-            return Err(error);
-        }
-        return Ok(());
-    }
-
-    // Keep a separate backup name so staging cleanup cannot delete the previous
-    // image if rolling back fails. Exchange leaves a runnable image at the live path.
-    let backup = store
-        .join("tmp")
-        .join(format!("old-rootfs-{}", Uuid::new_v4()));
-    std::fs::rename(rootfs_tmp, &backup)?;
-    let exchange = || {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &backup,
-            rustix::fs::CWD,
-            &rootfs_final,
-            rustix::fs::RenameFlags::EXCHANGE,
-        )
-    };
-    if let Err(error) = exchange() {
-        remove_runtime_tree(&backup)?;
-        return Err(error).context("failed to exchange runtime rootfs");
-    }
-    if let Err(error) = write_metadata() {
-        if let Err(rollback) = exchange() {
-            return Err(error.context(format!(
-                "runtime rollback failed: {rollback}; previous image retained at {}",
-                backup.display()
-            )));
-        }
-        remove_runtime_tree(&backup)?;
-        return Err(error);
-    }
-    remove_runtime_tree(&backup).with_context(|| {
-        format!(
-            "runtime installed, but failed to remove previous image at {}",
-            backup.display()
-        )
-    })
-}
-
 enum RuntimePullProgress {
     Status(String),
     Bytes { pulled: u64, total: u64 },
@@ -3038,11 +2989,9 @@ fn write_runtime_metadata(
     let metadata_dir = store.join("metadata");
     std::fs::create_dir_all(&metadata_dir)?;
     let path = metadata_dir.join(format!("{key}.json"));
-    let temp = store
-        .join("tmp")
-        .join(format!("metadata-{}", Uuid::new_v4()));
-    std::fs::write(&temp, serde_json::to_vec_pretty(&metadata)?)?;
-    std::fs::rename(temp, path)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&metadata_dir)?;
+    serde_json::to_writer_pretty(&mut staged, &metadata)?;
+    staged.persist(path)?;
     Ok(())
 }
 

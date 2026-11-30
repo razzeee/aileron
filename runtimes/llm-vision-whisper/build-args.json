@@ -1,0 +1,32 @@
+{
+  "cpu": [
+    "RUNTIME_VARIANT=cpu"
+  ],
+  "cuda": [
+    "BUILDER_IMAGE=nvidia/cuda:13.3.0-devel-ubuntu24.04@sha256:ef2203909e80b8b976cfc672f7e2ae2b00bc0e25c404ee86d89e10a3802f1c52",
+    "FINAL_IMAGE=nvidia/cuda:13.3.0-runtime-ubuntu24.04@sha256:789e629e49401647e22b7054ae9c6c4f6427dba68010ba428deb4cc6b063676e",
+    "RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates",
+    "APT_PACKAGES=build-essential cmake git ninja-build",
+    "CMAKE_ARGS=-DGGML_CUDA=on",
+    "CUDA_DOCKER_ARCH=all",
+    "LDFLAGS=-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs",
+    "RUNTIME_VARIANT=cuda"
+  ],
+  "rocm": [
+    "BUILDER_IMAGE=rocm/dev-ubuntu-22.04:7.2.4@sha256:a50a8547101ac9e7c35848ff609a56335214b789b468c9eb05dcd006a4a38c25",
+    "FINAL_IMAGE=ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb",
+    "RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates hipblas rocblas",
+    "APT_PACKAGES=build-essential cmake git ninja-build hipblas-dev rocblas-dev",
+    "CMAKE_ARGS=-DGGML_HIP=on -DAMDGPU_TARGETS=gfx900;gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201",
+    "FORCE_CMAKE=1",
+    "RUNTIME_VARIANT=rocm"
+  ],
+  "vulkan": [
+    "BUILDER_IMAGE=fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
+    "FINAL_IMAGE=fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
+    "APT_PACKAGES=vulkan-loader-devel glslc glslang spirv-headers-devel",
+    "RUNTIME_APT_PACKAGES=libgomp libstdc++ libgcc ca-certificates vulkan-loader mesa-vulkan-drivers",
+    "CMAKE_ARGS=-DGGML_VULKAN=on",
+    "RUNTIME_VARIANT=vulkan"
+  ]
+}
