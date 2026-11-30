@@ -487,13 +487,13 @@ def main():
                 stub_pid, pidfd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, pidfd)
 
-                def resume_stub():
+                def resume_stub(fd):
                     try:
-                        signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                        signal.pidfd_send_signal(fd, signal.SIGCONT)
                     except ProcessLookupError:
                         pass
 
-                stack.callback(resume_stub)
+                stack.callback(resume_stub, pidfd)
                 signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
                 pipe = os.open(f"/proc/{stub_pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
                 stack.callback(os.close, pipe)
@@ -525,7 +525,7 @@ def main():
                         session_id=sessions[0]["session_id"],
                         request_number=1,
                     )
-                resume_stub()
+                resume_stub(pidfd)
                 xdp.wait_for(lambda: surviving.response is not None)
                 assert surviving.response.response == 0, surviving.response
                 replies.clear()
@@ -568,6 +568,7 @@ def main():
                 # closing the public session, while its runtime cannot reply.
                 pid, disconnected_fd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, disconnected_fd)
+                stack.callback(resume_stub, disconnected_fd)
                 signal.pidfd_send_signal(disconnected_fd, signal.SIGSTOP)
                 with (
                     socket.socket(socket.AF_UNIX) as peer,
@@ -638,6 +639,7 @@ def main():
                 assert ready.response == 0, ready
                 pid, revoke_fd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, revoke_fd)
+                stack.callback(resume_stub, revoke_fd)
                 signal.pidfd_send_signal(revoke_fd, signal.SIGSTOP)
                 pending = []
                 accepted = []

@@ -834,14 +834,14 @@ impl VarlinkInterface for InferenceHandler {
     }
 }
 
-enum CreateSessionError {
+enum SessionAdmissionError {
     PermissionPromptRequired(String, String),
     PermissionDenied(String, String),
     ModelUnavailable(String),
     InvalidInput(String),
 }
 
-impl CreateSessionError {
+impl SessionAdmissionError {
     fn reply(self, call: &mut dyn VarlinkCallError) -> varlink::Result<()> {
         match self {
             Self::PermissionPromptRequired(app, capability) => {
@@ -861,31 +861,31 @@ async fn create_session_record(
     app_id: String,
     use_case: String,
     instructions: String,
-) -> Result<(String, String), CreateSessionError> {
+) -> Result<(String, String), SessionAdmissionError> {
     let mut guard = state.0.lock().await;
 
     if app_id.trim().is_empty() {
-        return Err(CreateSessionError::InvalidInput(
+        return Err(SessionAdmissionError::InvalidInput(
             "app id is required".to_string(),
         ));
     }
 
     if !is_supported_use_case(&use_case) {
-        return Err(CreateSessionError::InvalidInput(format!(
+        return Err(SessionAdmissionError::InvalidInput(format!(
             "unsupported use-case: {use_case}"
         )));
     }
 
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
-        CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
+        SessionAdmissionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
     let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
-        CreateSessionError::ModelUnavailable(format!(
+        SessionAdmissionError::ModelUnavailable(format!(
             "assigned profile {profile_id} is not installed"
         ))
     })?;
     validate_runtime_profile_compatibility(&use_case, profile)
-        .map_err(CreateSessionError::ModelUnavailable)?;
+        .map_err(SessionAdmissionError::ModelUnavailable)?;
 
     authorize_capability(
         &mut guard,
@@ -924,13 +924,13 @@ fn authorize_capability(
     guard: &mut crate::state::Inner,
     app: &str,
     capability: &str,
-) -> Result<(), CreateSessionError> {
+) -> Result<(), SessionAdmissionError> {
     if guard.config.allow_all {
         return Ok(());
     }
     match guard.permissions.check(app, capability) {
         Some(true) => Ok(()),
-        Some(false) => Err(CreateSessionError::PermissionDenied(
+        Some(false) => Err(SessionAdmissionError::PermissionDenied(
             app.into(),
             capability.into(),
         )),
@@ -939,9 +939,9 @@ fn authorize_capability(
             guard
                 .permissions
                 .set(app.into(), capability.into(), true)
-                .map_err(|e| CreateSessionError::ModelUnavailable(e.to_string()))
+                .map_err(|e| SessionAdmissionError::ModelUnavailable(e.to_string()))
         }
-        None => Err(CreateSessionError::PermissionPromptRequired(
+        None => Err(SessionAdmissionError::PermissionPromptRequired(
             app.into(),
             capability.into(),
         )),
