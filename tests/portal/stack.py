@@ -188,6 +188,17 @@ def check_synthesis_voices(env, bus, app_id, management, create_session, weight_
         assert (Path(other["artifact_path"]) / "model.bin").read_bytes() == b"other"
         assert (artifact_dir / "model.bin").read_bytes() == b"stub"
     print("PASS: named voices follow the installed profile; the default survives reinstallation")
+    external_store = data_dir.parent / "model-disk"
+    external_store.mkdir()
+    (data_dir / "models").symlink_to(external_store, target_is_directory=True)
+    manifest.pop("voices")
+    manifest["profile_id"] = "default-speaker"
+    manifest["model_id"] = "speech/default"
+    (catalog / "default-speaker.json").write_text(json.dumps(manifest))
+    for _ in range(2):
+        management("aileron.Models.InstallManifest", profile_id="default-speaker")
+    assert (external_store / "speech/default/model.bin").read_bytes() == b"other"
+    print("PASS: default-only installation and reinstallation follow a relocated model store")
     management("aileron.Models.AssignUseCase", profile_id="packaged-speakers", use_case=task)
     legacy = create_session(bus, "legacy", portal, task)
     assert not legacy.results.get("voices")

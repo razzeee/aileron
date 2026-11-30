@@ -1912,12 +1912,17 @@ async fn install_manifest_data_inner(
     manifests::validate_use_cases(&manifest.use_cases)?;
     let root = crate::profiles::data_dir();
     let artifact_dir = manifest.artifact_dir(&root)?;
-    // Do not follow a nested model directory into another bundle's storage.
-    for entry in artifact_dir.ancestors().take_while(|path| *path != root) {
+    if manifest.voices.is_empty() {
+        let target = resolved_install_path(&artifact_dir)?;
+        let voice_store = resolved_install_path(&root.join("voice-models"))?;
         anyhow::ensure!(
-            !entry.is_symlink(),
-            "model directory is a symbolic link: {}",
-            entry.display()
+            !target.starts_with(&voice_store) && !voice_store.starts_with(&target),
+            "model directory overlaps the named voice store"
+        );
+    } else {
+        anyhow::ensure!(
+            !root.join("voice-models").is_symlink() && !artifact_dir.is_symlink(),
+            "named voice bundle cannot be a symbolic link"
         );
     }
     let profile = manifest.clone().into_profile(artifact_dir.clone());
@@ -3005,6 +3010,22 @@ async fn register_profile(
     *epoch = epoch.saturating_add(1);
     state.set_profile_epoch(&profile_id, *epoch);
     result
+}
+
+// Resolve links in the existing part of a target, including on a first install.
+fn resolved_install_path(path: &Path) -> std::io::Result<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return std::env::current_dir();
+    }
+    match path.canonicalize() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            let Some((parent, name)) = path.parent().zip(path.file_name()) else {
+                return Err(error);
+            };
+            Ok(resolved_install_path(parent)?.join(name))
+        }
+        result => result,
+    }
 }
 
 fn artifact_install_lock(target_dir: &Path) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
