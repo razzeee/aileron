@@ -300,9 +300,26 @@ impl Drop for RuntimeProcess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeSpawnAttempt {
+    pub(crate) automatic_context: bool,
     pub(crate) variant: Variant,
     image_ref: String,
     pub(crate) runtime_options: HashMap<String, String>,
+}
+
+impl RuntimeSpawnAttempt {
+    fn matches_options(&self, running: &HashMap<String, String>) -> bool {
+        if self.runtime_options == *running {
+            return true;
+        }
+        // Free memory changes after startup. Reuse an automatically sized context
+        // while the profile epoch and every explicitly requested option still match.
+        self.automatic_context
+            && self
+                .runtime_options
+                .keys()
+                .chain(running.keys())
+                .all(|key| key == "N_CTX" || self.runtime_options.get(key) == running.get(key))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -440,7 +457,7 @@ impl Container {
             && attempts.iter().any(|attempt| {
                 attempt.image_ref == self.image_ref
                     && attempt.variant == self.variant
-                    && attempt.runtime_options == self.runtime_options
+                    && attempt.matches_options(&self.runtime_options)
             })
     }
 
@@ -2847,14 +2864,12 @@ impl ContainerPool {
             } else {
                 match handle.try_lock() {
                     Ok(mut container) => {
-                        let matches = attempts.iter().any(|attempt| {
-                            attempt.image_ref == container.image_ref
-                                && attempt.variant == container.variant
-                                && container.runtime_id == runtime_id
-                                && container.profile_epoch == profile_epoch
-                                && attempt.runtime_options == container.runtime_options
-                                && container.artifact_path == artifact_path
-                        });
+                        let matches = container.matches_any_runtime(
+                            runtime_id,
+                            profile_epoch,
+                            artifact_path,
+                            attempts,
+                        );
                         if matches {
                             container.last_used = std::time::Instant::now();
                             return Ok(PreparedStartup::Warm(handle.clone()));
@@ -3143,6 +3158,7 @@ pub(crate) fn runtime_spawn_attempts(
     let mut attempts = Vec::new();
     for candidate in candidates {
         attempts.push(RuntimeSpawnAttempt {
+            automatic_context: false,
             variant: candidate.variant,
             image_ref: candidate.image_ref.clone(),
             runtime_options: runtime_options.clone(),
@@ -3159,6 +3175,7 @@ pub(crate) fn runtime_spawn_attempts(
             let mut fallback_options = runtime_options.clone();
             fallback_options.insert("N_GPU_LAYERS".to_string(), layers.to_string());
             attempts.push(RuntimeSpawnAttempt {
+                automatic_context: false,
                 variant: candidate.variant,
                 image_ref: candidate.image_ref.clone(),
                 runtime_options: fallback_options,
@@ -3771,6 +3788,20 @@ mod tests {
 
         assert_eq!(n_gpu_layers, ["N_GPU_LAYERS=16"]);
         assert_eq!(devices, ["AILERON_DEVICE=cpu"]);
+    }
+
+    #[test]
+    fn warm_context_is_reused_only_for_automatic_sizing() {
+        let mut attempt = RuntimeSpawnAttempt {
+            automatic_context: true,
+            variant: Variant::Cpu,
+            image_ref: String::new(),
+            runtime_options: HashMap::from([("N_CTX".into(), "1024".into())]),
+        };
+        let running = HashMap::from([("N_CTX".into(), "2048".into())]);
+        assert!(attempt.matches_options(&running));
+        attempt.automatic_context = false;
+        assert!(!attempt.matches_options(&running));
     }
 
     #[test]
@@ -4592,6 +4623,7 @@ for line in sys.stdin:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
+                    automatic_context: false,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
                     runtime_options: HashMap::new(),
@@ -4872,6 +4904,7 @@ for line in sys.stdin:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
+                    automatic_context: false,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
                     runtime_options: HashMap::new(),

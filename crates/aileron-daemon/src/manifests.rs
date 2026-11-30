@@ -194,6 +194,12 @@ pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
             .strip_prefix("UD-")
             .map_or(("", suffix), |q| ("UD-", q));
         let field = suffix.split(['-', '.']).next()?;
+        let field = field
+            .rsplit_once("_V")
+            .filter(|(_, version)| {
+                !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map_or(field, |(quant, _)| quant);
         if llmfit_core::models::quant_is_recognized(field)
             || llmfit_core::models::is_gguf_quant_label(field.trim_start_matches('I'))
         {
@@ -201,7 +207,12 @@ pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
         }
     }
     parts
-        .find(|part| llmfit_core::models::quant_is_recognized(part))
+        .find(|part| {
+            llmfit_core::models::quant_is_recognized(part)
+                || llmfit_core::models::is_gguf_quant_label(
+                    part.trim_start_matches("UD-").trim_start_matches('I'),
+                )
+        })
         .map(str::to_string)
 }
 
@@ -552,7 +563,7 @@ pub(crate) fn generated_llmfit_model_manifest(
 fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
     let runtime_id = generated_profile_runtime_id(model)?;
     let profile_id = generated_llmfit_profile_id(model)?;
-    let disk_size_gb = model.estimate_disk_gb(&model.quantization);
+    let disk_size_gb = model.estimate_disk_gb(&model.quantization) * 1e9 / 1_073_741_824.0;
     Some(CatalogProfileInfo {
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(model.quantization.clone()),
@@ -1112,7 +1123,9 @@ mod tests {
     fn quantization_preserves_complete_labels_in_file_and_directory_names() {
         for (path, quant) in [
             ("Q4_K_M/model.gguf", "Q4_K_M"),
+            ("IQ4_XS/model.gguf", "IQ4_XS"),
             ("model_Q4_K_M.gguf", "Q4_K_M"),
+            ("model_Q4_K_M_v2.gguf", "Q4_K_M"),
             ("model_IQ4_K_M.gguf", "IQ4_K_M"),
             ("model-UD-Q4_K_M.gguf", "UD-Q4_K_M"),
         ] {

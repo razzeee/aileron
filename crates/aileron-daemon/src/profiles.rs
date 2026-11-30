@@ -143,6 +143,17 @@ impl ProfileStore {
 }
 
 impl Profile {
+    pub(crate) fn gguf_model_hash(&self) -> Option<&ArtifactHash> {
+        self.artifact_hashes
+            .iter()
+            .find(|a| a.role == "model" || (a.role.is_empty() && a.filename.ends_with(".gguf")))
+    }
+
+    pub(crate) fn matches_model_digest(&self, download: &crate::manifests::GgufDownload) -> bool {
+        self.gguf_model_hash()
+            .zip(download.model_sha256.as_ref())
+            .is_some_and(|(model, digest)| model.sha256.eq_ignore_ascii_case(digest))
+    }
     pub fn gguf_bytes(&self) -> Option<u64> {
         if self.artifact_hashes.is_empty() {
             let model = self.artifact_path.join("model.gguf").metadata().ok()?.len();

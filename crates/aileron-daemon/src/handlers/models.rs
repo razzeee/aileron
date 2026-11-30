@@ -316,7 +316,12 @@ impl VarlinkInterface for ModelsHandler {
                 continue;
             };
             profile.model_id.clone_from(&saved.model_id);
-            if !saved.llmfit_model_id.is_empty() {
+            if !saved.llmfit_model_id.is_empty()
+                || profile
+                    .gguf
+                    .as_ref()
+                    .is_some_and(|d| !saved.matches_model_digest(d))
+            {
                 profile.llmfit_model_id.clone_from(&saved.llmfit_model_id);
             }
             profile.runtime_id.clone_from(&saved.runtime_id);
@@ -326,12 +331,8 @@ impl VarlinkInterface for ModelsHandler {
             profile.specializations.clone_from(&saved.specializations);
             if let Some(bytes) = saved.gguf_bytes() {
                 let download = profile.gguf.get_or_insert_with(Default::default);
-                let model = saved.artifact_hashes.iter().find(|a| {
-                    a.role == "model" || (a.role.is_empty() && a.filename.ends_with(".gguf"))
-                });
-                let matches_digest = model
-                    .zip(download.model_sha256.as_ref())
-                    .is_some_and(|(a, digest)| a.sha256.eq_ignore_ascii_case(digest));
+                let model = saved.gguf_model_hash();
+                let matches_digest = saved.matches_model_digest(download);
                 download.quant = saved
                     .gguf_quantization
                     .clone()
@@ -481,7 +482,7 @@ impl VarlinkInterface for ModelsHandler {
                     })
                 };
                 let recommendation_reason = if unknown_budget {
-                    "GPU memory is unknown for the configured layer count.".to_string()
+                    "GPU memory is unknown for the selected runtime.".to_string()
                 } else if missing_runtime {
                     "No compatible runtime image is configured for this profile.".to_string()
                 } else if is_tts {

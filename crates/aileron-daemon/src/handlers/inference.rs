@@ -2807,6 +2807,7 @@ fn profile_spawn_attempts(
         let system = crate::llmfit_metadata::detect_system(memory_limit);
         let bytes = profile.gguf_bytes();
         for attempt in &mut attempts {
+            attempt.automatic_context = !options.contains_key("N_CTX");
             crate::llmfit_metadata::apply_llama_runtime_options(
                 &model_id,
                 &mut attempt.runtime_options,
@@ -2880,6 +2881,12 @@ fn profile_llmfit_model_id(profile: &crate::profiles::Profile) -> String {
             profiles
                 .into_iter()
                 .find(|candidate| candidate.profile_id == profile.profile_id)
+        })
+        .filter(|candidate| {
+            candidate
+                .gguf
+                .as_ref()
+                .is_none_or(|d| profile.matches_model_digest(d))
         })
         .map(|candidate| candidate.llmfit_model_id)
         .unwrap_or_default()

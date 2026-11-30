@@ -89,8 +89,8 @@ impl ArtifactFit {
         let quant = download.quant.as_deref().unwrap_or("");
         let scores = &mut fit.score_components;
         scores.quality = (scores.quality
-            + llmfit_core::models::quant_quality_penalty(&fit.best_quant)
-            - llmfit_core::models::quant_quality_penalty(quant))
+            - llmfit_core::models::quant_quality_penalty(&fit.best_quant)
+            + llmfit_core::models::quant_quality_penalty(quant))
         .clamp(0.0, 100.0);
         let target_speed = match fit.use_case {
             llmfit_core::UseCase::Embedding => 200.0,
@@ -180,19 +180,16 @@ impl ArtifactFit {
                 Self::free_on_one_card(g).unwrap_or(total).min(total)
             })
         });
-        if variant != Variant::Cpu && layers.is_some_and(|n| n != 0) && gpu_pool.is_none() {
+        // Every accelerator backend requests full offload on its first attempt.
+        let layers = layers.unwrap_or(-1);
+        if variant != Variant::Cpu && layers != 0 && gpu_pool.is_none() {
             return None;
         }
-        let target = configured.unwrap_or(cap.min(4096));
-        let target_memory = fixed + kv_per_token * f64::from(target);
-        let full_gpu = match layers {
-            Some(-1) => true,
-            Some(count) => model
+        let full_gpu = layers < 0
+            || model
                 .num_hidden_layers
-                .is_some_and(|total| count > 0 && count as u32 >= total),
-            None => gpu_pool.is_some_and(|pool| target_memory <= pool * 0.98),
-        };
-        let (run_mode, available) = if layers == Some(0) || variant == Variant::Cpu {
+                .is_some_and(|total| layers > 0 && layers as u32 >= total);
+        let (run_mode, available) = if layers == 0 || variant == Variant::Cpu {
             (RunMode::CpuOnly, system.available_ram_gb)
         } else if full_gpu && let Some(pool) = gpu_pool {
             (RunMode::Gpu, pool)
@@ -200,12 +197,11 @@ impl ArtifactFit {
             // Offload estimates conservatively require the model to fit in host
             // memory; adding VRAM would double-count shared-memory devices.
             let mut available = system.available_ram_gb;
-            if let (Some(count), Some(total), Some(pool)) =
-                (layers, model.num_hidden_layers, gpu_pool)
-                && count > 0
+            if let (Some(total), Some(pool)) = (model.num_hidden_layers, gpu_pool)
+                && layers > 0
                 && total > 0
             {
-                available = available.min(pool * f64::from(total) / f64::from(count));
+                available = available.min(pool * f64::from(total) / f64::from(layers));
             }
             (RunMode::CpuOffload, available)
         };

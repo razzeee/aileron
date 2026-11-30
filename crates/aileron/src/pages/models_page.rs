@@ -1011,9 +1011,9 @@ fn non_empty_notes(notes: &[String]) -> String {
 
 fn format_size(gb: f64) -> String {
     if gb >= 0.1 {
-        format!("{gb:.1} GB")
+        format!("{gb:.1} GiB")
     } else {
-        format!("{:.0} MB", gb * 1024.0)
+        format!("{:.0} MiB", gb * 1024.0)
     }
 }
 
@@ -2640,7 +2640,7 @@ mod tests {
 
         assert_eq!(
             task_catalog_metadata(&profile, "language.summarize", "Recommended"),
-            "Recommended · Fit 73/100 · 2.0 GB · 1.0 GB min / 2.0 GB recommended RAM · 0.6 GB VRAM target"
+            "Recommended · Fit 73/100 · 2.0 GiB · 1.0 GB min / 2.0 GB recommended RAM · 0.6 GB VRAM target"
         );
     }
 
@@ -2655,7 +2655,7 @@ mod tests {
 
         assert_eq!(
             installed_task_summary(&installed, &[catalog], "language.summarize"),
-            "gemma-4-e4b-it-q4-k-xl (Unknown fit · 4.8 GB)"
+            "gemma-4-e4b-it-q4-k-xl (Unknown fit · 4.8 GiB)"
         );
     }
 
@@ -2680,7 +2680,7 @@ mod tests {
 
         assert_eq!(
             compact_task_summary(&profile, "language.summarize"),
-            "gemma-4-e4b-it-q4-k-xl · Fit 72/100 · 4.8 GB"
+            "gemma-4-e4b-it-q4-k-xl · Fit 72/100 · 4.8 GiB"
         );
     }
 
@@ -2710,8 +2710,8 @@ mod tests {
 
     #[test]
     fn formats_small_profile_sizes_as_mb() {
-        assert_eq!(format_size(0.0177), "18 MB");
-        assert_eq!(format_size(1.88), "1.9 GB");
+        assert_eq!(format_size(0.0177), "18 MiB");
+        assert_eq!(format_size(1.88), "1.9 GiB");
     }
 
     #[test]
