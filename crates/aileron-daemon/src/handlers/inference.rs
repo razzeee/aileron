@@ -3390,7 +3390,12 @@ mod tests {
         profile
             .runtime_options
             .insert("RAYON_NUM_THREADS".into(), "256".into());
-        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let options = profile_runtime_options(
+            &profile,
+            "speech.synthesize",
+            crate::hardware::Variant::Cpu,
+            "8g",
+        );
         let threads: usize = options["RAYON_NUM_THREADS"].parse().unwrap();
         assert!((1..=8).contains(&threads));
     }
@@ -3410,7 +3415,12 @@ mod tests {
             .collect();
         assert!(!advertised.is_empty());
         let profile = manifest.into_profile(PathBuf::from("/model"));
-        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let options = profile_runtime_options(
+            &profile,
+            "speech.synthesize",
+            crate::hardware::Variant::Cpu,
+            "8g",
+        );
         let mut installed =
             serde_json::from_str::<Vec<String>>(&options["AILERON_PHONON_VOICES"]).unwrap();
         installed.sort();

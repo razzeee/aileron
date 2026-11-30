@@ -314,9 +314,13 @@ impl VarlinkInterface for ModelsHandler {
         let resolved_downloads: Vec<_> = profiles
             .iter()
             .filter(|p| {
-                p.gguf
-                    .as_ref()
-                    .is_some_and(|d| d.bytes.is_some() && d.quant.is_some())
+                catalog_profile_is_compatible(p)
+                    && !runtimes
+                        .candidates_for_profile(&p.runtime_id, &p.runtime_images, variant)
+                        .is_empty()
+                    && p.gguf
+                        .as_ref()
+                        .is_some_and(|d| d.bytes.is_some() && d.quant.is_some())
             })
             .cloned()
             .collect();
@@ -358,14 +362,14 @@ impl VarlinkInterface for ModelsHandler {
                             download,
                             &llmfit_system,
                             variant,
-                            &profile.runtime_options,
+                            installed_profile
+                                .map_or(&profile.runtime_options, |p| &p.runtime_options),
                         );
                         let speed = fit.speed(model, download, &llmfit_system, variant);
                         (fit, download, speed)
                     },
                 );
-                let analyze = |model: &llmfit_core::LlmModel| {
-                    let mut fit = llmfit_core::ModelFit::analyze(model, &llmfit_system);
+                let adjust = |mut fit: llmfit_core::ModelFit| {
                     if let Some((artifact, download, speed)) = &artifact {
                         artifact.apply(&mut fit, download, *speed);
                     }
@@ -373,11 +377,7 @@ impl VarlinkInterface for ModelsHandler {
                 };
                 let missing_runtime = download.is_some() && runtime_variant.is_none();
                 let fit_metadata = metadata.filter(|_| !missing_runtime);
-                let mut fit_analysis = if download.is_some() {
-                    fit_metadata.map(&analyze)
-                } else {
-                    runtime.fit
-                };
+                let mut fit_analysis = runtime.fit.filter(|_| !missing_runtime).map(adjust);
                 if let Some(fit) = &mut fit_analysis
                     && matches!(
                         fit.fit_level,
@@ -427,7 +427,11 @@ impl VarlinkInterface for ModelsHandler {
                 let recommended = fit_level == "recommended";
                 let installing = installing_profiles.contains(&profile.profile_id);
                 let use_case_fit_scores = fit_metadata
-                    .map(|model| use_case_fit_scores(model, &profile.use_cases, analyze))
+                    .map(|model| {
+                        use_case_fit_scores(model, &profile.use_cases, |m| {
+                            adjust(llmfit_core::ModelFit::analyze(m, &llmfit_system))
+                        })
+                    })
                     .unwrap_or_default();
                 let fit_score = use_case_fit_scores
                     .iter()
@@ -484,7 +488,9 @@ impl VarlinkInterface for ModelsHandler {
                     ),
                     runtime_id: profile.runtime_id,
                     tier: tier.clone(),
-                    disk_size_gb: profile.disk_size_gb,
+                    disk_size_gb: download
+                        .and_then(|d| d.bytes)
+                        .map_or(profile.disk_size_gb, |bytes| bytes as f64 / 1_073_741_824.0),
                     min_ram_gb,
                     recommended_ram_gb,
                     min_vram_gb: runtime.min_vram_gb.unwrap_or(0.0),
@@ -2040,7 +2046,7 @@ fn select_hf_model_file<'a>(
             let filename = sibling.rfilename.rsplit('/').next().unwrap_or_default();
             match manifests::gguf_quantization(filename) {
                 Some(actual) => hf_match_key(&actual) == quant_key,
-                None => hf_match_key(filename).contains(&quant_key),
+                None => false,
             }
         })
         .collect::<Vec<_>>();
@@ -3284,13 +3290,23 @@ async fn install_model_files(
         }
     };
     ensure_install_not_cancelled(state, profile_id).await?;
-    let partials = prepare_weight_partials(target_dir, artifacts)?;
     let already_installed = if target_dir.exists() {
         update_install_status(state, profile_id, "Verifying existing artifacts...").await;
         artifacts_match(target_dir, artifacts).await?
     } else {
         false
     };
+    let mut artifacts = artifacts.to_vec();
+    if !already_installed && artifacts.iter().any(|a| a.size_bytes == 0) {
+        let client = reqwest::Client::new();
+        for artifact in artifacts.iter_mut().filter(|a| a.size_bytes == 0) {
+            let response = client.get(&artifact.url).send().await?.error_for_status()?;
+            artifact.size_bytes = response.content_length().with_context(|| {
+                format!("Cannot determine download size for {}", artifact.filename)
+            })?;
+        }
+    }
+    let partials = prepare_weight_partials(target_dir, &artifacts)?;
     let check_space = || -> anyhow::Result<()> {
         let fs = rustix::fs::statvfs(target_dir.parent().context("missing model directory")?)?;
         check_weight_space(&partials, fs.f_bavail.saturating_mul(fs.f_frsize))
@@ -4313,17 +4329,14 @@ mod tests {
         };
         let gpu = estimate(Variant::Cuda, "-1");
         assert_eq!(
-            (gpu.run_mode, gpu.available, gpu.usable_context),
+            (gpu.run_mode, gpu.memory_available_gb, gpu.usable_context),
             (RunMode::Gpu, 9.0, 2048)
         );
-        for (variant, layers) in [
-            (Variant::Cpu, "-1"),
-            (Variant::Rocm, "-1"),
-            (Variant::Cuda, "0"),
-        ] {
+        assert_eq!(estimate(Variant::Rocm, "-1").run_mode, RunMode::CpuOffload);
+        for (variant, layers) in [(Variant::Cpu, "-1"), (Variant::Cuda, "0")] {
             let cpu = estimate(variant, layers);
             assert_eq!(
-                (cpu.run_mode, cpu.available),
+                (cpu.run_mode, cpu.memory_available_gb),
                 (RunMode::CpuOnly, system.available_ram_gb)
             );
         }

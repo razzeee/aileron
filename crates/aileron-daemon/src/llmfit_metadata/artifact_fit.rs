@@ -6,8 +6,8 @@ use llmfit_core::{LlmModel, ModelFit, RunMode, SystemSpecs};
 
 pub(crate) struct ArtifactFit {
     pub usable_context: u32,
-    pub required: f64,
-    pub available: f64,
+    pub memory_required_gb: f64,
+    pub memory_available_gb: f64,
     pub run_mode: RunMode,
     pub level: llmfit_core::FitLevel,
 }
@@ -122,10 +122,10 @@ impl ArtifactFit {
         fit.runtime = llmfit_core::InferenceRuntime::LlamaCpp;
         fit.run_mode = self.run_mode;
         fit.usable_context = self.usable_context;
-        fit.memory_required_gb = self.required;
-        fit.memory_available_gb = self.available;
-        fit.utilization_pct = if self.available > 0.0 {
-            100.0 * self.required / self.available
+        fit.memory_required_gb = self.memory_required_gb;
+        fit.memory_available_gb = self.memory_available_gb;
+        fit.utilization_pct = if self.memory_available_gb > 0.0 {
+            100.0 * self.memory_required_gb / self.memory_available_gb
         } else {
             0.0
         };
@@ -165,16 +165,14 @@ impl ArtifactFit {
             .get("N_GPU_LAYERS")
             .and_then(|s| s.parse::<i32>().ok());
         let gpu = Self::gpu(system, variant);
-        let gpu_pool = gpu
-            .and_then(|g| {
-                let total = g.vram_gb?;
-                Some(if g.unified_memory {
-                    total.min(system.available_ram_gb)
-                } else {
-                    Self::free_on_one_card(g).unwrap_or(total).min(total)
-                })
+        let gpu_pool = gpu.and_then(|g| {
+            let total = g.vram_gb?;
+            Some(if g.unified_memory {
+                total.min(system.available_ram_gb)
+            } else {
+                Self::free_on_one_card(g).unwrap_or(total).min(total)
             })
-            .unwrap_or(0.0);
+        });
         let target = configured.unwrap_or(cap.min(4096));
         let target_memory = fixed + kv_per_token * f64::from(target);
         let full_gpu = match layers {
@@ -182,16 +180,24 @@ impl ArtifactFit {
             Some(count) => model
                 .num_hidden_layers
                 .is_some_and(|total| count > 0 && count as u32 >= total),
-            None => target_memory <= gpu_pool * 0.98,
+            None => gpu_pool.is_some_and(|pool| target_memory <= pool * 0.98),
         };
-        let (run_mode, available) = if layers == Some(0) || gpu_pool <= 0.0 {
+        let (run_mode, available) = if layers == Some(0) || variant == Variant::Cpu {
             (RunMode::CpuOnly, system.available_ram_gb)
-        } else if full_gpu {
-            (RunMode::Gpu, gpu_pool)
+        } else if full_gpu && let Some(pool) = gpu_pool {
+            (RunMode::Gpu, pool)
         } else {
             // Offload estimates conservatively require the model to fit in host
             // memory; adding VRAM would double-count shared-memory devices.
-            (RunMode::CpuOffload, system.available_ram_gb)
+            let mut available = system.available_ram_gb;
+            if let (Some(count), Some(total), Some(pool)) =
+                (layers, model.num_hidden_layers, gpu_pool)
+                && count > 0
+                && total > 0
+            {
+                available = available.min(pool * f64::from(total) / f64::from(count));
+            }
+            (RunMode::CpuOffload, available)
         };
         let budget = available * 0.98 - fixed;
         let usable_context = if budget <= 0.0 {
@@ -211,8 +217,8 @@ impl ArtifactFit {
         };
         Self {
             usable_context,
-            required,
-            available,
+            memory_required_gb: required,
+            memory_available_gb: available,
             run_mode,
             level,
         }
