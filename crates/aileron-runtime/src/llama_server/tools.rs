@@ -1,6 +1,10 @@
 use crate::Request;
 use std::time::Instant;
 
+pub(super) fn prepare_tool_selection(body: &mut Value) {
+    body.as_object_mut().unwrap().remove("response_format");
+}
+
 pub(super) fn generate(
     transport: &super::transport::Transport,
     req: &Request,
@@ -24,7 +28,7 @@ pub(super) fn generate(
     // tool-call syntax. Select tools first, then constrain a final answer only
     // if the model chose to answer. Both phases share the caller's token cap.
     let mut selection = body.clone();
-    selection.as_object_mut().unwrap().remove("response_format");
+    prepare_tool_selection(&mut selection);
     let mut selection_request = req.clone();
     selection_request.request_type = "generate".into();
     let mut answer = String::new();
