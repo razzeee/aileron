@@ -6,6 +6,7 @@ Run after cargo build -p aileron-daemon -p aileron-runtime.
 
 import argparse
 import array
+import base64
 from contextlib import ExitStack
 import fcntl
 import json
@@ -313,6 +314,24 @@ def main():
             for task in ("vision.ocr", "vision.describe"):
                 denied = create_session(bus, task.replace(".", "_"), "experimental.Vision1", task)
                 assert denied.response == 2 and denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied"
+            management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                       capability="vision.image_to_text", allowed=True)
+            image = root / "pixel.png"
+            image.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+hq1sAAAAASUVORK5CYII="
+            ))
+            image_input = '[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]'
+            image_args = dict(input_json=image_input, media_paths=[str(image)], options={})
+            management("aileron.Inference.EnableImageInput", session_id=direct_id,
+                       media_count=1, input_json=image_input)
+            reply = management("aileron.Inference.StreamResponse", session_id=direct_id, **image_args)
+            assert "[image]" in reply["event"]["text"], reply
+            sibling = management("aileron.Inference.CreateSession", app_id=app_id,
+                                 use_case=use_case, instructions="")["session_id"]
+            rejected = management("aileron.Inference.StreamResponse", session_id=sibling,
+                                  **image_args, expected_error="aileron.Inference.InvalidInput")
+            assert "image-to-text" in rejected["reason"], rejected
+            management("aileron.Inference.EndSession", session_id=sibling)
             management(
                 "aileron.Inference.CancelRequest",
                 session_id=direct_id,
