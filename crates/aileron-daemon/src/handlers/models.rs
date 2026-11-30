@@ -295,8 +295,13 @@ impl VarlinkInterface for ModelsHandler {
                 } else {
                     crate::llmfit_metadata::find(&profile.llmfit_model_id)
                 };
-                let fit_analysis =
-                    metadata.map(|model| llmfit_core::ModelFit::analyze(model, &llmfit_system));
+                // llmfit describes the F16 Transformers checkpoint. The Phonon
+                // worker runs its English Q8 GGUF on the CPU.
+                let is_phonon = profile.runtime_id == manifests::PHONON_RUNTIME_ID;
+                let runtime_metadata = metadata.filter(|_| !is_phonon);
+                let fit_analysis = runtime_metadata
+                    .map(|model| llmfit_core::ModelFit::analyze(model, &llmfit_system));
+                let min_vram_gb = runtime_metadata.and_then(|model| model.min_vram_gb);
                 let tier = if profile.tier.is_empty() {
                     "balanced".to_string()
                 } else {
@@ -353,7 +358,7 @@ impl VarlinkInterface for ModelsHandler {
                         memory_gb,
                         min_ram_gb,
                         recommended_ram_gb,
-                        min_vram_gb: metadata.and_then(|model| model.min_vram_gb),
+                        min_vram_gb,
                         variant,
                     })
                 };
@@ -366,17 +371,17 @@ impl VarlinkInterface for ModelsHandler {
                             llmfit_recommendation_reason(fit, false)
                         })
                 };
-                CatalogProfileInfo {
+                let mut info = CatalogProfileInfo {
                     profile_id: profile.profile_id,
                     model_id: profile.model_id,
                     llmfit_model_id: profile.llmfit_model_id,
                     llmfit_provider: metadata.map(|model| model.provider.clone()),
                     parameter_count: metadata.map(|model| model.parameter_count.clone()),
-                    quantization: metadata.map(|model| model.quantization.clone()),
+                    quantization: runtime_metadata.map(|model| model.quantization.clone()),
                     context_length: metadata.map(|model| i64::from(model.context_length)),
                     release_date: metadata.and_then(|model| model.release_date.clone()),
                     capabilities: metadata.map(llmfit_capability_ids),
-                    supported_languages: metadata.map(|model| model.languages.clone()),
+                    supported_languages: runtime_metadata.map(|model| model.languages.clone()),
                     spdx_license: Some(
                         metadata
                             .and_then(|model| model.license.clone())
@@ -387,7 +392,7 @@ impl VarlinkInterface for ModelsHandler {
                     disk_size_gb: profile.disk_size_gb,
                     min_ram_gb,
                     recommended_ram_gb,
-                    min_vram_gb: metadata.and_then(|model| model.min_vram_gb).unwrap_or(0.0),
+                    min_vram_gb: min_vram_gb.unwrap_or(0.0),
                     fit_score,
                     use_case_fit_scores,
                     fit_level: fit_level.to_string(),
@@ -432,7 +437,13 @@ impl VarlinkInterface for ModelsHandler {
                     recommendation_reason,
                     use_cases: profile.use_cases,
                     specializations: Some(profile.specializations),
+                };
+                if is_phonon {
+                    info.quantization = Some("Q8_0".into());
+                    info.supported_languages = Some(vec!["en".into()]);
+                    info.run_mode = Some("cpu_only".into());
                 }
+                info
             })
             .collect();
         call.reply(profiles)

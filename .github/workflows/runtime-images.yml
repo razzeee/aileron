@@ -197,6 +197,7 @@ jobs:
     name: ${{ matrix.runtime }} cpu
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         include:
           - runtime: tts-vits

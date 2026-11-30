@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use aileron_runtime::{Request, send, send_unsupported, serve_requests};
+use aileron_runtime::{Request, send, send_unsupported, serve_requests, terminal_error};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -24,16 +24,13 @@ fn main() -> Result<()> {
         .device(DeviceKind::Cpu)
         .build()?;
     synth.add_voice_file("default", &dir.join("default-voice.safetensors"))?;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let filename = entry.file_name();
-        if let Some(name) = filename
-            .to_str()
-            .and_then(|s| s.strip_prefix("voice-"))
-            .and_then(|s| s.strip_suffix(".safetensors"))
-        {
-            synth.add_voice_file(name, &entry.path())?;
-        }
+    let voices = std::env::var("AILERON_PHONON_VOICES").unwrap_or_else(|_| "[]".into());
+    for id in serde_json::from_str::<Vec<String>>(&voices)? {
+        ensure!(
+            !id.is_empty() && id != "default" && !id.contains(['/', '\\']),
+            "Invalid named voice ID {id:?}"
+        );
+        synth.add_voice_file(&id, &dir.join(format!("voice-{id}.safetensors")))?;
     }
     serve_requests("aileron-tts-phonon", |req| synthesize(&synth, req))
 }
@@ -44,9 +41,11 @@ fn synthesize(synth: &Synth, req: Request) -> Result<()> {
     }
     let text = req.text.as_deref().unwrap_or_default();
     if text.trim().is_empty() || text.contains('\0') || text.len() > 16 * 1024 {
-        return send(
-            json!({"id": req.id, "done": true, "error": "invalid_input", "reason": "Expected a non-empty phrase of at most 16 KiB without NUL characters"}),
-        );
+        return send(terminal_error(
+            &req.id,
+            "invalid_input",
+            "Expected a non-empty phrase of at most 16 KiB without NUL characters",
+        ));
     }
     let language = req.language_hint.as_deref().unwrap_or_default().trim();
     let primary = language.split(['-', '_']).next().unwrap_or_default();
@@ -55,16 +54,20 @@ fn synthesize(synth: &Synth, req: Request) -> Result<()> {
             .iter()
             .any(|tag| primary.eq_ignore_ascii_case(tag))
     {
-        return send(
-            json!({"id": req.id, "done": true, "error": "unsupported_language", "reason": "This profile supports English only"}),
-        );
+        return send(terminal_error(
+            &req.id,
+            "unsupported_language",
+            "This profile supports English only",
+        ));
     }
     let mut options = SpeechOptions::default();
     if let Some(voice) = req.voice_id.as_ref().filter(|v| !v.is_empty()) {
         if !synth.voices().contains(voice) {
-            return send(
-                json!({"id": req.id, "done": true, "error": "invalid_input", "reason": "Unknown voice_id for this profile"}),
-            );
+            return send(terminal_error(
+                &req.id,
+                "invalid_input",
+                "Unknown voice_id for this profile",
+            ));
         }
         options = options.voice(voice);
     }
@@ -80,6 +83,10 @@ fn stream_audio(
     stream: impl IntoIterator<Item = ptts::Result<Vec<f32>>>,
     mut emit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
+    ensure!(
+        sample_rate == 24_000,
+        "Expected 24 kHz Phonon audio, got {sample_rate} Hz"
+    );
     let mut sent_audio = false;
     for samples in stream {
         // The protocol limits decoded chunks to 256 KiB of whole PCM frames.

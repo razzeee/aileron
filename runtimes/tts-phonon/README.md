@@ -8,5 +8,6 @@ as verified profile artifacts, not embedded in the runtime image.
 
 The worker loads `/model` once and emits 24 kHz mono `s16le` PCM as the model
 generates it. The Q8 checkpoint uses `config.json`, `tokenizer.json`,
-`model.q8.gguf`, and `default-voice.safetensors`. Additional installed voices
-are loaded from `voice-<voice_id>.safetensors` alongside the checkpoint.
+`model.q8.gguf`, and `default-voice.safetensors`. The daemon passes a JSON
+array of named voice IDs in `AILERON_PHONON_VOICES`, derived from the profile's
+verified `voice-<voice_id>.safetensors` artifacts. Other files are ignored.

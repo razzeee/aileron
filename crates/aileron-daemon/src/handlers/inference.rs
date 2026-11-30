@@ -2788,6 +2788,22 @@ fn profile_runtime_options(
     use_case: &str,
 ) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
+    if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
+        let voice_ids: Vec<_> = profile
+            .artifact_hashes
+            .iter()
+            .filter_map(|artifact| {
+                artifact
+                    .filename
+                    .strip_prefix("voice-")?
+                    .strip_suffix(".safetensors")
+            })
+            .collect();
+        runtime_options.insert(
+            "AILERON_PHONON_VOICES".into(),
+            serde_json::json!(voice_ids).to_string(),
+        );
+    }
     if !crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
         return runtime_options;
     }
@@ -3357,6 +3373,29 @@ mod tests {
     fn vision_ocr_allows_empty_output() {
         assert!(vision_text_allows_empty_output("vision.ocr"));
         assert!(!vision_text_allows_empty_output("vision.describe"));
+    }
+
+    #[test]
+    fn phonon_profile_advertises_only_installed_named_voices() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../manifests/models/phonon-31m-en-q8.json");
+        let manifest = crate::manifests::read_model_manifest_path(&path).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut advertised: Vec<_> = data["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|voice| voice["id"].as_str().unwrap())
+            .collect();
+        assert!(!advertised.is_empty());
+        let profile = manifest.into_profile(PathBuf::from("/model"));
+        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let mut installed =
+            serde_json::from_str::<Vec<String>>(&options["AILERON_PHONON_VOICES"]).unwrap();
+        installed.sort();
+        advertised.sort_unstable();
+        assert_eq!(installed, advertised);
     }
 
     #[test]
