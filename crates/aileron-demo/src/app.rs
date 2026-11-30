@@ -275,11 +275,6 @@ fn close_public_session_on_connection(
     proxy.call("Close", &())
 }
 
-fn close_public_request(request_handle: &OwnedObjectPath) -> zbus::Result<()> {
-    let conn = portal_connection()?;
-    close_public_request_on_connection(&conn, request_handle)
-}
-
 fn close_public_request_on_connection(
     conn: &zbus::Connection,
     request_handle: &OwnedObjectPath,
@@ -1234,18 +1229,29 @@ fn summarize_streaming(
     } else {
         None
     };
-    let call_conn = portal_connection()?;
+    let call_conn = open_portal_connection()?;
+    let _connection_guard = ConnectionCloseGuard {
+        connection: call_conn.clone(),
+        armed: true,
+    };
     let signal_conn = call_conn.clone();
 
     let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
-    let session_handle = create_public_session(
+    let result = create_public_session_on_connection(
         &proxy,
+        &call_conn,
         DemoMode::Summarize.use_case(),
         DemoMode::Summarize.instructions(),
-    )?;
+        Some(&cancel),
+    );
+    if cancel.is_cancelled() {
+        tx.send(DemoEvent::Cancelled)?;
+        return Ok(());
+    }
+    let (session_handle, _) = result?;
 
     // Subscribe to ModelLoading before generation, so no signals are missed
     // during the model load.
@@ -1328,7 +1334,13 @@ fn summarize_streaming(
         (phrase_tx, result_rx)
     });
 
-    let options = generation_options(512, "", "");
+    let mut options = generation_options(512, "", "");
+    let token = "summary";
+    let request_path = portal_request_path(&call_conn, token)?;
+    let request_proxy =
+        BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
+    let mut response_iter = request_proxy.receive_signal("Response")?;
+    options.insert("handle_token".into(), string_option_value(token));
     tx.send(DemoEvent::Phase(DemoPhase::RequestingStream))?;
     let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
         "StreamResponse",
@@ -1337,7 +1349,7 @@ fn summarize_streaming(
     let request_handle = match stream_result {
         Ok(handle) => handle,
         Err(error) => {
-            let _ = close_public_session(&session_handle);
+            let _ = close_public_session_on_connection(&call_conn, &session_handle);
             return Err(error.into());
         }
     };
@@ -1347,9 +1359,12 @@ fn summarize_streaming(
         session: session_handle.clone(),
         armed: true,
     };
-    let response_request_handle = request_handle.clone();
+    anyhow::ensure!(
+        request_handle.as_str() == request_path,
+        "unexpected summary request handle: {request_handle}"
+    );
     std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
+        let result = wait_request_response_from_iter(&mut response_iter).map(|_| ());
         let _ = stream_event_tx.send(Ok(TokenStreamEvent::RequestDone(result)));
     });
 
@@ -1360,9 +1375,7 @@ fn summarize_streaming(
     let mut request_done = false;
     loop {
         if cancel.is_cancelled() {
-            let _ = close_public_request(&request_handle);
             drop(speech_worker);
-            let _ = close_public_session(&session_handle);
             anyhow::bail!("language and speech request cancelled");
         }
         let wait = phrase_buffer
@@ -1423,7 +1436,7 @@ fn summarize_streaming(
             .recv()
             .map_err(|_| anyhow::anyhow!("speech worker ended without a result"))??;
     }
-    close_public_session(&session_handle)?;
+    close_public_session_on_connection(&call_conn, &session_handle)?;
     operation_guard.disarm();
     cancel_on_drop.disarm();
     tx.send(DemoEvent::Done)?;

@@ -9,6 +9,7 @@ import array
 from contextlib import ExitStack
 import fcntl
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+from threading import Thread
 import time
 
 
@@ -69,12 +71,14 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
 
     task = "speech.synthesize"
     portal = "experimental.SpokenLanguage1"
-    model_id = "stub-speakers"
-    artifact_dir = Path(env["AILERON_DATA_HOME"]) / "aileron/models" / model_id
+    model_id = "stub-speaker-family/model"
+    profile_id = "stub-speakers"
+    data_dir = Path(env["AILERON_DATA_HOME"]) / "aileron"
+    artifact_dir = data_dir / "models" / model_id
     artifact_dir.mkdir(parents=True)
     (artifact_dir / "model.bin").write_bytes(b"stub")
     manifest = dict(
-        profile_id=model_id,
+        profile_id=profile_id,
         model_id=model_id,
         runtime_id="stub",
         runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
@@ -88,16 +92,17 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
     sessions = []
     for speaker in ("first", "replacement"):
         manifest["voices"] = [dict(id=speaker, name=speaker.title())]
-        (catalog / f"{model_id}.json").write_text(json.dumps(manifest))
-        management("aileron.Models.InstallManifest", profile_id=model_id)
+        (catalog / f"{profile_id}.json").write_text(json.dumps(manifest))
+        management("aileron.Models.InstallManifest", profile_id=profile_id)
         response = create_session(bus, speaker, portal, task)
         assert response.results["voices"] == [(speaker, speaker.title())], response
         sessions.append(xdp.Session.from_response(bus, response))
 
     speech = xdp.get_portal_iface(bus, portal)
-    for voice, success in [("first", False), ("", True)]:
+    for session, voice, success in [(sessions[0], "first", False), (sessions[0], "", True),
+                                    (sessions[1], "replacement", True)]:
         result = xdp.Request(bus, speech).call(
-            "StreamSynthesize", session_handle=sessions[0].handle, text="Hello.", options={"voice_id": voice}
+            "StreamSynthesize", session_handle=session.handle, text="Hello.", options={"voice_id": voice}
         )
         assert (result.response == 0) == success, result
         if not success:
@@ -105,13 +110,44 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
     for session in sessions:
         session.close(wait_for_impl=False)
 
-    manifest["profile_id"] = "other-speakers"
     manifest["artifacts"][0]["sha256"] = hashlib.sha256(b"other").hexdigest()
-    (catalog / "other-speakers.json").write_text(json.dumps(manifest))
-    error = management("aileron.Models.InstallManifest", profile_id="other-speakers",
-               expected_error="aileron.Models.InstallFailed")
-    assert "different model_id" in error["reason"], error
+
+    class WeightHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"other")
+
+    # Force registration to fail after a verified download replaces the old bundle.
+    installed = data_dir / "profiles" / f"{profile_id}.json"
+    saved = installed.with_suffix(".saved")
+    with HTTPServer(("127.0.0.1", 0), WeightHandler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            manifest["artifacts"][0]["url"] = f"http://127.0.0.1:{server.server_port}/model.bin"
+            (catalog / f"{profile_id}.json").write_text(json.dumps(manifest))
+            installed.rename(saved)
+            installed.mkdir()
+            try:
+                error = management("aileron.Models.InstallManifest", profile_id=profile_id,
+                                   expected_error="aileron.Models.InstallFailed")
+                assert "write profile" in error["reason"], error
+            finally:
+                installed.rmdir()
+                saved.rename(installed)
+        finally:
+            server.shutdown()
+            thread.join()
     assert (artifact_dir / "model.bin").read_bytes() == b"stub"
+
+    manifest["profile_id"] = "other-speakers"
+    for target in [model_id, "stub-speaker-family", f"{model_id}/child"]:
+        manifest["model_id"] = target
+        (catalog / "other-speakers.json").write_text(json.dumps(manifest))
+        error = management("aileron.Models.InstallManifest", profile_id="other-speakers",
+                           expected_error="aileron.Models.InstallFailed")
+        assert "different model_id" in error["reason"], error
     print("PASS: named voices follow the installed profile; the default survives reinstallation")
 
 

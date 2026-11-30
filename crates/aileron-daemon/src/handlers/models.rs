@@ -1930,33 +1930,62 @@ async fn install_manifest_data_inner(
     pull_runtime_image_candidates(state, &runtime_images, Some(&profile.profile_id)).await?;
 
     let _target_lock = lock_install_target(state, &manifest.profile_id, &artifact_dir).await?;
-    let target = artifact_dir.canonicalize().ok();
     {
         let guard = state.0.lock().await;
-        for installed in guard.profiles.all() {
-            if installed.profile_id != profile.profile_id
-                && (!installed.voices.is_empty() || !profile.voices.is_empty())
-                && (installed.artifact_path == artifact_dir
-                    || target.as_ref().is_some_and(|path| {
-                        installed.artifact_path.canonicalize().as_ref().ok() == Some(path)
-                    }))
-                && !installed.has_artifacts(&manifest.artifacts)
-            {
-                anyhow::bail!(
-                    "profiles sharing named voice artifacts must use the same files; choose a different model_id from {}",
-                    installed.profile_id
-                );
-            }
-        }
+        check_voice_artifact_paths(&guard.profiles, &profile, &manifest.artifacts)?;
     }
-    install_locked_artifacts(
+    let staged = stage_artifacts(
         state,
         &manifest.profile_id,
         &artifact_dir,
         &manifest.artifacts,
     )
     .await?;
-    register_profile(state, profile).await
+    let mut guard = state.0.lock().await;
+    // A different target may have been registered above or below ours during download.
+    check_voice_artifact_paths(&guard.profiles, &profile, &manifest.artifacts)?;
+    register_profile(state, &mut guard, profile, staged)
+}
+
+fn check_voice_artifact_paths(
+    profiles: &crate::profiles::ProfileStore,
+    profile: &Profile,
+    artifacts: &[ManifestArtifact],
+) -> anyhow::Result<()> {
+    let target = &profile.artifact_path;
+    let target = if target.try_exists()? {
+        target.canonicalize()?
+    } else {
+        target
+            .parent()
+            .context("missing artifact parent")?
+            .canonicalize()?
+            .join(
+                target
+                    .file_name()
+                    .context("missing artifact directory name")?,
+            )
+    };
+    for installed in profiles.all() {
+        if installed.profile_id == profile.profile_id
+            || (installed.voices.is_empty() && profile.voices.is_empty())
+        {
+            continue;
+        }
+        let installed_path = installed
+            .artifact_path
+            .canonicalize()
+            .unwrap_or_else(|_| installed.artifact_path.clone());
+        if (installed_path.starts_with(&target) || target.starts_with(&installed_path))
+            && !(installed_path == target && installed.has_artifacts(artifacts))
+        {
+            anyhow::bail!(
+                "overlapping named voice artifacts; choose a different model_id from {}",
+                installed.profile_id
+            );
+        }
+    }
+    Ok(())
 }
 
 async fn begin_install(
@@ -2955,14 +2984,20 @@ fn blob_path(oci_layout: &Path, digest: &str) -> anyhow::Result<PathBuf> {
     Ok(oci_layout.join("blobs").join(algorithm).join(value))
 }
 
-async fn register_profile(
+fn register_profile(
     state: &SharedState,
+    guard: &mut crate::state::Inner,
     profile: Profile,
+    staged: Option<ArtifactStagingDir>,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
-    let mut guard = state.0.lock().await;
     let profile_id = profile.profile_id.clone();
     let suggested = profile.use_cases.clone();
-    guard.profiles.insert(profile)?;
+    let target = profile.artifact_path.clone();
+    if let Some(staged) = staged {
+        staged.publish(&target, || guard.profiles.insert(profile))?;
+    } else {
+        guard.profiles.insert(profile)?;
+    }
     let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
     *epoch = epoch.saturating_add(1);
     state.set_profile_epoch(&profile_id, *epoch);
@@ -3019,6 +3054,41 @@ fn artifact_install_lock(target_dir: &Path) -> anyhow::Result<Arc<tokio::sync::M
 struct ArtifactStagingDir(PathBuf);
 
 impl ArtifactStagingDir {
+    fn publish(
+        self,
+        target: &Path,
+        register: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let replacing = target.try_exists()?;
+        let exchange = || {
+            renameat_with(CWD, &self.0, CWD, target, RenameFlags::EXCHANGE)
+                .map_err(std::io::Error::from)
+        };
+        if replacing {
+            exchange()?;
+        } else {
+            std::fs::rename(&self.0, target)?;
+        }
+        if let Err(error) = register() {
+            let rollback = if replacing {
+                exchange()
+            } else {
+                std::fs::rename(target, &self.0)
+            };
+            if let Err(rollback) = rollback {
+                let backup = self.0.clone();
+                std::mem::forget(self);
+                return Err(error.context(format!(
+                    "artifact rollback failed ({rollback}); staging path: {}",
+                    backup.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn new(target_dir: &Path) -> std::io::Result<Self> {
         loop {
             let path =
@@ -3056,12 +3126,12 @@ async fn lock_install_target(
     }
 }
 
-async fn install_locked_artifacts(
+async fn stage_artifacts(
     state: &SharedState,
     profile_id: &str,
-    target_dir: &PathBuf,
+    target_dir: &Path,
     artifacts: &[ManifestArtifact],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<ArtifactStagingDir>> {
     ensure_install_not_cancelled(state, profile_id).await?;
     let partials = prepare_weight_partials(target_dir, artifacts)?;
     if target_dir.exists() {
@@ -3076,7 +3146,7 @@ async fn install_locked_artifacts(
             if existing_bytes > 0 {
                 set_install_bytes(state, profile_id, existing_bytes).await?;
             }
-            return Ok(());
+            return Ok(None);
         }
     }
 
@@ -3084,13 +3154,7 @@ async fn install_locked_artifacts(
     download_artifacts_to_temp(state, profile_id, &temp_dir.0, &partials).await?;
     ensure_install_not_cancelled(state, profile_id).await?;
 
-    if target_dir.exists() {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, &temp_dir.0, CWD, target_dir, RenameFlags::EXCHANGE)?;
-    } else {
-        std::fs::rename(&temp_dir.0, target_dir)?;
-    }
-    Ok(())
+    Ok(Some(temp_dir))
 }
 
 async fn hash_file_contents(file: &mut tokio::fs::File) -> std::io::Result<sha2::Sha256> {
@@ -3406,11 +3470,14 @@ mod tests {
     async fn install_artifacts(
         state: &SharedState,
         profile_id: &str,
-        target_dir: &PathBuf,
+        target_dir: &Path,
         artifacts: &[ManifestArtifact],
     ) -> anyhow::Result<()> {
         let _lock = lock_install_target(state, profile_id, target_dir).await?;
-        install_locked_artifacts(state, profile_id, target_dir, artifacts).await
+        if let Some(staged) = stage_artifacts(state, profile_id, target_dir, artifacts).await? {
+            staged.publish(target_dir, || Ok(()))?;
+        }
+        Ok(())
     }
 
     use super::*;

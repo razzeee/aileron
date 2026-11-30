@@ -119,7 +119,10 @@ impl ProfileStore {
         validate_profile(&profile)?;
         std::fs::create_dir_all(profiles_dir())?;
         let path = profile_path(&profile.profile_id);
-        std::fs::write(&path, serde_json::to_string_pretty(&profile)?)
+        let pending = tempfile::NamedTempFile::new_in(profiles_dir())?;
+        serde_json::to_writer_pretty(pending.as_file(), &profile)?;
+        pending
+            .persist(&path)
             .with_context(|| format!("write profile {}", path.display()))?;
         self.profiles.insert(profile.profile_id.clone(), profile);
         Ok(())
