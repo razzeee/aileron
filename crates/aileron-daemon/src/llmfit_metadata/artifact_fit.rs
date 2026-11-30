@@ -191,7 +191,7 @@ impl ArtifactFit {
             Some(if g.unified_memory {
                 total.min(system.available_ram_gb)
             } else {
-                Self::free_on_one_card(g).unwrap_or(total).min(total)
+                Self::free_on_one_card(g)?.min(total)
             })
         });
         // Every accelerator backend requests full offload on its first attempt.

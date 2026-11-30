@@ -992,9 +992,14 @@ fn catalog_score_components_present(details: &CatalogProfileDetails) -> bool {
 }
 
 fn score_component_summary(details: &CatalogProfileDetails) -> String {
+    let speed = if details.estimated_tps > 0.0 {
+        format!(", speed {:.0}", details.score_speed)
+    } else {
+        String::new()
+    };
     format!(
-        "Quality {:.0}, speed {:.0}, fit {:.0}, context {:.0}",
-        details.score_quality, details.score_speed, details.score_fit, details.score_context
+        "Quality {:.0}{speed}, fit {:.0}, context {:.0}",
+        details.score_quality, details.score_fit, details.score_context
     )
 }
 

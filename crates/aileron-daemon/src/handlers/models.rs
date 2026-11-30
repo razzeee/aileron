@@ -3377,11 +3377,19 @@ async fn remaining_weight_bytes(partials: &[(&ManifestArtifact, PathBuf)]) -> an
     Ok(required)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Not enough disk space for model files. Free at least {0} MiB on the model filesystem.")]
+struct InsufficientWeightSpace(u64);
+
+fn available_weight_space(path: &Path) -> anyhow::Result<u64> {
+    let fs = rustix::fs::statvfs(path)?;
+    Ok(fs.f_bavail.saturating_mul(fs.f_frsize))
+}
+
 fn check_weight_space(required: u64, available: u64) -> anyhow::Result<()> {
     anyhow::ensure!(
         required <= available,
-        "Not enough disk space for model files. Free at least {} MiB on the model filesystem.",
-        required.saturating_sub(available).div_ceil(1024 * 1024),
+        InsufficientWeightSpace(required.saturating_sub(available).div_ceil(1024 * 1024)),
     );
     Ok(())
 }
@@ -3418,8 +3426,10 @@ async fn install_model_files(
         during_install(state, profile_id, remaining_weight_bytes(&partials)).await?
     };
     let check_space = || -> anyhow::Result<()> {
-        let fs = rustix::fs::statvfs(target_dir.parent().context("missing model directory")?)?;
-        check_weight_space(required, fs.f_bavail.saturating_mul(fs.f_frsize))
+        check_weight_space(
+            required,
+            available_weight_space(target_dir.parent().context("missing model directory")?)?,
+        )
     };
     if !already_installed {
         check_space()?;
@@ -3582,7 +3592,10 @@ async fn download_artifacts_to_temp(
         match result {
             Ok(bytes) => completed_bytes += bytes,
             Err(error) => {
-                if error.is::<reqwest::Error>() || error.is::<IncompleteWeight>() {
+                if error.is::<reqwest::Error>()
+                    || error.is::<IncompleteWeight>()
+                    || error.is::<InsufficientWeightSpace>()
+                {
                     for (artifact, partial) in partials {
                         let path = temp_dir.join(&artifact.filename);
                         if path.metadata().is_ok_and(|meta| meta.len() > 0) {
@@ -3691,7 +3704,11 @@ async fn download_weight(
         let expected = match response.status() {
             StatusCode::OK => {
                 offset = 0;
-                size
+                if size == 0 {
+                    response.content_length().unwrap_or(0)
+                } else {
+                    size
+                }
             }
             StatusCode::PARTIAL_CONTENT if offset > 0 => {
                 if let Some(total) = resumed_weight_size(&response, offset, size) {
@@ -3710,6 +3727,12 @@ async fn download_weight(
                 anyhow::bail!("unexpected weight download status: {status}");
             }
         };
+        if size == 0 && expected > 0 {
+            check_weight_space(
+                expected.saturating_sub(metadata.len()),
+                available_weight_space(dest)?,
+            )?;
+        }
         if offset == 0 {
             file.set_len(0).await?;
             file.rewind().await?;
@@ -3957,6 +3980,43 @@ mod tests {
             std::fs::read(target.join(&artifact.filename)).unwrap(),
             b"abcdef"
         );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn download_rechecks_space_when_only_the_full_response_has_a_size() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut artifact = test_weight(&listener);
+        artifact.size_bytes = 0;
+        let server = tokio::spawn(async move {
+            for range in [None, Some("bytes=0-0")] {
+                drop(
+                    serve_weight_response(
+                        &listener,
+                        range,
+                        "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+                    )
+                    .await,
+                );
+            }
+            drop(
+                serve_weight_response(
+                    &listener,
+                    None,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\n",
+                )
+                .await,
+            );
+        });
+        let state = install_test_state();
+        begin_install(&state, "profile", 0).await.unwrap();
+        let target = root.path().join("model");
+        let err = install_artifacts(&state, "profile", &target, &[artifact])
+            .await
+            .unwrap_err();
+        assert!(err.is::<InsufficientWeightSpace>());
+        assert!(!target.exists());
         server.await.unwrap();
     }
 
