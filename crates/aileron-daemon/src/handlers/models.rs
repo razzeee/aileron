@@ -341,13 +341,23 @@ impl VarlinkInterface for ModelsHandler {
                 download.bytes = Some(bytes);
             }
         }
+        let select_variant = |profile: &manifests::CatalogProfileInfo| {
+            let candidates = runtimes.candidates_for_profile(
+                &profile.runtime_id,
+                &profile.runtime_images,
+                variant,
+            );
+            if installed.contains_key(&profile.profile_id) {
+                crate::container::installed_runtime_variant(&candidates, &config)
+            } else {
+                candidates.first().map(|candidate| candidate.variant)
+            }
+        };
         let resolved_downloads: Vec<_> = profiles
             .iter()
             .filter(|p| {
                 catalog_profile_is_compatible(p)
-                    && !runtimes
-                        .candidates_for_profile(&p.runtime_id, &p.runtime_images, variant)
-                        .is_empty()
+                    && select_variant(p).is_some()
                     && p.gguf
                         .as_ref()
                         .is_some_and(|d| d.bytes.is_some() && d.quant.is_some())
@@ -365,15 +375,7 @@ impl VarlinkInterface for ModelsHandler {
                 };
                 let runtime =
                     catalog_runtime_metadata(&profile.runtime_id, metadata, &llmfit_system);
-                let installed_profile = installed.get(&profile.profile_id);
-                let candidates = runtimes.candidates_for_profile(
-                    &profile.runtime_id,
-                    &profile.runtime_images,
-                    variant,
-                );
-                let runtime_variant = installed_profile
-                    .and_then(|_| crate::container::installed_runtime_variant(&candidates, &config))
-                    .or_else(|| candidates.first().map(|candidate| candidate.variant));
+                let runtime_variant = select_variant(&profile);
                 let download = profile.gguf.as_ref().filter(|_| {
                     crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
                 });
@@ -484,7 +486,7 @@ impl VarlinkInterface for ModelsHandler {
                 let recommendation_reason = if unknown_budget {
                     "GPU memory is unknown for the selected runtime.".to_string()
                 } else if missing_runtime {
-                    "No compatible runtime image is configured for this profile.".to_string()
+                    "No compatible runtime image is available for this profile.".to_string()
                 } else if is_tts {
                     manifest_recommendation_reason()
                 } else {
@@ -950,7 +952,7 @@ fn finite_or_zero(value: f64) -> f64 {
 
 fn llmfit_recommendation_reason(fit: &llmfit_core::ModelFit, is_tts: bool) -> String {
     let mut reason = format!(
-        "llmfit estimates {} fit via {} on {}: {:.1} GB required of {:.1} GB available",
+        "llmfit estimates {} fit via {} on {}: {:.1} GiB required of {:.1} GiB available",
         fit.fit_text(),
         fit.run_mode_text(),
         fit.runtime_text(),
@@ -3279,17 +3281,33 @@ async fn install_artifacts(
     install_model_files(state, profile_id, target_dir, artifacts, &[]).await
 }
 
-async fn preflight_sizes(partials: &[(&ManifestArtifact, PathBuf)]) -> anyhow::Result<Vec<u64>> {
+async fn during_install<T>(
+    state: &SharedState,
+    profile_id: &str,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    tokio::pin!(operation);
+    loop {
+        tokio::select! {
+            result = &mut operation => return result,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => ensure_install_not_cancelled(state, profile_id).await?,
+        }
+    }
+}
+
+async fn remaining_weight_bytes(partials: &[(&ManifestArtifact, PathBuf)]) -> anyhow::Result<u64> {
     use sha2::Digest;
     let client = reqwest::Client::new();
-    let mut sizes = Vec::with_capacity(partials.len());
+    let mut required = 0u64;
     for (artifact, path) in partials {
+        let saved = match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta.len(),
+            Ok(_) => anyhow::bail!("invalid saved weight: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.into()),
+        };
         let mut size = artifact.size_bytes;
-        if size == 0
-            && path
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.nlink() == 1)
-        {
+        if size == 0 && saved > 0 {
             let mut file = tokio::fs::File::open(path).await?;
             if hex_digest(&hash_file_contents(&mut file).await?.finalize())
                 .eq_ignore_ascii_case(&artifact.sha256)
@@ -3329,30 +3347,16 @@ async fn preflight_sizes(partials: &[(&ManifestArtifact, PathBuf)]) -> anyhow::R
             }
             .unwrap_or(0);
         }
-        sizes.push(size);
-    }
-    Ok(sizes)
-}
-
-fn check_weight_space(
-    sizes: &[u64],
-    partials: &[(&ManifestArtifact, PathBuf)],
-    available: u64,
-) -> anyhow::Result<()> {
-    let mut required = 0u64;
-    for (size, (_, path)) in sizes.iter().zip(partials) {
-        let saved = match path.symlink_metadata() {
-            Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta.len(),
-            Ok(_) => anyhow::bail!("invalid saved weight: {}", path.display()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        required = required.saturating_add(if *size == 0 {
+        required = required.saturating_add(if size == 0 {
             1
         } else {
             size.saturating_sub(saved)
         });
     }
+    Ok(required)
+}
+
+fn check_weight_space(required: u64, available: u64) -> anyhow::Result<()> {
     anyhow::ensure!(
         required <= available,
         "Not enough disk space for model files. Free at least {} MiB on the model filesystem.",
@@ -3387,14 +3391,14 @@ async fn install_model_files(
         false
     };
     let partials = prepare_weight_partials(target_dir, artifacts)?;
-    let sizes = if already_installed {
-        Vec::new()
+    let required = if already_installed {
+        0
     } else {
-        preflight_sizes(&partials).await?
+        during_install(state, profile_id, remaining_weight_bytes(&partials)).await?
     };
     let check_space = || -> anyhow::Result<()> {
         let fs = rustix::fs::statvfs(target_dir.parent().context("missing model directory")?)?;
-        check_weight_space(&sizes, &partials, fs.f_bavail.saturating_mul(fs.f_frsize))
+        check_weight_space(required, fs.f_bavail.saturating_mul(fs.f_frsize))
     };
     if !already_installed {
         check_space()?;
@@ -3552,15 +3556,7 @@ async fn download_artifacts_to_temp(
         let dest = temp_dir.join(&artifact.filename);
         let transfer =
             download_weight(&client, state, profile_id, artifact, &dest, completed_bytes);
-        tokio::pin!(transfer);
-        let result = loop {
-            tokio::select! {
-                result = &mut transfer => break result,
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                    ensure_install_not_cancelled(state, profile_id).await?;
-                }
-            }
-        };
+        let result = during_install(state, profile_id, transfer).await;
         ensure_install_not_cancelled(state, profile_id).await?;
         match result {
             Ok(bytes) => completed_bytes += bytes,
@@ -3905,8 +3901,10 @@ mod tests {
         let artifacts = [model, projector];
         let partials = prepare_weight_partials(&root.path().join("model"), &artifacts).unwrap();
         std::fs::write(&partials[0].1, b"abc").unwrap();
-        assert!(check_weight_space(&[6, 6], &partials, 9).is_ok());
-        assert!(check_weight_space(&[6, 6], &partials, 8).is_err());
+        let required = remaining_weight_bytes(&partials).await.unwrap();
+        assert_eq!(required, 9);
+        assert!(check_weight_space(required, 9).is_ok());
+        assert!(check_weight_space(required, 8).is_err());
     }
 
     #[tokio::test]

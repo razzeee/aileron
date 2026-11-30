@@ -705,7 +705,7 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
             &list,
             "Estimated memory",
             &format!(
-                "{:.1} GB required / {:.1} GB available",
+                "{:.1} GiB required / {:.1} GiB available",
                 details.memory_required_gb, details.memory_available_gb
             ),
         );

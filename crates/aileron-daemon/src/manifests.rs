@@ -180,6 +180,23 @@ impl GgufDownload {
     }
 }
 
+fn is_artifact_quant(label: &str) -> bool {
+    static CATALOG_QUANTS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    llmfit_core::models::quant_is_recognized(label)
+        || llmfit_core::models::is_gguf_quant_label(
+            label.trim_start_matches("UD-").trim_start_matches('I'),
+        )
+        || CATALOG_QUANTS
+            .get_or_init(|| {
+                crate::llmfit_metadata::all()
+                    .iter()
+                    .filter(|m| m.format == ModelFormat::Gguf)
+                    .map(|m| m.quantization.to_ascii_uppercase())
+                    .collect()
+            })
+            .contains(label)
+}
+
 pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
     let path = filename.to_ascii_uppercase();
     let mut parts = path.rsplit('/');
@@ -193,26 +210,32 @@ pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
         let (prefix, suffix) = suffix
             .strip_prefix("UD-")
             .map_or(("", suffix), |q| ("UD-", q));
-        let field = suffix.split(['-', '.']).next()?;
+        // GGUF publishers use both Q4_K_M and Q4-K-M. Only fold
+        // separators inside the label, leaving filename qualifiers alone.
+        let mut components = suffix.split(['-', '.']);
+        let mut label = components.next()?.to_string();
+        for part in components.take_while(|p| {
+            matches!(
+                *p,
+                "0" | "1" | "K" | "S" | "M" | "L" | "XS" | "XXS" | "XL" | "NL" | "BN"
+            )
+        }) {
+            label.push('_');
+            label.push_str(part);
+        }
+        let field = label.as_str();
         let field = field
             .rsplit_once("_V")
             .filter(|(_, version)| {
                 !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
             })
             .map_or(field, |(quant, _)| quant);
-        if llmfit_core::models::quant_is_recognized(field)
-            || llmfit_core::models::is_gguf_quant_label(field.trim_start_matches('I'))
-        {
+        if is_artifact_quant(field) {
             return Some(format!("{prefix}{field}"));
         }
     }
     parts
-        .find(|part| {
-            llmfit_core::models::quant_is_recognized(part)
-                || llmfit_core::models::is_gguf_quant_label(
-                    part.trim_start_matches("UD-").trim_start_matches('I'),
-                )
-        })
+        .find(|part| is_artifact_quant(part))
         .map(str::to_string)
 }
 
@@ -1124,8 +1147,11 @@ mod tests {
         for (path, quant) in [
             ("Q4_K_M/model.gguf", "Q4_K_M"),
             ("IQ4_XS/model.gguf", "IQ4_XS"),
+            ("model-NVFP4.gguf", "NVFP4"),
+            ("NVFP4/model.gguf", "NVFP4"),
             ("model_Q4_K_M.gguf", "Q4_K_M"),
             ("model_Q4_K_M_v2.gguf", "Q4_K_M"),
+            ("model-Q4-K-M.gguf", "Q4_K_M"),
             ("model_IQ4_K_M.gguf", "IQ4_K_M"),
             ("model-UD-Q4_K_M.gguf", "UD-Q4_K_M"),
         ] {

@@ -171,7 +171,19 @@ impl ArtifactFit {
         let layers = options
             .get("N_GPU_LAYERS")
             .and_then(|s| s.parse::<i32>().ok());
-        let gpu = Self::gpu(system, variant);
+        let device_filter = match variant {
+            Variant::Cuda => options.contains_key("CUDA_VISIBLE_DEVICES"),
+            Variant::Rocm => {
+                options.contains_key("HIP_VISIBLE_DEVICES")
+                    || options.contains_key("ROCR_VISIBLE_DEVICES")
+            }
+            Variant::Vulkan => {
+                options.contains_key("VK_DRIVER_FILES") || options.contains_key("VK_ICD_FILENAMES")
+            }
+            Variant::Cpu => false,
+        };
+        // Per-card probes do not identify the device selected by these overrides.
+        let gpu = Self::gpu(system, variant).filter(|_| !device_filter);
         let gpu_pool = gpu.and_then(|g| {
             let total = g.vram_gb?;
             Some(if g.unified_memory {
