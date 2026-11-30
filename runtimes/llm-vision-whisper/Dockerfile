@@ -98,16 +98,17 @@ ENV PATH="${ROCM_PATH}/bin:${PATH}"
 RUN set -eux; \
     if command -v apt-get >/dev/null 2>&1; then \
     if [ "$RUNTIME_VARIANT" = rocm ] && [ ! -f /etc/apt/sources.list.d/rocm.list ]; then \
-        apt-get update && apt-get install -y --no-install-recommends ca-certificates curl; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends ca-certificates curl; \
         curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key -o /usr/share/keyrings/rocm.asc; \
         echo "2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b  /usr/share/keyrings/rocm.asc" | sha256sum -c -; \
         echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/rocm.asc] https://repo.radeon.com/rocm/apt/7.2.4 jammy main' > /etc/apt/sources.list.d/rocm.list; \
     fi; \
-    apt-get update && \
-    apt-get install -y --no-install-recommends ${RUNTIME_APT_PACKAGES} && \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ${RUNTIME_APT_PACKAGES}; \
     rm -rf /var/lib/apt/lists/*; \
     elif command -v dnf >/dev/null 2>&1; then \
-    dnf install -y --setopt=install_weak_deps=False ${RUNTIME_APT_PACKAGES} && \
+    dnf install -y --setopt=install_weak_deps=False ${RUNTIME_APT_PACKAGES}; \
     dnf clean all; \
     else \
     echo "unsupported runtime package manager" >&2; exit 1; \

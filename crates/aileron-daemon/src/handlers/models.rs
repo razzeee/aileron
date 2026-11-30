@@ -840,6 +840,12 @@ fn catalog_profile_is_compatible(profile: &manifests::CatalogProfileInfo) -> boo
 fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<()> {
     for use_case in &profile.use_cases {
         if !profile_can_handle_use_case(profile, use_case) {
+            if profile.runtime_id == "vision-foundation" {
+                anyhow::bail!(
+                    "profile {} cannot provide {use_case}: vision-foundation requires a task-matched Ultralytics model.pt artifact",
+                    profile.profile_id
+                );
+            }
             anyhow::bail!(
                 "profile {} cannot provide {use_case} with runtime {}",
                 profile.profile_id,
@@ -963,16 +969,18 @@ struct RuntimeImageUsage {
 }
 
 impl RuntimeImageUsage {
-    fn used_by(&self, image: &StoredRuntimeImage) -> Vec<String> {
+    fn used_by(&self, image: &StoredRuntimeImage) -> (bool, Vec<String>) {
+        let mut in_use = false;
         let mut profiles = Vec::new();
         for image_ref in image.match_refs() {
             if let Some(used_by) = self.profiles_by_ref.get(&image_ref) {
+                in_use = true;
                 profiles.extend(used_by.iter().cloned());
             }
         }
         profiles.sort();
         profiles.dedup();
-        profiles
+        (in_use, profiles)
     }
 }
 
@@ -1078,11 +1086,7 @@ fn build_aileron_runtime_images(
     let mut images = images
         .into_iter()
         .map(|image| {
-            let used_by_profiles = usage.used_by(&image);
-            let in_use = image
-                .match_refs()
-                .iter()
-                .any(|name| usage.profiles_by_ref.contains_key(name));
+            let (in_use, used_by_profiles) = usage.used_by(&image);
             let update = runtime_image_local_status(&image, update_checks);
             OciRuntimeImage {
                 image_id: image.image_id,
@@ -4375,8 +4379,8 @@ mod tests {
             source: "user".to_string(),
         };
 
-        assert!(usage.used_by(&cpu).is_empty());
-        assert_eq!(usage.used_by(&vulkan), vec!["whisper".to_string()]);
+        assert_eq!(usage.used_by(&cpu), (false, vec![]));
+        assert_eq!(usage.used_by(&vulkan), (true, vec!["whisper".to_string()]));
     }
 
     #[test]
