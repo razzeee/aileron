@@ -614,7 +614,7 @@ fn manifest_disk_size_gb(manifest: &ModelManifest) -> f64 {
         .iter()
         .map(|artifact| artifact.size_bytes)
         .sum();
-    if size_bytes > 0 {
+    if size_bytes > 0 && manifest.artifacts.iter().all(|a| a.size_bytes > 0) {
         size_bytes as f64 / 1024.0 / 1024.0 / 1024.0
     } else {
         manifest.disk_size_gb

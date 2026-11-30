@@ -148,11 +148,11 @@ impl ArtifactFit {
         options: &HashMap<String, String>,
     ) -> Self {
         let quant = download.quant.as_deref().unwrap_or(&model.quantization);
-        let weights = download.bytes.map_or_else(
-            || model.estimate_disk_gb(quant),
+        let weight_gib = download.bytes.map_or_else(
+            || model.estimate_disk_gb(quant) * 1_000_000_000.0 / 1_073_741_824.0,
             |bytes| bytes as f64 / 1_073_741_824.0,
         );
-        let fixed = weights + model.estimate_memory_gb(quant, 0) - model.estimate_disk_gb(quant);
+        let fixed = weight_gib + model.estimate_memory_gb(quant, 0) - model.estimate_disk_gb(quant);
         let kv_per_token = model.kv_cache_gb(4096, llmfit_core::models::KvQuant::Fp16) / 4096.0;
         let configured = options
             .get("N_CTX")

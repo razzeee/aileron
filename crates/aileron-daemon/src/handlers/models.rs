@@ -310,7 +310,16 @@ impl VarlinkInterface for ModelsHandler {
                 )
             });
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
-        let profiles = manifests::list_catalog_profiles().unwrap_or_default();
+        let mut profiles = manifests::list_catalog_profiles().unwrap_or_default();
+        for profile in &mut profiles {
+            if let Some(download) = &mut profile.gguf
+                && let Some(bytes) = installed
+                    .get(&profile.profile_id)
+                    .and_then(Profile::gguf_bytes)
+            {
+                download.bytes = Some(bytes);
+            }
+        }
         let resolved_downloads: Vec<_> = profiles
             .iter()
             .filter(|p| {
@@ -327,15 +336,7 @@ impl VarlinkInterface for ModelsHandler {
         let profiles = profiles
             .into_iter()
             .filter(catalog_profile_is_compatible)
-            .map(|mut profile| {
-                if let Some(download) = &mut profile.gguf
-                    && download.bytes.is_none()
-                    && let Some(bytes) = installed
-                        .get(&profile.profile_id)
-                        .and_then(Profile::gguf_bytes)
-                {
-                    download.bytes = Some(bytes);
-                }
+            .map(|profile| {
                 let metadata = if profile.llmfit_model_id.is_empty() {
                     None
                 } else {
@@ -375,7 +376,7 @@ impl VarlinkInterface for ModelsHandler {
                     }
                     fit
                 };
-                let missing_runtime = download.is_some() && runtime_variant.is_none();
+                let missing_runtime = runtime_variant.is_none();
                 let fit_metadata = metadata.filter(|_| !missing_runtime);
                 let mut fit_analysis = runtime.fit.filter(|_| !missing_runtime).map(adjust);
                 if let Some(fit) = &mut fit_analysis
@@ -1068,15 +1069,19 @@ fn use_case_fit_scores(
     use_cases: &[String],
     analyze: impl Fn(&llmfit_core::LlmModel) -> llmfit_core::ModelFit,
 ) -> Vec<UseCaseFitScore> {
+    let mut category_scores = HashMap::new();
     use_cases
         .iter()
         .filter_map(|use_case| {
             fit_category(use_case).map(|category| {
-                let mut model = model.clone();
-                model.use_case = category.to_string();
+                let score = *category_scores.entry(category).or_insert_with(|| {
+                    let mut model = model.clone();
+                    model.use_case = category.to_string();
+                    analyze(&model).score
+                });
                 UseCaseFitScore {
                     use_case: use_case.clone(),
-                    score: analyze(&model).score,
+                    score,
                 }
             })
         })
@@ -3249,19 +3254,79 @@ async fn install_artifacts(
     install_model_files(state, profile_id, target_dir, artifacts, &[]).await
 }
 
+async fn preflight_sizes(partials: &[(&ManifestArtifact, PathBuf)]) -> anyhow::Result<Vec<u64>> {
+    use sha2::Digest;
+    let client = reqwest::Client::new();
+    let mut sizes = Vec::with_capacity(partials.len());
+    for (artifact, path) in partials {
+        let mut size = artifact.size_bytes;
+        if size == 0
+            && path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file() && m.nlink() == 1)
+        {
+            let mut file = tokio::fs::File::open(path).await?;
+            if hex_digest(&hash_file_contents(&mut file).await?.finalize())
+                .eq_ignore_ascii_case(&artifact.sha256)
+            {
+                size = file.metadata().await?.len();
+            }
+        }
+        if size == 0
+            && let Ok(response) = client
+                .head(&artifact.url)
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+            && response.status().is_success()
+        {
+            size = response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok()?.parse().ok())
+                .unwrap_or(0);
+        }
+        if size == 0
+            && let Ok(response) = client
+                .get(&artifact.url)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .timeout(Duration::from_secs(5))
+                .send()
+                .await
+        {
+            size = match response.status() {
+                reqwest::StatusCode::PARTIAL_CONTENT => response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|h| h.to_str().ok()?.strip_prefix("bytes 0-0/")?.parse().ok()),
+                reqwest::StatusCode::OK => response.content_length(),
+                _ => None,
+            }
+            .unwrap_or(0);
+        }
+        sizes.push(size);
+    }
+    Ok(sizes)
+}
+
 fn check_weight_space(
+    sizes: &[u64],
     partials: &[(&ManifestArtifact, PathBuf)],
     available: u64,
 ) -> anyhow::Result<()> {
     let mut required = 0u64;
-    for (artifact, path) in partials {
+    for (size, (_, path)) in sizes.iter().zip(partials) {
         let saved = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta.len(),
             Ok(_) => anyhow::bail!("invalid saved weight: {}", path.display()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
-        required = required.saturating_add(artifact.size_bytes.saturating_sub(saved));
+        required = required.saturating_add(if *size == 0 {
+            1
+        } else {
+            size.saturating_sub(saved)
+        });
     }
     anyhow::ensure!(
         required <= available,
@@ -3296,20 +3361,15 @@ async fn install_model_files(
     } else {
         false
     };
-    let mut artifacts = artifacts.to_vec();
-    if !already_installed && artifacts.iter().any(|a| a.size_bytes == 0) {
-        let client = reqwest::Client::new();
-        for artifact in artifacts.iter_mut().filter(|a| a.size_bytes == 0) {
-            let response = client.get(&artifact.url).send().await?.error_for_status()?;
-            artifact.size_bytes = response.content_length().with_context(|| {
-                format!("Cannot determine download size for {}", artifact.filename)
-            })?;
-        }
-    }
-    let partials = prepare_weight_partials(target_dir, &artifacts)?;
+    let partials = prepare_weight_partials(target_dir, artifacts)?;
+    let sizes = if already_installed {
+        Vec::new()
+    } else {
+        preflight_sizes(&partials).await?
+    };
     let check_space = || -> anyhow::Result<()> {
         let fs = rustix::fs::statvfs(target_dir.parent().context("missing model directory")?)?;
-        check_weight_space(&partials, fs.f_bavail.saturating_mul(fs.f_frsize))
+        check_weight_space(&sizes, &partials, fs.f_bavail.saturating_mul(fs.f_frsize))
     };
     if !already_installed {
         check_space()?;
@@ -3820,8 +3880,40 @@ mod tests {
         let artifacts = [model, projector];
         let partials = prepare_weight_partials(&root.path().join("model"), &artifacts).unwrap();
         std::fs::write(&partials[0].1, b"abc").unwrap();
-        assert!(check_weight_space(&partials, 9).is_ok());
-        assert!(check_weight_space(&partials, 8).is_err());
+        assert!(check_weight_space(&[6, 6], &partials, 9).is_ok());
+        assert!(check_weight_space(&[6, 6], &partials, 8).is_err());
+    }
+
+    #[tokio::test]
+    async fn chunked_weights_can_install_without_a_size_hint() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut artifact = test_weight(&listener);
+        artifact.size_bytes = 0;
+        let server = tokio::spawn(async move {
+            drop(
+                serve_weight_response(
+                    &listener,
+                    None,
+                    "HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n",
+                )
+                .await,
+            );
+            let body = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n6\r\nabcdef\r\n0\r\n\r\n";
+            drop(serve_weight_response(&listener, Some("bytes=0-0"), body).await);
+            drop(serve_weight_response(&listener, None, body).await);
+        });
+        let state = install_test_state();
+        begin_install(&state, "profile", 0).await.unwrap();
+        let target = root.path().join("model");
+        install_artifacts(&state, "profile", &target, std::slice::from_ref(&artifact))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(target.join(&artifact.filename)).unwrap(),
+            b"abcdef"
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -4567,9 +4659,9 @@ mod tests {
         );
         let model = crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap();
         let bytes_per_token = model.kv_cache_gb(1, llmfit_core::models::KvQuant::Fp16);
-        let expected = ((system.available_ram_gb * 0.98
-            - model.estimate_memory_gb(&model.quantization, 0))
-            / bytes_per_token) as u32;
+        let weight_gib = model.estimate_disk_gb(&model.quantization) * 1e9 / 1_073_741_824.0;
+        let expected =
+            ((system.available_ram_gb * 0.98 - weight_gib - 0.5) / bytes_per_token) as u32;
 
         assert_eq!(
             manifest.runtime_options.get("N_CTX"),
