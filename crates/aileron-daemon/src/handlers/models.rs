@@ -3228,14 +3228,24 @@ fn resumed_weight_size(response: &reqwest::Response, offset: u64, size: u64) -> 
     if headers.next().is_some() {
         return None;
     }
-    let (range, total) = header.strip_prefix("bytes ")?.split_once('/')?;
-    if !total.bytes().all(|byte| byte.is_ascii_digit()) {
+    let (unit, value) = header.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
         return None;
     }
-    let total: u64 = total.parse().ok()?;
-    if offset >= total
+    let (range, length) = value.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let decimal = |s: &str| -> Option<u64> {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse().ok()
+        } else {
+            None
+        }
+    };
+    let total = decimal(length)?;
+    if decimal(start)? != offset
+        || offset >= total
         || (size != 0 && total != size)
-        || range != format!("{offset}-{}", total - 1)
+        || decimal(end)? != total - 1
         || response
             .content_length()
             .is_some_and(|len| len != total - offset)
@@ -3631,6 +3641,10 @@ mod tests {
                 false,
             ),
             (FULL, false),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: Bytes 03-05/06\r\nContent-Length: 3\r\n\r\ndef",
+                false,
+            ),
             (
                 "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/6\r\nContent-Length: 3\r\n\r\ndef",
                 true,
