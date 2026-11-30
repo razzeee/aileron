@@ -1,5 +1,7 @@
 mod audio;
 pub(crate) mod phrase_buffer;
+mod spiel;
+pub(crate) use spiel::SpielSpeaker;
 
 pub(crate) use audio::{AudioFormat, PcmFanout, PcmSink, PwPlayback, WavSink};
 

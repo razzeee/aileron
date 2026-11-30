@@ -316,6 +316,12 @@ cargo run -p aileron-demo
 
 Paste or fetch an article URL, then click **Summarize**. Tokens stream into the output view as they arrive from the container.
 
+**Speak streaming summaries** uses the desktop voice selected by libspiel.
+Host installations need PyGObject, the Spiel 1.0 and GStreamer 1.0 typelibs,
+`pw-play`, and an installed Spiel speech provider. The demo Flatpak permits
+the eSpeak provider; using another provider requires access to its session
+bus name. Read-aloud and WAV export do not require an Aileron speech model.
+
 ## Use-case tokens
 
 Use-case tokens are the daemon's routing and policy keys. A token maps to one assigned profile, permissions are granted per app and token, and warm containers are pooled per profile. Assigning the same profile to multiple declared tokens is valid.
