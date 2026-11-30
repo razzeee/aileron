@@ -251,6 +251,12 @@ impl RuntimeManifestStore {
             )
         {
             candidates.extend(self.resolve_runtime_candidates(COMBINED_RUNTIME_ID, detected));
+            let order = detected.fallback_tags();
+            candidates.sort_by_key(|candidate| {
+                order
+                    .iter()
+                    .position(|tag| *tag == candidate.variant.as_tag())
+            });
         }
         candidates
     }
@@ -1513,7 +1519,9 @@ mod tests {
                         id.to_string(),
                         RuntimeManifest {
                             runtime_id: id.to_string(),
-                            images: HashMap::from([("cpu".to_string(), format!("local/{id}:cpu"))]),
+                            images: ["cpu", "cuda"]
+                                .map(|tag| (tag.to_string(), format!("local/{id}:{tag}")))
+                                .into(),
                         },
                     )
                 })
@@ -1523,9 +1531,19 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].image_ref, "local/whisper-cpp:cpu");
         profile.source = "system".to_string();
-        let candidates = manifests.candidates_for_profile(&profile, Variant::Cpu);
-        assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[1].image_ref, "local/llm-vision-whisper:cpu");
+        let candidates = manifests.candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.image_ref.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "local/whisper-cpp:cuda",
+                "local/llm-vision-whisper:cuda",
+                "local/whisper-cpp:cpu",
+                "local/llm-vision-whisper:cpu",
+            ]
+        );
     }
 
     #[test]

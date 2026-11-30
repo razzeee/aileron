@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -168,6 +169,23 @@ def check(root, registry, daemon):
                 }
             )
         )
+    legacy_filename = "custom-weights.gguf"
+    legacy_id = "llm-vision-whisper-custom-weights-" + artifact["sha256"][:12]
+    legacy_dir = data / "models" / legacy_id
+    legacy_dir.mkdir()
+    (legacy_dir / legacy_filename).write_bytes(contents)
+    (data / "profiles" / f"{legacy_id}.json").write_text(
+        json.dumps(
+            {
+                "profile_id": legacy_id,
+                "model_id": legacy_id,
+                "runtime_id": "llm-vision-whisper",
+                "artifact_path": str(legacy_dir),
+                "use_cases": ["language.summarize"],
+                "installed_at": "2026-01-01T00:00:00Z",
+            }
+        )
+    )
 
     def call(method, **params):
         with socket.socket(socket.AF_UNIX) as conn:
@@ -188,9 +206,20 @@ def check(root, registry, daemon):
             assert "error" not in reply, reply
             return reply.get("parameters", {})
 
+    # Exercise Skopeo's own platform selection when the daemon's optional inspect fails.
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    skopeo = bin_dir / "skopeo"
+    skopeo.write_text(
+        '#!/bin/sh\nif [ "$1" = inspect ] && [ -f "$HOME/skip-inspect" ]; then exit 1; fi\n'
+        'exec "$REAL_SKOPEO" "$@"\n'
+    )
+    skopeo.chmod(0o755)
     env = dict(
         os.environ,
         HOME=str(root),
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        REAL_SKOPEO=shutil.which("skopeo"),
         XDG_CONFIG_HOME=str(config.parent),
         XDG_CACHE_HOME=str(root / "xdg-cache"),
         AILERON_VARIANT="cpu",
@@ -219,8 +248,22 @@ def check(root, registry, daemon):
 
         call("InstallManifest", profile_id="llama-cpp")
         transferred(initial)
+        (root / "skip-inspect").touch()
         call("InstallManifest", profile_id="whisper-cpp")
+        (root / "skip-inspect").unlink()
         transferred(speech[1:])
+        call(
+            "InstallUrlProfile",
+            runtime_id="llama-cpp",
+            url=f"http://127.0.0.1:1/{legacy_filename}",
+            sha256=artifact["sha256"],
+            mmproj_url="",
+            mmproj_sha256="",
+            use_cases=["language.summarize"],
+        )
+        migrated = json.loads((data / "profiles" / f"{legacy_id}.json").read_text())
+        assert migrated["runtime_id"] == "llama-cpp"
+        assert migrated["runtime_options"]["MODEL_PATH"] == f"/model/{legacy_filename}"
         assert {p["runtime_id"] for p in call("List")["profiles"]} == {
             "llama-cpp",
             "whisper-cpp",
@@ -266,6 +309,7 @@ def check(root, registry, daemon):
             )
         )
         assert entry.read_bytes() == version
+        call("DeleteProfile", profile_id=legacy_id, force=True)
         for repo in ["llama-cpp", "whisper-cpp"]:
             call("DeleteProfile", profile_id=repo, force=True)
             result = call("PruneUnusedRuntimeImages")

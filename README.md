@@ -409,7 +409,7 @@ List, install, delete, and assign installed profiles. Profiles reference model a
 ```varlink
 method List() -> (profiles: []ProfileInfo)
 method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
-method ListRuntimeImages() -> (images: []OciRuntimeImage)
+method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 method RemoveRuntimeImage(image_id: string) -> ()
 method UpdateRuntimeImage(image_ref: string) -> ()
 method PruneUnusedRuntimeImages() -> (removed: []string, errors: []RuntimeImageCleanupError)

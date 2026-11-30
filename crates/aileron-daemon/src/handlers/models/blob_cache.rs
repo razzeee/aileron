@@ -15,11 +15,23 @@ pub(super) fn lock() -> MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(super) fn seed(store: &Path, layout: &Path, manifest: &OciManifest) -> Result<()> {
+pub(super) fn seed(store: &Path, layout: &Path, manifest: Option<&OciManifest>) -> Result<()> {
     fs::create_dir_all(layout.join("blobs/sha256"))?;
-    for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
-        let source = blob_path(&store.join("cache"), &descriptor.digest)?;
-        let target = blob_path(layout, &descriptor.digest)?;
+    let cache = store.join("cache");
+    let mut digests = HashSet::new();
+    if let Some(manifest) = manifest {
+        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+            digests.insert(descriptor.digest.clone());
+        }
+    } else if cache.join("blobs/sha256").is_dir() {
+        // If only Skopeo can select the platform, offer it all verified candidates.
+        for entry in fs::read_dir(cache.join("blobs/sha256"))? {
+            digests.insert(format!("sha256:{}", entry?.file_name().to_string_lossy()));
+        }
+    }
+    for digest in digests {
+        let source = blob_path(&cache, &digest)?;
+        let target = blob_path(layout, &digest)?;
         match fs::hard_link(source, &target) {
             Ok(()) => {}
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::AlreadyExists) => {
@@ -39,7 +51,7 @@ pub(super) fn seed(store: &Path, layout: &Path, manifest: &OciManifest) -> Resul
             let n = bytes.len();
             file.consume(n);
         }
-        if format!("sha256:{}", super::hex_digest(&hash.finalize())) != descriptor.digest {
+        if format!("sha256:{}", super::hex_digest(&hash.finalize())) != digest {
             fs::remove_file(target)?;
         }
     }

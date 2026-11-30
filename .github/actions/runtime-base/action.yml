@@ -33,7 +33,7 @@ runs:
         REFRESH: ${{ inputs.refresh }}
       run: |
         repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/aileron-base"
-        hash=$( { cat "$FILE"; printf '\0%s\0%s' "$ARGS" "$PLATFORMS"; } | sha256sum | cut -d' ' -f1)
+        hash=$(python3 "$GITHUB_ACTION_PATH/base-key.py")
         tag="$repo:$VARIANT-$hash"
         echo "tag=$tag" >> "$GITHUB_OUTPUT"
         echo "alias=$repo:$VARIANT" >> "$GITHUB_OUTPUT"

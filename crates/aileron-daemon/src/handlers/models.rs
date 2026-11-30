@@ -9,7 +9,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::manifests::{self, ManifestArtifact, ModelManifest};
+use crate::manifests::{
+    self, COMBINED_RUNTIME_ID, LLAMA_RUNTIME_ID, ManifestArtifact, ModelManifest,
+    WHISPER_RUNTIME_ID,
+};
 use crate::observability;
 use crate::profiles::Profile;
 use crate::request_execution;
@@ -478,7 +481,6 @@ impl VarlinkInterface for ModelsHandler {
                     );
                 }
                 let mmproj_filename = match filename_from_url(&mmproj_url) {
-                    Ok(_) if runtime_id == manifests::LLAMA_RUNTIME_ID => "mmproj.gguf".to_string(),
                     Ok(filename) => filename,
                     Err(e) => return call.reply_install_failed(mmproj_url, e.to_string()),
                 };
@@ -490,14 +492,40 @@ impl VarlinkInterface for ModelsHandler {
                     size_bytes: 0,
                 });
             }
-            let model_id = generated_model_id(&runtime_id, &filename, &sha256);
+            let mut runtime_options = HashMap::new();
+            let mut model_id = generated_model_id(&runtime_id, &filename, &sha256);
+            if matches!(runtime_id.as_str(), LLAMA_RUNTIME_ID | WHISPER_RUNTIME_ID) {
+                runtime_options.insert("MODEL_PATH".to_string(), format!("/model/{filename}"));
+                if let Some(projector) = artifacts.get(1) {
+                    if projector.filename == filename {
+                        return call.reply_install_failed(
+                            filename,
+                            "model and projector filenames must differ".into(),
+                        );
+                    }
+                    runtime_options.insert(
+                        "MMPROJ_PATH".to_string(),
+                        format!("/model/{}", projector.filename),
+                    );
+                }
+                let legacy_id = generated_model_id(COMBINED_RUNTIME_ID, &filename, &sha256);
+                let state = self.state.0.lock().await;
+                if state.profiles.get(&model_id).is_none()
+                    && state.profiles.get(&legacy_id).is_some_and(|profile| {
+                        profile.runtime_id == COMBINED_RUNTIME_ID
+                            || profile.runtime_id == runtime_id
+                    })
+                {
+                    model_id = legacy_id;
+                }
+            }
             let profile_id = model_id.clone();
             let manifest = ModelManifest {
                 profile_id: profile_id.clone(),
                 model_id,
                 llmfit_model_id: String::new(),
                 runtime_id,
-                runtime_options: Default::default(),
+                runtime_options,
                 tier: String::new(),
                 disk_size_gb: 0.0,
                 min_ram_gb: 0.0,
@@ -1428,7 +1456,8 @@ async fn remove_aileron_runtime_image(
             image.used_by_profiles.join(", ")
         );
     }
-    remove_oci_runtime_rootfs(store, &image.image_id).await
+    remove_oci_runtime_rootfs(store, &image.image_id).await?;
+    blob_cache::prune(store)
 }
 
 async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> anyhow::Result<()> {
@@ -1466,7 +1495,7 @@ async fn remove_oci_runtime_rootfs(store: &Path, image_id: &str) -> anyhow::Resu
         let _guard = blob_cache::lock();
         remove_runtime_tree(&store.join("rootfs").join(&key))?;
         let _ = std::fs::remove_file(store.join("metadata").join(format!("{key}.json")));
-        blob_cache::prune_locked(&store)
+        Ok(())
     })
     .await?
 }
@@ -1485,6 +1514,12 @@ fn filename_from_url(url: &str) -> anyhow::Result<String> {
     if filename.is_empty() {
         anyhow::bail!("model file URL must end with a filename");
     }
+    if matches!(filename, "." | "..")
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        anyhow::bail!("invalid artifact filename");
+    }
     Ok(filename.to_string())
 }
 
@@ -1492,11 +1527,6 @@ fn installed_artifact_filename(
     runtime_id: &str,
     source_filename: String,
 ) -> anyhow::Result<String> {
-    match runtime_id {
-        manifests::LLAMA_RUNTIME_ID => return Ok("model.gguf".to_string()),
-        manifests::WHISPER_RUNTIME_ID => return Ok("model.bin".to_string()),
-        _ => {}
-    }
     if runtime_id == "vision-foundation" {
         if !source_filename.ends_with(".pt") {
             anyhow::bail!(
@@ -2307,9 +2337,11 @@ fn pull_runtime_image_blocking(
     let result = (|| {
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let inspected = remote_runtime_manifest(image_ref).ok();
-        if let Some((_, manifest)) = &inspected {
-            blob_cache::seed(store, &oci_layout, manifest)?;
-        }
+        blob_cache::seed(
+            store,
+            &oci_layout,
+            inspected.as_ref().map(|(_, manifest)| manifest),
+        )?;
         let cancel_check =
             runtime_pull_cancel_check(state.clone(), image_ref, owner_profile_id.clone());
         copy_image_to_oci_layout(
@@ -2430,72 +2462,50 @@ fn replace_runtime_rootfs(
     write_metadata: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let rootfs_final = store.join("rootfs").join(key);
-    let old_rootfs = store
+    if !rootfs_final.exists() {
+        std::fs::rename(rootfs_tmp, &rootfs_final)?;
+        if let Err(error) = write_metadata() {
+            remove_runtime_tree(&rootfs_final).context("failed to remove rejected runtime")?;
+            return Err(error);
+        }
+        return Ok(());
+    }
+
+    // Keep a separate backup name so staging cleanup cannot delete the previous
+    // image if rolling back fails. Exchange leaves a runnable image at the live path.
+    let backup = store
         .join("tmp")
         .join(format!("old-rootfs-{}", Uuid::new_v4()));
-    let had_old = rootfs_final.exists();
-
-    if had_old {
-        std::fs::rename(&rootfs_final, &old_rootfs).with_context(|| {
-            format!(
-                "failed to move existing runtime rootfs {}",
-                rootfs_final.display()
-            )
-        })?;
-    }
-
-    if let Err(error) = std::fs::rename(rootfs_tmp, &rootfs_final).with_context(|| {
-        format!(
-            "failed to install runtime rootfs at {}",
-            rootfs_final.display()
+    std::fs::rename(rootfs_tmp, &backup)?;
+    let exchange = || {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &backup,
+            rustix::fs::CWD,
+            &rootfs_final,
+            rustix::fs::RenameFlags::EXCHANGE,
         )
-    }) {
-        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
-            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
-        }
-        return Err(error);
+    };
+    if let Err(error) = exchange() {
+        remove_runtime_tree(&backup)?;
+        return Err(error).context("failed to exchange runtime rootfs");
     }
-
     if let Err(error) = write_metadata() {
-        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
-            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
+        if let Err(rollback) = exchange() {
+            return Err(error.context(format!(
+                "runtime rollback failed: {rollback}; previous image retained at {}",
+                backup.display()
+            )));
         }
+        remove_runtime_tree(&backup)?;
         return Err(error);
     }
-
-    if had_old {
-        // Metadata is committed: a cleanup failure must not roll back the new image.
-        remove_runtime_tree(&old_rootfs).with_context(|| {
-            format!(
-                "runtime installed, but failed to remove previous image at {}",
-                old_rootfs.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn rollback_runtime_rootfs(
-    rootfs_final: &Path,
-    old_rootfs: &Path,
-    had_old: bool,
-) -> anyhow::Result<()> {
-    remove_runtime_tree(rootfs_final).with_context(|| {
+    remove_runtime_tree(&backup).with_context(|| {
         format!(
-            "failed to remove rejected runtime {}; previous image retained at {}",
-            rootfs_final.display(),
-            old_rootfs.display()
+            "runtime installed, but failed to remove previous image at {}",
+            backup.display()
         )
-    })?;
-    if had_old {
-        std::fs::rename(old_rootfs, rootfs_final).with_context(|| {
-            format!(
-                "failed to restore previous runtime from {}",
-                old_rootfs.display()
-            )
-        })?;
-    }
-    Ok(())
+    })
 }
 
 enum RuntimePullProgress {
@@ -3902,11 +3912,11 @@ mod tests {
         );
         assert_eq!(
             installed_artifact_filename("llama-cpp", "stories.gguf".to_string()).unwrap(),
-            "model.gguf"
+            "stories.gguf"
         );
         assert_eq!(
             installed_artifact_filename("whisper-cpp", "ggml-medium.bin".to_string()).unwrap(),
-            "model.bin"
+            "ggml-medium.bin"
         );
         assert!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.bin".to_string()).is_err()

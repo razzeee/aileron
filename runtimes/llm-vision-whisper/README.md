@@ -101,7 +101,7 @@ Publish image refs through a runtime manifest such as `/usr/share/aileron/manife
 }
 ```
 
-Use digest-pinned refs, such as `image@sha256:...`, for distribution manifests.
+The upstream catalog uses rolling variant tags so the daemon can check for updates. Distributions that roll out runtime updates with their catalog package can pin refs such as `image@sha256:...` in that package.
 
 ## Environment
 

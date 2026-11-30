@@ -5,6 +5,7 @@ on:
     branches: ["main"]
     paths:
       - ".github/workflows/runtime-images.yml"
+      - ".github/workflows/publish-tts.yml"
       - ".github/actions/runtime-base/**"
       - "runtimes/torch-cpu/**"
       - "Cargo.toml"
@@ -264,70 +265,17 @@ jobs:
           cache-from: type=gha,scope=aileron-runtime-vision-foundation-cpu
           cache-to: type=gha,mode=max,scope=aileron-runtime-vision-foundation-cpu
 
-  tts:
+  tts-vits:
     needs: torch-base
-    name: ${{ matrix.runtime }} cpu
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runtime: tts-vits
-            engine: VITS
-          - runtime: tts-phonon
-            engine: Phonon
-    steps:
-      - uses: actions/checkout@v7
+    uses: ./.github/workflows/publish-tts.yml
+    with:
+      runtime: tts-vits
+      engine: VITS
+      torch_image: ${{ needs.torch-base.outputs.image }}
+      refresh_bases: ${{ inputs.refresh_bases || false }}
 
-      - name: Compute image namespace
-        run: echo "IMAGE_NAMESPACE=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.4.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Resolve VITS dependencies
-        if: matrix.runtime == 'tts-vits'
-        id: deps
-        uses: ./.github/actions/runtime-base
-        with:
-          file: runtimes/tts-vits/Dockerfile
-          variant: vits-cpu
-          platforms: linux/amd64,linux/arm64
-          refresh: ${{ inputs.refresh_bases || 'false' }}
-          build-args: TORCH_IMAGE=${{ needs.torch-base.outputs.image }}
-
-      - name: Build and push image
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: .
-          file: runtimes/${{ matrix.runtime }}/Dockerfile
-          build-args: ${{ steps.deps.outputs.image && format('PREPARED_BASE={0}', steps.deps.outputs.image) || '' }}
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:cpu
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:${{ github.sha }}-cpu
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.title=aileron-runtime-${{ matrix.runtime }}
-            org.opencontainers.image.version=cpu
-            org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
-            org.opencontainers.image.licenses=GPL-3.0-or-later
-            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
-          annotations: |
-            index,manifest:org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
-            index,manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
-            index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
-          cache-from: type=gha,scope=aileron-runtime-${{ matrix.runtime }}-cpu
-          cache-to: type=gha,mode=max,scope=aileron-runtime-${{ matrix.runtime }}-cpu
+  tts-phonon:
+    uses: ./.github/workflows/publish-tts.yml
+    with:
+      runtime: tts-phonon
+      engine: Phonon
