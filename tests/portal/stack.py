@@ -425,7 +425,7 @@ def main():
                  "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
             ):
                 management("aileron.Permissions.SetAppPermission",
-                           app_id=app_id, capability="vision.image_to_text" if portal == "Vision" else task, allowed=True)
+                           app_id=app_id, capability="vision.image_to_text" if task == "vision.describe" else task, allowed=True)
                 created = create_session(bus, method, portal, task)
                 assert created.response == 0, created
                 media_session = xdp.Session.from_response(bus, created)
