@@ -25,8 +25,8 @@ def main():
     # A fixed format lets consecutive phrases share one WAV header even if
     # the desktop selects voices with different native sample rates.
     sink = Gst.parse_bin_from_description(
-        "audioconvert ! audioresample ! audio/x-raw,format=S16LE,"
-        "rate=48000,channels=1 ! appsink name=pcm sync=false emit-signals=true",
+        f"audioconvert ! audioresample ! {sys.argv[1]} ! "
+        "appsink name=pcm sync=false emit-signals=true",
         True,
     )
 
@@ -52,9 +52,7 @@ def main():
         if not speaker.get_voices().get_n_items():
             raise RuntimeError("No desktop speech voices are available to Spiel.")
         speaker.speak(Spiel.Utterance(text=json.loads(line)))
-        if errors:
-            raise RuntimeError(errors[0])
-        if speaker.props.speaking:
+        if not errors and speaker.props.speaking:
             loop.run()
         if errors:
             raise RuntimeError(errors[0])

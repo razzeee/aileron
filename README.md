@@ -316,11 +316,20 @@ cargo run -p aileron-demo
 
 Paste or fetch an article URL, then click **Summarize**. Tokens stream into the output view as they arrive from the container.
 
-**Speak streaming summaries** uses the desktop voice selected by libspiel.
+**Speak streaming summaries** uses the voice selected by libspiel.
 Host installations need PyGObject, the Spiel 1.0 and GStreamer 1.0 typelibs,
-`pw-play`, and an installed Spiel speech provider. The demo Flatpak permits
-the eSpeak provider; using another provider requires access to its session
-bus name. Read-aloud and WAV export do not require an Aileron speech model.
+`pw-play`, and an installed Spiel speech provider. Read-aloud and WAV export
+do not require an Aileron speech model.
+
+The demo Flatpak can use host eSpeak, Piper, and Mimic 3 providers. For another
+provider, grant access to its exact session bus name with
+`flatpak override --user --talk-name=PROVIDER_BUS_NAME org.aileron.Demo`.
+Flatpak has separate voice preferences. To copy the host's default voice:
+
+```sh
+flatpak run --command=gsettings org.aileron.Demo set org.monotonous.libspiel default-voice \
+    "$(gsettings get org.monotonous.libspiel default-voice)"
+```
 
 ## Use-case tokens
 

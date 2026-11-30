@@ -3,9 +3,17 @@ use anyhow::{Context, Result, bail};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::runtime::Runtime;
+
+fn output_format() -> AudioFormat {
+    AudioFormat {
+        sample_rate: 48000,
+        channels: 1,
+        sample_format: "s16le".into(),
+    }
+}
 
 pub(crate) struct SpielSpeaker {
     child: Child,
@@ -21,8 +29,15 @@ impl SpielSpeaker {
             .build()?;
         let mut child = {
             let _entered = runtime.enter();
+            let format = output_format();
+            let caps = format!(
+                "audio/x-raw,format={},rate={},channels={}",
+                format.sample_format.to_ascii_uppercase(),
+                format.sample_rate,
+                format.channels
+            );
             Command::new("python3")
-                .args(["-c", include_str!("spiel.py")])
+                .args(["-c", include_str!("spiel.py"), &caps])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .kill_on_drop(true)
@@ -45,40 +60,12 @@ impl PhraseSynthesizer for SpielSpeaker {
         cancel: &CancellationToken,
         receive: &mut dyn FnMut(AudioFormat, Arc<[u8]>) -> Result<()>,
     ) -> Result<()> {
-        let format = AudioFormat {
-            sample_rate: 48000,
-            channels: 1,
-            sample_format: "s16le".into(),
-        };
+        let format = output_format();
         self.runtime.block_on(async {
             let stream = async {
                 let line = serde_json::to_string(phrase)? + "\n";
                 self.input.write_all(line.as_bytes()).await?;
-                loop {
-                    let size = self
-                        .output
-                        .read_i32_le()
-                        .await
-                        .context("Spiel speech output ended unexpectedly")?;
-                    if size < 0 {
-                        anyhow::ensure!(size >= -4096, "Invalid Spiel error frame");
-                        let mut message = vec![0; (-size) as usize];
-                        self.output.read_exact(&mut message).await?;
-                        bail!("Desktop speech: {}", String::from_utf8_lossy(&message));
-                    }
-                    let size = size as usize;
-                    if size == 0 {
-                        return Ok(());
-                    }
-                    anyhow::ensure!(size.is_multiple_of(2), "Incomplete speech sample");
-                    let mut remaining = size;
-                    while remaining > 0 {
-                        let mut pcm = vec![0; remaining.min(super::audio::MAX_AUDIO_CHUNK_BYTES)];
-                        self.output.read_exact(&mut pcm).await?;
-                        remaining -= pcm.len();
-                        receive(format.clone(), pcm.into())?;
-                    }
-                }
+                read_phrase(&mut self.output, &format, receive).await
             };
             tokio::select! {
                 result = stream => result,
@@ -97,9 +84,58 @@ impl PhraseSynthesizer for SpielSpeaker {
     }
 }
 
+async fn read_phrase(
+    output: &mut (impl AsyncRead + Unpin),
+    format: &AudioFormat,
+    receive: &mut dyn FnMut(AudioFormat, Arc<[u8]>) -> Result<()>,
+) -> Result<()> {
+    let mut received_audio = false;
+    loop {
+        let size = output
+            .read_i32_le()
+            .await
+            .context("Spiel speech output ended unexpectedly")?;
+        if size < 0 {
+            anyhow::ensure!(size >= -4096, "Invalid Spiel error frame");
+            let mut message = vec![0; (-size) as usize];
+            output.read_exact(&mut message).await?;
+            bail!("Desktop speech: {}", String::from_utf8_lossy(&message));
+        }
+        let size = size as usize;
+        if size == 0 {
+            anyhow::ensure!(received_audio, "Desktop speech returned no audio");
+            return Ok(());
+        }
+        anyhow::ensure!(size.is_multiple_of(2), "Incomplete speech sample");
+        let mut remaining = size;
+        while remaining > 0 {
+            let mut pcm = vec![0; remaining.min(super::audio::MAX_AUDIO_CHUNK_BYTES)];
+            output.read_exact(&mut pcm).await?;
+            remaining -= pcm.len();
+            receive(format.clone(), pcm.into())?;
+            received_audio = true;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_phrase_is_an_error() {
+        let end = 0_i32.to_le_bytes();
+        let result = read_phrase(
+            &mut end.as_slice(),
+            &output_format(),
+            &mut |_, _| unreachable!(),
+        )
+        .await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Desktop speech returned no audio"
+        );
+    }
 
     #[test]
     #[ignore = "requires libspiel and a desktop speech provider on the session bus"]

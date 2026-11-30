@@ -18,6 +18,8 @@ finish-args:
   - --filesystem=xdg-run/pipewire-0
   - --talk-name=org.freedesktop.portal.Desktop
   - --talk-name=org.espeak.Speech.Provider
+  - --talk-name=ai.piper.Speech.Provider
+  - --talk-name=ai.mimic3.Speech.Provider
   # Flatpak serializes policy values as lists in /.flatpak-info. The space
   # lets the portal read the integer 1 before the appended semicolon.
   - "--metadata=Policy entitlement=version=1\x20"
