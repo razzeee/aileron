@@ -345,17 +345,16 @@ impl VarlinkInterface for ModelsHandler {
             .rt
             .block_on(async { self.state.2.lock().await.loaded_fits() });
         let select_variant = |profile: &manifests::CatalogProfileInfo| {
-            let candidates = runtimes.candidates_for_profile(
-                &profile.runtime_id,
-                &profile.runtime_images,
-                variant,
-            );
             if let Some(loaded) = loaded_fits.get(&profile.profile_id) {
                 Some(loaded.variant)
-            } else if installed.contains_key(&profile.profile_id) {
+            } else if let Some(saved) = installed.get(&profile.profile_id) {
+                let candidates = runtimes.candidates_for_profile(saved, variant);
                 crate::container::installed_runtime_variant(&candidates, &config)
             } else {
-                candidates.first().map(|candidate| candidate.variant)
+                runtimes
+                    .candidates_for_images(&profile.runtime_id, &profile.runtime_images, variant)
+                    .first()
+                    .map(|candidate| candidate.variant)
             }
         };
         let resolved_downloads: Vec<_> = profiles

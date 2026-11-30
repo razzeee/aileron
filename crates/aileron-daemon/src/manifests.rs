@@ -320,7 +320,7 @@ impl RuntimeManifestStore {
         candidates
     }
 
-    pub(crate) fn candidates_for_profile(
+    pub(crate) fn candidates_for_images(
         &self,
         runtime_id: &str,
         images: &[RuntimeImage],
@@ -356,10 +356,8 @@ impl RuntimeManifestStore {
         profile: &crate::profiles::Profile,
         detected: Variant,
     ) -> Vec<RuntimeCandidate> {
-        let mut candidates = self.resolve_runtime_candidates(&profile.runtime_id, detected);
-        if candidates.is_empty() {
-            candidates = profile.runtime_candidates(detected);
-        }
+        let mut candidates =
+            self.candidates_for_images(&profile.runtime_id, &profile.runtime_images, detected);
         // Packaged profiles are reconstructed from the catalog. A catalog upgrade may
         // precede the corresponding split rootfs packages on an offline system.
         if profile.source == "system"
