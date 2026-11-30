@@ -12,6 +12,9 @@ use crate::profiles::{RuntimeCandidate, RuntimeImage};
 pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
 pub(crate) const WHISPER_RUNTIME_ID: &str = "whisper-cpp";
 pub(crate) const COMBINED_RUNTIME_ID: &str = "llm-vision-whisper";
+pub(crate) const WHISPER_USE_CASES: [&str; 2] = ["speech.transcribe", "speech.translate"];
+pub(crate) const LLAMA_VISION_USE_CASES: [&str; 3] =
+    ["vision.describe", "vision.detect", "vision.ocr"];
 pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
 
 #[derive(Debug, Clone, Default)]
@@ -716,7 +719,7 @@ fn derive_runtime_id(
     }
     if use_cases
         .iter()
-        .all(|use_case| matches!(use_case.as_str(), "speech.transcribe" | "speech.translate"))
+        .all(|use_case| WHISPER_USE_CASES.contains(&use_case.as_str()))
         && !use_cases.is_empty()
     {
         return Ok(WHISPER_RUNTIME_ID.to_string());
@@ -774,14 +777,14 @@ fn derive_use_cases(
             || artifacts.iter().any(|artifact| artifact.role == "mmproj")
             || model_capabilities(model).contains(&Capability::Vision)
         {
-            use_cases.extend(["vision.describe", "vision.detect", "vision.ocr"]);
+            use_cases.extend(LLAMA_VISION_USE_CASES);
         }
         return Ok(dedup_use_cases(use_cases));
     }
     if matches!(runtime_id, LLAMA_RUNTIME_ID | COMBINED_RUNTIME_ID) {
         let mut use_cases = default_language_use_cases();
         if artifacts.iter().any(|artifact| artifact.role == "mmproj") {
-            use_cases.extend(["vision.describe", "vision.detect", "vision.ocr"]);
+            use_cases.extend(LLAMA_VISION_USE_CASES);
         }
         return Ok(dedup_use_cases(use_cases));
     }

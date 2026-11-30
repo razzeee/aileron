@@ -861,11 +861,11 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
 
 fn profile_can_handle_use_case(profile: &Profile, use_case: &str) -> bool {
     if profile.runtime_id == WHISPER_RUNTIME_ID {
-        return matches!(use_case, "speech.transcribe" | "speech.translate");
+        return manifests::WHISPER_USE_CASES.contains(&use_case);
     }
     if profile.runtime_id == LLAMA_RUNTIME_ID {
         return use_case.starts_with("language.")
-            || matches!(use_case, "vision.describe" | "vision.detect" | "vision.ocr");
+            || manifests::LLAMA_VISION_USE_CASES.contains(&use_case);
     }
     if !matches!(
         use_case,
