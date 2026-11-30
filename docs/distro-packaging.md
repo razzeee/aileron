@@ -98,7 +98,7 @@ Model catalog manifests are also small JSON files. They describe downloadable ar
 
 Catalog package upgrades should replace `/usr/share/aileron/manifests/models/` with the packaged manifest set, including removing stale JSON files that were dropped upstream. Do not remove user-downloaded model artifacts during a manifest package upgrade; those live under per-user model storage and are managed separately.
 
-If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each packaged filename must match the corresponding model manifest artifact `filename` field, and the manifest should be installed under `/usr/share/aileron/manifests/models/` or provided by a dependency.
+If a distro chooses to ship model weights directly, use the packaged artifact paths below after checking the model license, redistribution terms, package size, and update policy. Each packaged filename must match the corresponding model manifest artifact `filename` field, and the manifest should be installed under `/usr/share/aileron/manifests/models/` or provided by a dependency.
 
 Do not pre-populate `$XDG_DATA_HOME/aileron/oci/` or `$XDG_DATA_HOME/aileron/models/` from a system package. Those directories are per-user daemon state and may contain user-selected profiles, rendered root filesystems, runtime metadata, permissions, and assignments.
 
@@ -138,7 +138,7 @@ Model packages should install artifacts under:
 /usr/lib/aileron/voice-models/<digest>/  (bundles with named voices)
 ```
 
-For a named-voice bundle, sort the manifest artifacts by filename. For each artifact, feed its UTF-8 filename, one NUL byte, and the 64 lowercase ASCII characters of its SHA-256 into a single SHA-256 hash. The lowercase hex result is `<digest>`. Install changed files under their new digest; never overwrite an older digest with different files. A new speech session reloads the packaged profile when its previous bundle directory has been removed.
+For a named-voice bundle, sort the manifest artifacts by filename. For each artifact, feed its UTF-8 filename, one NUL byte, and the 64 lowercase ASCII characters of its SHA-256 into a single SHA-256 hash. The lowercase hex result is `<digest>`. Install changed files under their new digest; never overwrite an older digest with different files. The daemon checks for package changes during synthesis availability checks, session creation, and requests on existing sessions.
 
 The daemon verifies packaged model artifacts against manifest SHA-256 values before exposing the system-backed profile. Incomplete or corrupted system model directories are ignored.
 

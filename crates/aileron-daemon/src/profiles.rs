@@ -56,7 +56,14 @@ pub struct Profile {
 #[derive(Debug, Clone, Default)]
 pub struct ProfileStore {
     profiles: HashMap<String, Profile>,
-    system_profiles: HashMap<String, Profile>,
+    system_profiles: HashMap<String, SystemProfile>,
+}
+
+#[derive(Debug, Clone)]
+struct SystemProfile {
+    profile: Profile,
+    manifest_path: PathBuf,
+    manifest_json: String,
 }
 
 impl ProfileStore {
@@ -104,33 +111,45 @@ impl ProfileStore {
                 self.system_profiles
                     .iter()
                     .filter_map(|(profile_id, profile)| {
-                        (!self.profiles.contains_key(profile_id)).then_some(profile)
+                        (!self.profiles.contains_key(profile_id)).then_some(&profile.profile)
                     }),
             )
     }
 
     pub fn get(&self, profile_id: &str) -> Option<&Profile> {
-        self.profiles
-            .get(profile_id)
-            .or_else(|| self.system_profiles.get(profile_id))
+        self.profiles.get(profile_id).or_else(|| {
+            self.system_profiles
+                .get(profile_id)
+                .map(|entry| &entry.profile)
+        })
     }
 
-    pub fn refresh_removed_system_voice_bundle(&mut self, id: &str) -> Result<bool> {
+    pub fn refresh_system_voice_profile(&mut self, id: &str) -> Result<bool> {
         if self.profiles.contains_key(id) {
             return Ok(false);
         }
-        let Some(profile) = self.system_profiles.get(id) else {
+        let Some(entry) = self.system_profiles.get_mut(id) else {
             return Ok(false);
         };
-        if profile.voices.is_empty() || profile.artifact_path.is_dir() {
+        let path = if entry.manifest_path.is_file() {
+            entry.manifest_path.clone()
+        } else {
+            crate::manifests::find_model_manifest(id)?
+                .with_context(|| format!("system profile {id} is not installed"))?
+        };
+        let json =
+            std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        if entry.manifest_json == json && entry.profile.artifact_path.is_dir() {
             return Ok(false);
         }
-        let path = crate::manifests::find_model_manifest(id)?
-            .with_context(|| format!("system profile {id} is not installed"))?;
-        let manifest = crate::manifests::read_model_manifest_path(&path)?;
-        let replacement = system_profile(manifest)?
+        let replacement = system_profile(path, json)?
             .with_context(|| format!("system voice bundle for {id} is not installed"))?;
-        self.system_profiles.insert(id.to_string(), replacement);
+        anyhow::ensure!(
+            replacement.profile.profile_id == id
+                && replacement.profile.supports_use_case("speech.synthesize"),
+            "packaged profile {id} does not provide synthesis"
+        );
+        *entry = replacement;
         Ok(true)
     }
 
@@ -271,7 +290,7 @@ fn default_source() -> String {
     "user".to_string()
 }
 
-fn load_system_profiles() -> Result<HashMap<String, Profile>> {
+fn load_system_profiles() -> Result<HashMap<String, SystemProfile>> {
     let mut profiles = HashMap::new();
     for dir in crate::manifests::manifest_dirs() {
         let models_dir = dir.join("models");
@@ -286,10 +305,11 @@ fn load_system_profiles() -> Result<HashMap<String, Profile>> {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let manifest = crate::manifests::read_model_manifest_path(&path)?;
-            if let Some(profile) = system_profile(manifest)? {
+            let json = std::fs::read_to_string(&path)
+                .with_context(|| format!("read {}", path.display()))?;
+            if let Some(profile) = system_profile(path, json)? {
                 profiles
-                    .entry(profile.profile_id.clone())
+                    .entry(profile.profile.profile_id.clone())
                     .or_insert(profile);
             }
         }
@@ -297,7 +317,8 @@ fn load_system_profiles() -> Result<HashMap<String, Profile>> {
     Ok(profiles)
 }
 
-fn system_profile(manifest: crate::manifests::ModelManifest) -> Result<Option<Profile>> {
+fn system_profile(manifest_path: PathBuf, manifest_json: String) -> Result<Option<SystemProfile>> {
+    let manifest = crate::manifests::parse_model_manifest_at(&manifest_path, &manifest_json)?;
     let artifact_dir = manifest.artifact_dir(&system_data_dir())?;
     if !artifact_dir.is_dir() || !system_artifacts_match(&artifact_dir, &manifest.artifacts)? {
         return Ok(None);
@@ -305,7 +326,11 @@ fn system_profile(manifest: crate::manifests::ModelManifest) -> Result<Option<Pr
     let mut profile = manifest.into_profile(artifact_dir);
     profile.installed_at = "system".to_string();
     profile.source = "system".to_string();
-    Ok(Some(profile))
+    Ok(Some(SystemProfile {
+        profile,
+        manifest_path,
+        manifest_json,
+    }))
 }
 
 fn system_artifacts_match(
@@ -578,9 +603,13 @@ mod tests {
             profiles: HashMap::new(),
             system_profiles: HashMap::from([(
                 "profile".to_string(),
-                Profile {
-                    source: "system".to_string(),
-                    ..profile_with_runtime_images(Vec::new())
+                SystemProfile {
+                    manifest_path: PathBuf::new(),
+                    manifest_json: String::new(),
+                    profile: Profile {
+                        source: "system".to_string(),
+                        ..profile_with_runtime_images(Vec::new())
+                    },
                 },
             )]),
         };

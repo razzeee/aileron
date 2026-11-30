@@ -328,7 +328,7 @@ impl VarlinkInterface for InferenceHandler {
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             let (candidates, artifact_path) = {
-                let guard = self.state.0.lock().await;
+                let mut guard = self.state.0.lock().await;
                 if !is_supported_use_case(&use_case) {
                     return call.reply(ModelAvailability {
                         is_available: false,
@@ -355,6 +355,15 @@ impl VarlinkInterface for InferenceHandler {
                         });
                     }
                 };
+                if use_case == "speech.synthesize"
+                    && let Err(reason) = refresh_system_voices(&self.state, &mut guard, &profile_id)
+                {
+                    return call.reply(ModelAvailability {
+                        is_available: false,
+                        code: "artifact_missing".into(),
+                        reason,
+                    });
+                }
                 let profile = match guard.profiles.get(&profile_id) {
                     Some(profile) => profile,
                     None => {
@@ -831,15 +840,9 @@ async fn create_session_record(
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
-    if use_case == "speech.synthesize"
-        && guard
-            .profiles
-            .refresh_removed_system_voice_bundle(&profile_id)
-            .map_err(|error| CreateSessionError::ModelUnavailable(error.to_string()))?
-    {
-        let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
-        *epoch = epoch.saturating_add(1);
-        state.set_profile_epoch(&profile_id, *epoch);
+    if use_case == "speech.synthesize" {
+        refresh_system_voices(state, &mut guard, &profile_id)
+            .map_err(CreateSessionError::ModelUnavailable)?;
     }
     let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!(
@@ -903,6 +906,29 @@ async fn create_session_record(
 
 fn is_supported_use_case(use_case: &str) -> bool {
     crate::manifests::SUPPORTED_USE_CASES.contains(&use_case)
+}
+
+fn refresh_system_voices(
+    state: &SharedState,
+    guard: &mut crate::state::Inner,
+    profile_id: &str,
+) -> Result<(), String> {
+    if guard
+        .profiles
+        .refresh_system_voice_profile(profile_id)
+        .map_err(|error| {
+            tracing::warn!(profile_id, %error, "cannot refresh packaged synthesis profile");
+            "The installed speech synthesis profile is unavailable".to_string()
+        })?
+    {
+        let epoch = guard
+            .profile_epochs
+            .entry(profile_id.to_string())
+            .or_default();
+        *epoch = epoch.saturating_add(1);
+        state.set_profile_epoch(profile_id, *epoch);
+    }
+    Ok(())
 }
 
 fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str) -> Option<String> {
@@ -1949,6 +1975,15 @@ async fn resolve_request_runtime(
         }
         None => None,
     };
+    if let Some(profile_id) = guard
+        .sessions
+        .get(session_id)
+        .filter(|session| session.use_case == "speech.synthesize")
+        .map(|session| session.profile_id.clone())
+    {
+        refresh_system_voices(state, &mut guard, &profile_id)
+            .map_err(ResolveSessionError::ModelUnavailable)?;
+    }
     let resolved = match guard.sessions.get(session_id) {
         Some(session) => {
             validate_use_case(&session.use_case).map_err(ResolveSessionError::InvalidInput)?;

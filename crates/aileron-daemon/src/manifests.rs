@@ -353,8 +353,12 @@ fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<O
 pub(crate) fn read_model_manifest_path(path: &std::path::Path) -> Result<ModelManifest> {
     let data = std::fs::read_to_string(path)
         .with_context(|| format!("read model manifest {}", path.display()))?;
+    parse_model_manifest_at(path, &data)
+}
+
+pub(crate) fn parse_model_manifest_at(path: &Path, data: &str) -> Result<ModelManifest> {
     let profile_id_hint = path.file_stem().and_then(|stem| stem.to_str());
-    parse_model_manifest_json_with_profile_id_hint(&data, profile_id_hint)
+    parse_model_manifest_json_with_profile_id_hint(data, profile_id_hint)
         .with_context(|| format!("parse model manifest {}", path.display()))
 }
 

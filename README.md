@@ -230,7 +230,7 @@ Runtime manifests live under `runtimes/` and map the runtime ID to OCI images fo
 }
 ```
 
-Installed model artifacts are stored under `$XDG_DATA_HOME/aileron/models/<model-id>/`, or `$AILERON_DATA_HOME/aileron/models/<model-id>/` when `AILERON_DATA_HOME` is set. Aileron owns this directory and mounts the selected profile's artifact directory read-only into runtimes at `/model`.
+Downloaded artifacts live under `$XDG_DATA_HOME/aileron/` (or `$AILERON_DATA_HOME/aileron/` when set): `voice-models/<digest>/` for named-voice bundles and `models/<model-id>/` otherwise. Aileron mounts the selected profile's artifact directory read-only into runtimes at `/model`.
 
 ## End-to-end test with the stub container
 
