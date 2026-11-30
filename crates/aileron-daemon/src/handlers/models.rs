@@ -1929,7 +1929,27 @@ async fn install_manifest_data_inner(
     update_install_status(state, &profile.profile_id, "Preparing runtime image...").await;
     pull_runtime_image_candidates(state, &runtime_images, Some(&profile.profile_id)).await?;
 
-    install_artifacts(
+    let _target_lock = lock_install_target(state, &manifest.profile_id, &artifact_dir).await?;
+    let target = artifact_dir.canonicalize().ok();
+    {
+        let guard = state.0.lock().await;
+        for installed in guard.profiles.all() {
+            if installed.profile_id != profile.profile_id
+                && (!installed.voices.is_empty() || !profile.voices.is_empty())
+                && (installed.artifact_path == artifact_dir
+                    || target.as_ref().is_some_and(|path| {
+                        installed.artifact_path.canonicalize().as_ref().ok() == Some(path)
+                    }))
+                && !installed.has_artifacts(&manifest.artifacts)
+            {
+                anyhow::bail!(
+                    "profiles sharing named voice artifacts must use the same files; choose a different model_id from {}",
+                    installed.profile_id
+                );
+            }
+        }
+    }
+    install_locked_artifacts(
         state,
         &manifest.profile_id,
         &artifact_dir,
@@ -3019,23 +3039,29 @@ impl Drop for ArtifactStagingDir {
     }
 }
 
-async fn install_artifacts(
+async fn lock_install_target(
+    state: &SharedState,
+    profile_id: &str,
+    target_dir: &Path,
+) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    let acquire = artifact_install_lock(target_dir)?.lock_owned();
+    tokio::pin!(acquire);
+    loop {
+        ensure_install_not_cancelled(state, profile_id).await?;
+        // Keep our queue position while polling the CancelInstall flag.
+        tokio::select! {
+            guard = &mut acquire => return Ok(guard),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+    }
+}
+
+async fn install_locked_artifacts(
     state: &SharedState,
     profile_id: &str,
     target_dir: &PathBuf,
     artifacts: &[ManifestArtifact],
 ) -> anyhow::Result<()> {
-    let lock = artifact_install_lock(target_dir)?;
-    let acquire = lock.lock();
-    tokio::pin!(acquire);
-    let _guard = loop {
-        ensure_install_not_cancelled(state, profile_id).await?;
-        // Keep our queue position while polling the CancelInstall flag.
-        tokio::select! {
-            guard = &mut acquire => break guard,
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-        }
-    };
     ensure_install_not_cancelled(state, profile_id).await?;
     let partials = prepare_weight_partials(target_dir, artifacts)?;
     if target_dir.exists() {
@@ -3377,6 +3403,16 @@ async fn download_weight(
 
 #[cfg(test)]
 mod tests {
+    async fn install_artifacts(
+        state: &SharedState,
+        profile_id: &str,
+        target_dir: &PathBuf,
+        artifacts: &[ManifestArtifact],
+    ) -> anyhow::Result<()> {
+        let _lock = lock_install_target(state, profile_id, target_dir).await?;
+        install_locked_artifacts(state, profile_id, target_dir, artifacts).await
+    }
+
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;

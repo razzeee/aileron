@@ -8,6 +8,7 @@ import argparse
 import array
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,6 +62,57 @@ def find_stub(daemon_pid, executable):
             if not matched:
                 os.close(pidfd)
     raise AssertionError("cannot locate the harness-owned OCI stub")
+
+
+def check_synthesis_voices(env, bus, app_id, management, create_session):
+    import tests.xdp_utils as xdp
+
+    task = "speech.synthesize"
+    portal = "experimental.SpokenLanguage1"
+    model_id = "stub-speakers"
+    artifact_dir = Path(env["AILERON_DATA_HOME"]) / "aileron/models" / model_id
+    artifact_dir.mkdir(parents=True)
+    (artifact_dir / "model.bin").write_bytes(b"stub")
+    manifest = dict(
+        profile_id=model_id,
+        model_id=model_id,
+        runtime_id="stub",
+        runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
+        use_cases=[task],
+        artifacts=[dict(filename="model.bin", url="https://example.invalid/model.bin",
+                        sha256=hashlib.sha256(b"stub").hexdigest())],
+    )
+    catalog = Path(env["AILERON_MANIFEST_DIRS"]) / "models"
+    catalog.mkdir(exist_ok=True)
+    management("aileron.Permissions.SetAppPermission", app_id=app_id, use_case=task, allowed=True)
+    sessions = []
+    for speaker in ("first", "replacement"):
+        manifest["voices"] = [dict(id=speaker, name=speaker.title())]
+        (catalog / f"{model_id}.json").write_text(json.dumps(manifest))
+        management("aileron.Models.InstallManifest", profile_id=model_id)
+        response = create_session(bus, speaker, portal, task)
+        assert response.results["voices"] == [(speaker, speaker.title())], response
+        sessions.append(xdp.Session.from_response(bus, response))
+
+    speech = xdp.get_portal_iface(bus, portal)
+    for voice, success in [("first", False), ("", True)]:
+        result = xdp.Request(bus, speech).call(
+            "StreamSynthesize", session_handle=sessions[0].handle, text="Hello.", options={"voice_id": voice}
+        )
+        assert (result.response == 0) == success, result
+        if not success:
+            assert "replaced" in result.results["error"], result
+    for session in sessions:
+        session.close(wait_for_impl=False)
+
+    manifest["profile_id"] = "other-speakers"
+    manifest["artifacts"][0]["sha256"] = hashlib.sha256(b"other").hexdigest()
+    (catalog / "other-speakers.json").write_text(json.dumps(manifest))
+    error = management("aileron.Models.InstallManifest", profile_id="other-speakers",
+               expected_error="aileron.Models.InstallFailed")
+    assert "different model_id" in error["reason"], error
+    assert (artifact_dir / "model.bin").read_bytes() == b"stub"
+    print("PASS: named voices follow the installed profile; the default survives reinstallation")
 
 
 def main():
@@ -170,7 +222,7 @@ def main():
                 result = json.loads(response.split(b"\0", 1)[0])
                 if expected_error:
                     assert result.get("error") == expected_error, result
-                    return
+                    return result.get("parameters", {})
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
@@ -298,6 +350,7 @@ def main():
                 "aileron.Inference.GetReasoningCapabilities", session_id=direct_id
             )
             management("aileron.Inference.EndSession", session_id=direct_id)
+            check_synthesis_voices(env, bus, app_id, management, create_session)
             allowed = create_session(bus, "allowed")
             assert allowed is not None and allowed.response == 0, allowed
             session = xdp.Session.from_response(bus, allowed)

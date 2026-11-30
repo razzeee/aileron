@@ -103,6 +103,7 @@ impl Drop for MediaBudget<'_> {
 
 #[derive(Clone)]
 struct ResolvedSessionRuntime {
+    uses_named_voice: bool,
     request_id: Uuid,
     cancellation: RequestCancellation,
     app_id: String,
@@ -1009,9 +1010,14 @@ async fn stream_synthesis(
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
     validate_synthesis_input(&text, &options).map_err(SpeechError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
-        ensure_exact_use_case(use_case, "speech.synthesize", "StreamSynthesize")
-    })
+    let resolved = resolve_request_runtime(
+        state,
+        &session_id,
+        Uuid::new_v4(),
+        request_number,
+        !options.voice_id.is_empty(),
+        |use_case| ensure_exact_use_case(use_case, "speech.synthesize", "StreamSynthesize"),
+    )
     .await
     .map_err(SpeechError::from)?;
 
@@ -1895,6 +1901,7 @@ async fn resolve_session_runtime(
         session_id,
         Uuid::new_v4(),
         request_number,
+        false,
         validate_use_case,
     )
     .await
@@ -1905,6 +1912,7 @@ async fn resolve_request_runtime(
     session_id: &str,
     request_id: Uuid,
     request_number: Option<i64>,
+    uses_named_voice: bool,
     validate_use_case: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
     let started_at = std::time::Instant::now();
@@ -1944,9 +1952,10 @@ async fn resolve_request_runtime(
                 runtime_options,
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
-            if session
-                .voice_profile_epoch
-                .is_some_and(|epoch| epoch != profile_epoch)
+            if uses_named_voice
+                && session
+                    .voice_profile_epoch
+                    .is_some_and(|epoch| epoch != profile_epoch)
             {
                 return Err(ResolveSessionError::ModelUnavailable(
                     "Synthesis profile was replaced; open a new session to refresh its voices"
@@ -1954,6 +1963,7 @@ async fn resolve_request_runtime(
                 ));
             }
             ResolvedSessionRuntime {
+                uses_named_voice,
                 request_id,
                 cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
                 app_id: session.app_id.clone(),
@@ -2415,16 +2425,22 @@ async fn refresh_resolved_session_runtime(
     session_id: &str,
     previous: &ResolvedSessionRuntime,
 ) -> Result<ResolvedSessionRuntime, String> {
-    let mut refreshed =
-        resolve_request_runtime(state, session_id, previous.request_id, None, |use_case| {
+    let mut refreshed = resolve_request_runtime(
+        state,
+        session_id,
+        previous.request_id,
+        None,
+        previous.uses_named_voice,
+        |use_case| {
             if use_case == previous.use_case {
                 Ok(())
             } else {
                 Err("session use-case changed while request was waiting; retry request".to_string())
             }
-        })
-        .await
-        .map_err(resolve_session_wait_error)?;
+        },
+    )
+    .await
+    .map_err(resolve_session_wait_error)?;
     refreshed.cancellation = previous.cancellation.clone();
     Ok(refreshed)
 }
