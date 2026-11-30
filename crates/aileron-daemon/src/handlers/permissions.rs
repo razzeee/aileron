@@ -22,6 +22,24 @@ impl PermissionsHandler {
 }
 
 impl VarlinkInterface for PermissionsHandler {
+    fn get_app_permission(
+        &self,
+        call: &mut dyn aileron_varlink::permissions::Call_GetAppPermission,
+        app_id: String,
+        capability: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            call.reply(
+                self.state
+                    .0
+                    .lock()
+                    .await
+                    .permissions
+                    .check(&app_id, &capability),
+            )
+        })
+    }
+
     fn list_app_permissions(&self, call: &mut dyn Call_ListAppPermissions) -> varlink::Result<()> {
         self.rt.block_on(async {
             let guard = self.state.0.lock().await;

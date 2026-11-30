@@ -372,7 +372,7 @@ type VisionDepthMap (width: int, height: int, values: []float, unit: string, min
 method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability: ModelAvailability)
 method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
 method Prewarm(session_id: string) -> ()
-method EnableImageInput(session_id: string) -> ()
+method EnableImageInput(session_id: string, input_json: string, media_count: int) -> ()
 method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 method StreamRespondGuided(session_id: string, prompt: string, media_paths: []string, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 method StreamSubmitToolResultsGuided(session_id: string, prompt: string, media_paths: []string, results: []ToolResult, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
@@ -436,6 +436,7 @@ Manage per-app capability grants. Denying a capability also closes every session
 
 ```varlink
 method ListAppPermissions() -> (permissions: []AppPermission)
+method GetAppPermission(app_id: string, capability: string) -> (allowed: ?bool)
 method SetAppPermission(app_id: string, capability: string, allowed: bool, only_if_unset: ?bool) -> ()
 ```
 

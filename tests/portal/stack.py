@@ -281,6 +281,8 @@ def main():
             management(
                 "aileron.Inference.EnableImageInput",
                 session_id=direct_id,
+                media_count=1,
+                input_json='[ {"type":"input_image","fd_index":0,"mime_type":"image/png"} ]',
                 expected_error="aileron.Inference.PermissionPromptRequired",
             )
             management(
@@ -292,6 +294,8 @@ def main():
             management(
                 "aileron.Inference.EnableImageInput",
                 session_id=direct_id,
+                media_count=1,
+                input_json='[ {"type":"input_image","fd_index":0,"mime_type":"image/png"} ]',
                 expected_error="aileron.Inference.PermissionDenied",
             )
             rejected = management(
@@ -604,12 +608,48 @@ def main():
                 assert response is not None and response.response == 0, response
                 revoked_sessions.append(xdp.Session.from_response(bus, response))
             assert len(management("aileron.Sessions.ListActive")["sessions"]) == 2
+            if args.check_cancellation:
+                active_session = revoked_sessions[0]
+                ready = xdp.Request(bus, interface).call(
+                    "Prewarm", session_handle=active_session.handle, options={}
+                )
+                assert ready.response == 0, ready
+                pid, revoke_fd = find_stub(daemon.pid, rootfs / "entrypoint")
+                stack.callback(os.close, revoke_fd)
+                signal.pidfd_send_signal(revoke_fd, signal.SIGSTOP)
+                pending = []
+                accepted = []
+                errors = []
+                with open(f"/proc/{pid}/fd/0", "rb", buffering=0) as pipe:
+                    for text in ("active", "queued"):
+                        request = xdp.Request(bus, interface)
+                        pending.append(request)
+                        interface.StreamResponse(
+                            active_session.handle,
+                            json.dumps([{"type": "input_text", "text": text}]),
+                            dbus.Array([], signature="h"),
+                            {"handle_token": request.handle_token},
+                            reply_handler=lambda handle: accepted.append(str(handle)),
+                            error_handler=errors.append,
+                        )
+                        xdp.wait_for(lambda: len(accepted) == len(pending) or errors)
+                        assert not errors and accepted[-1] == request.handle
+                    poll = select.poll()
+                    poll.register(pipe, select.POLLIN)
+                    assert poll.poll(5000), "first request never reached the runtime"
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,
                 capability="language.generate",
                 allowed=False,
             )
+            if args.check_cancellation:
+                exited = select.poll()
+                exited.register(revoke_fd, select.POLLIN)
+                assert exited.poll(5000), "revocation did not stop the active runtime"
+                xdp.wait_for(lambda: all(req.response is not None for req in pending))
+                assert all(req.response.response != 0 for req in pending)
+                assert not any(str(event[0]) in accepted for event in tokens)
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             persisted = json.loads((data / "permissions.json").read_text())
             assert persisted[f"{app_id}/language.generate"]["allowed"] is False
@@ -639,6 +679,7 @@ def main():
                 assert response is not None and response.response == 2, response
                 assert "SessionNotFound" in str(response.results), response
                 assert not any(str(event[0]) == request.handle for event in tokens)
+                revoked.session_interface.Close(timeout=5)
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             response = create_session(bus, "regranted")
             assert response is not None and response.response == 0, response

@@ -162,7 +162,7 @@ method CreateSession(app_id: string, use_case: string, instructions: string) -> 
 method Prewarm(session_id: string) -> ()
 
 # Enable image-bearing generation on this session after checking image-to-text consent.
-method EnableImageInput(session_id: string) -> ()
+method EnableImageInput(session_id: string, input_json: string, media_count: int) -> ()
 
 # Stream generation events. Session must have been created with a language generation use_case.
 # input_json is either content-part shorthand or a role-message array. A role-message

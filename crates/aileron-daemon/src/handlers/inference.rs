@@ -457,14 +457,28 @@ impl VarlinkInterface for InferenceHandler {
         &self,
         call: &mut dyn aileron_varlink::inference::Call_EnableImageInput,
         session_id: String,
+        input_json: String,
+        media_count: i64,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
+            if let Err(reason) = check_image_references(&input_json, media_count) {
+                return call.reply_invalid_input(reason);
+            }
             let mut guard = self.state.0.lock().await;
             let Some(session) = guard.sessions.get(&session_id) else {
                 return call.reply_session_not_found(session_id);
             };
             if let Err(reason) = ensure_language_generation_use_case(&session.use_case) {
                 return call.reply_invalid_input(reason);
+            }
+            let profile = guard.profiles.get(&session.profile_id);
+            if !profile.is_some_and(|p| {
+                p.supports_use_case("vision.describe")
+                    || p.supports_use_case("vision.ocr")
+                    || p.artifact_hashes.iter().any(|a| a.role == "mmproj")
+            }) {
+                return call
+                    .reply_invalid_input("session profile does not support image input".into());
             }
             let app_id = session.app_id.clone();
             match authorize_capability(&mut guard, &app_id, "vision.image_to_text") {
@@ -1542,6 +1556,35 @@ fn normalize_stream_input(
     media_paths: &[String],
     budget: &mut MediaBudget<'_>,
 ) -> Result<Vec<InputMessage>, String> {
+    parse_generation_input(input_json, &mut |fd_index| {
+        let path = media_paths
+            .get(fd_index)
+            .ok_or_else(|| format!("media fd_index {fd_index} is out of range"))?;
+        let data = read_media_path(path, budget)
+            .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
+        Ok(STANDARD.encode(data))
+    })
+}
+
+fn check_image_references(input_json: &str, media_count: i64) -> Result<(), String> {
+    let mut references = std::collections::HashSet::new();
+    parse_generation_input(input_json, &mut |index| {
+        if media_count <= 0 || index as u64 >= media_count as u64 {
+            return Err(format!("media fd_index {index} is out of range"));
+        }
+        references.insert(index);
+        Ok(String::new())
+    })?;
+    if references.is_empty() || references.len() as i64 != media_count {
+        return Err("image descriptors must be referenced by input_image parts".into());
+    }
+    Ok(())
+}
+
+fn parse_generation_input(
+    input_json: &str,
+    image_data: &mut impl FnMut(usize) -> Result<String, String>,
+) -> Result<Vec<InputMessage>, String> {
     let value: Value =
         serde_json::from_str(input_json).map_err(|e| format!("invalid input_json: {e}"))?;
     let items = value
@@ -1560,7 +1603,7 @@ fn normalize_stream_input(
         items
             .iter()
             .enumerate()
-            .map(|(index, item)| normalize_message(item, media_paths, index, budget))
+            .map(|(index, item)| normalize_message(item, index, image_data))
             .collect()
     } else {
         Ok(vec![InputMessage {
@@ -1568,7 +1611,7 @@ fn normalize_stream_input(
             content: items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| normalize_part(item, media_paths, index, budget))
+                .map(|(index, item)| normalize_part(item, index, image_data))
                 .collect::<Result<Vec<_>, _>>()?,
         }])
     }
@@ -1597,9 +1640,8 @@ fn normalize_guided_input(
 
 fn normalize_message(
     value: &Value,
-    media_paths: &[String],
     index: usize,
-    budget: &mut MediaBudget<'_>,
+    image_data: &mut impl FnMut(usize) -> Result<String, String>,
 ) -> Result<InputMessage, String> {
     let object = value
         .as_object()
@@ -1624,16 +1666,15 @@ fn normalize_message(
         content: content
             .iter()
             .enumerate()
-            .map(|(part_index, part)| normalize_part(part, media_paths, part_index, budget))
+            .map(|(part_index, part)| normalize_part(part, part_index, image_data))
             .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
 fn normalize_part(
     value: &Value,
-    media_paths: &[String],
     index: usize,
-    budget: &mut MediaBudget<'_>,
+    image_data: &mut impl FnMut(usize) -> Result<String, String>,
 ) -> Result<InputPart, String> {
     let object = value
         .as_object()
@@ -1653,17 +1694,23 @@ fn normalize_part(
         "output_text" => Ok(InputPart::OutputText {
             text: non_empty_string(object, "text", index)?,
         }),
-        "input_image" => media_part(
-            object,
-            media_paths,
-            index,
-            budget,
-            "image/",
-            |data, mime_type| InputPart::InputImage {
-                image: data,
+        "input_image" => {
+            let fd_index = object
+                .get("fd_index")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| format!("content part {index} is missing a valid fd_index"))?;
+            let mime_type = non_empty_string(object, "mime_type", index)?;
+            if !mime_type.starts_with("image/") {
+                return Err(format!(
+                    "content part {index} has unsupported MIME type {mime_type}"
+                ));
+            }
+            Ok(InputPart::InputImage {
+                image: image_data(fd_index)?,
                 mime_type,
-            },
-        ),
+            })
+        }
         "input_audio" => Err("audio input is not supported for language generation".into()),
         other => Err(format!("content part {index} has unsupported type {other}")),
     }
@@ -1682,33 +1729,6 @@ fn non_empty_string(
         return Err(format!("content part {index} {key} must not be empty"));
     }
     Ok(value.to_string())
-}
-
-fn media_part(
-    object: &Map<String, Value>,
-    media_paths: &[String],
-    index: usize,
-    budget: &mut MediaBudget<'_>,
-    mime_prefix: &str,
-    build: impl FnOnce(String, String) -> InputPart,
-) -> Result<InputPart, String> {
-    let fd_index = object
-        .get("fd_index")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("content part {index} is missing fd_index"))?
-        as usize;
-    let mime_type = non_empty_string(object, "mime_type", index)?;
-    if !mime_type.starts_with(mime_prefix) {
-        return Err(format!(
-            "content part {index} has unsupported MIME type {mime_type}"
-        ));
-    }
-    let path = media_paths
-        .get(fd_index)
-        .ok_or_else(|| format!("content part {index} fd_index {fd_index} is out of range"))?;
-    let data = read_media_path(path, budget)
-        .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
-    Ok(build(STANDARD.encode(&data), mime_type))
 }
 
 fn render_text_prompt(input: &[InputMessage]) -> String {
@@ -3206,6 +3226,16 @@ mod tests {
                 mime_type: "image/png".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn image_preflight_rejects_audio_and_unreferenced_descriptors() {
+        let audio = r#"[{"role":"user","content":[{"type":"input_audio","mime_type":"audio/wav","fd_index":0}]}]"#;
+        let image = r#"[{"role":"user","content":[{"type":"input_image","mime_type":"image/png","fd_index":0}]}]"#;
+        assert!(check_image_references(audio, 1).is_err());
+        assert!(check_image_references(image, 2).is_err());
+        assert!(check_image_references(image, 0).is_err());
+        assert!(check_image_references(image, 1).is_ok());
     }
 
     #[test]

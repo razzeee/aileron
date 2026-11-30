@@ -10,6 +10,7 @@ type AppPermission (
 )
 
 method ListAppPermissions() -> (permissions: []AppPermission)
+method GetAppPermission(app_id: string, capability: string) -> (allowed: ?bool)
 
 # Portal dialog replies only fill an absent decision; Settings can change it.
 method SetAppPermission(app_id: string, capability: string, allowed: bool, only_if_unset: ?bool) -> ()
