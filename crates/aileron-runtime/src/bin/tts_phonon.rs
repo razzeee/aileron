@@ -35,9 +35,9 @@ fn main() -> Result<()> {
     serve_requests("aileron-tts-phonon", |req| synthesize(&synth, req))
 }
 
-fn synthesize(synth: &Synth, req: Request) -> Result<()> {
+fn validated_phrase(req: &Request) -> std::result::Result<&str, Value> {
     if req.request_type != "synthesize" {
-        return send(terminal_error(
+        return Err(terminal_error(
             &req.id,
             "unsupported_request",
             "This runtime only supports synthesis",
@@ -45,7 +45,7 @@ fn synthesize(synth: &Synth, req: Request) -> Result<()> {
     }
     let text = req.text.as_deref().unwrap_or_default();
     if text.trim().is_empty() || text.contains('\0') || text.len() > 16 * 1024 {
-        return send(terminal_error(
+        return Err(terminal_error(
             &req.id,
             "invalid_input",
             "Expected a non-empty phrase of at most 16 KiB without NUL characters",
@@ -58,12 +58,20 @@ fn synthesize(synth: &Synth, req: Request) -> Result<()> {
             .iter()
             .any(|tag| primary.eq_ignore_ascii_case(tag))
     {
-        return send(terminal_error(
+        return Err(terminal_error(
             &req.id,
             "unsupported_language",
             "This profile supports English only",
         ));
     }
+    Ok(text)
+}
+
+fn synthesize(synth: &Synth, req: Request) -> Result<()> {
+    let text = match validated_phrase(&req) {
+        Ok(text) => text,
+        Err(reply) => return send(reply),
+    };
     let mut options = SpeechOptions::default();
     if let Some(voice) = req.voice_id.as_ref().filter(|v| !v.is_empty()) {
         if !synth.voices().contains(voice) {
@@ -119,6 +127,18 @@ fn stream_audio(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn generate_request_gets_a_terminal_unsupported_request_error() {
+        let req = serde_json::from_value(json!({
+            "id": "request-1", "type": "generate", "prompt": "Hello"
+        }))
+        .unwrap();
+        let reply = validated_phrase(&req).unwrap_err();
+        assert_eq!(reply["id"], "request-1");
+        assert_eq!(reply["error"], "unsupported_request");
+        assert_eq!(reply["done"], true);
+    }
 
     #[test]
     fn unsupported_sample_rate_emits_no_audio() {
