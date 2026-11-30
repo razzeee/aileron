@@ -298,11 +298,29 @@ impl Drop for RuntimeProcess {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RuntimeSpawnAttempt {
-    variant: Variant,
+#[derive(Debug, Clone)]
+pub(crate) struct RuntimeSpawnAttempt {
+    pub(crate) startup_fit: Option<crate::llmfit_metadata::ArtifactFit>,
+    pub(crate) automatic_context: bool,
+    pub(crate) variant: Variant,
     image_ref: String,
-    runtime_options: HashMap<String, String>,
+    pub(crate) runtime_options: HashMap<String, String>,
+}
+
+impl RuntimeSpawnAttempt {
+    fn matches_options(&self, running: &HashMap<String, String>) -> bool {
+        if self.runtime_options == *running {
+            return true;
+        }
+        // Free memory changes after startup. Reuse an automatically sized context
+        // while the profile epoch and every explicitly requested option still match.
+        self.automatic_context
+            && self
+                .runtime_options
+                .keys()
+                .chain(running.keys())
+                .all(|key| key == "N_CTX" || self.runtime_options.get(key) == running.get(key))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -427,24 +445,21 @@ impl Container {
         &self.runtime_options
     }
 
-    pub fn matches_any_runtime(
+    pub(crate) fn matches_any_runtime(
         &self,
         runtime_id: &str,
         profile_epoch: u64,
-        candidates: &[RuntimeCandidate],
         artifact_path: &Path,
-        runtime_options: &HashMap<String, String>,
+        attempts: &[RuntimeSpawnAttempt],
     ) -> bool {
         self.runtime_id == runtime_id
             && self.profile_epoch == profile_epoch
             && self.artifact_path == artifact_path
-            && runtime_spawn_attempts(runtime_id, candidates, runtime_options)
-                .iter()
-                .any(|attempt| {
-                    attempt.image_ref == self.image_ref
-                        && attempt.variant == self.variant
-                        && attempt.runtime_options == self.runtime_options
-                })
+            && attempts.iter().any(|attempt| {
+                attempt.image_ref == self.image_ref
+                    && attempt.variant == self.variant
+                    && attempt.matches_options(&self.runtime_options)
+            })
     }
 
     /// Spawn a hardened OCI runtime bundle for the given image and block until the
@@ -1867,6 +1882,17 @@ pub fn runtime_rootfs_path(user_store: &Path, image_ref: &str) -> Option<PathBuf
     runtime_rootfs_path_in_stores(user_store, &default_system_oci_store(), image_ref)
 }
 
+pub(crate) fn installed_runtime_variant(
+    candidates: &[RuntimeCandidate],
+    config: &crate::Config,
+) -> Option<Variant> {
+    let store = config.oci_store.clone().unwrap_or_else(default_oci_store);
+    candidates
+        .iter()
+        .find(|candidate| runtime_rootfs_path(&store, &candidate.image_ref).is_some())
+        .map(|candidate| candidate.variant)
+}
+
 pub fn runtime_rootfs_path_in_stores(
     user_store: &Path,
     system_store: &Path,
@@ -2348,7 +2374,7 @@ fn parse_ldconfig_cache(output: &str) -> HashMap<String, PathBuf> {
     libraries
 }
 
-fn parse_memory_limit(limit: &str) -> Result<i64> {
+pub(crate) fn parse_memory_limit(limit: &str) -> Result<i64> {
     let limit = limit.trim();
     let split = limit
         .find(|ch: char| !ch.is_ascii_digit())
@@ -2553,9 +2579,17 @@ fn value_type_name(v: &Value) -> &'static str {
 /// Pool handle for a running container.
 #[derive(Clone)]
 pub struct ContainerHandle {
+    loaded_fit: Option<LoadedFit>,
     inner: Arc<Mutex<Container>>,
     process: Arc<RuntimeProcessHandle>,
     published: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedFit {
+    pub variant: Variant,
+    pub context: Option<i64>,
+    pub estimate: Option<crate::llmfit_metadata::ArtifactFit>,
 }
 
 impl ContainerHandle {
@@ -2579,6 +2613,7 @@ impl ContainerHandle {
     fn new_with_published(container: Container, published: bool) -> Self {
         let process = container.process.clone();
         Self {
+            loaded_fit: None,
             inner: Arc::new(Mutex::new(container)),
             process,
             published: Arc::new(AtomicBool::new(published)),
@@ -2660,6 +2695,14 @@ impl Default for ContainerPool {
 }
 
 impl ContainerPool {
+    pub(crate) fn loaded_fits(&self) -> HashMap<String, LoadedFit> {
+        self.containers
+            .iter()
+            .filter(|(_, handle)| handle.is_published() && !handle.is_terminating())
+            .filter_map(|(id, handle)| Some((id.clone(), handle.loaded_fit.clone()?)))
+            .collect()
+    }
+
     pub fn new() -> Self {
         Self {
             containers: HashMap::new(),
@@ -2790,7 +2833,7 @@ impl ContainerPool {
             runtime_id,
             candidates,
             artifact_path,
-            runtime_options,
+            &runtime_spawn_attempts(runtime_id, candidates, runtime_options),
         )? {
             PreparedStartup::Warm(handle) => {
                 should_continue().map_err(anyhow::Error::msg)?;
@@ -2814,7 +2857,7 @@ impl ContainerPool {
         runtime_id: &str,
         candidates: &[RuntimeCandidate],
         artifact_path: &Path,
-        runtime_options: &HashMap<String, String>,
+        attempts: &[RuntimeSpawnAttempt],
     ) -> Result<PreparedStartup> {
         if candidates.is_empty() {
             bail!("no runtime images resolved for profile {profile_id}");
@@ -2827,7 +2870,6 @@ impl ContainerPool {
         {
             bail!("container startup is being finalized for profile {profile_id}; retry request");
         }
-        let attempts = runtime_spawn_attempts(runtime_id, candidates, runtime_options);
 
         let mut replace_existing = false;
         if let Some(handle) = self.containers.get(profile_id) {
@@ -2840,14 +2882,12 @@ impl ContainerPool {
             } else {
                 match handle.try_lock() {
                     Ok(mut container) => {
-                        let matches = attempts.iter().any(|attempt| {
-                            attempt.image_ref == container.image_ref
-                                && attempt.variant == container.variant
-                                && container.runtime_id == runtime_id
-                                && container.profile_epoch == profile_epoch
-                                && attempt.runtime_options == container.runtime_options
-                                && container.artifact_path == artifact_path
-                        });
+                        let matches = container.matches_any_runtime(
+                            runtime_id,
+                            profile_epoch,
+                            artifact_path,
+                            attempts,
+                        );
                         if matches {
                             container.last_used = std::time::Instant::now();
                             return Ok(PreparedStartup::Warm(handle.clone()));
@@ -2881,7 +2921,7 @@ impl ContainerPool {
             profile_epoch,
             runtime_id: runtime_id.to_string(),
             candidates: candidates.to_vec(),
-            attempts,
+            attempts: attempts.to_vec(),
             artifact_path: artifact_path.to_path_buf(),
             memory_limit: self.memory_limit.clone(),
             oci_store: self.oci_store.clone(),
@@ -3030,7 +3070,18 @@ impl ContainerStartup {
                         container.process.wait_terminated_blocking();
                         bail!(reason);
                     }
-                    return Ok(ContainerHandle::new_pending(container));
+                    let mut handle = ContainerHandle::new_pending(container);
+                    if runtime_supports_llama_runtime_options(runtime_id) {
+                        handle.loaded_fit = Some(LoadedFit {
+                            variant: attempt.variant,
+                            context: attempt
+                                .runtime_options
+                                .get("N_CTX")
+                                .and_then(|s| s.parse().ok()),
+                            estimate: attempt.startup_fit.clone(),
+                        });
+                    }
+                    return Ok(handle);
                 }
                 Err(error) => {
                     should_continue().map_err(anyhow::Error::msg)?;
@@ -3128,7 +3179,7 @@ impl ContainerPool {
     }
 }
 
-fn runtime_spawn_attempts(
+pub(crate) fn runtime_spawn_attempts(
     runtime_id: &str,
     candidates: &[RuntimeCandidate],
     runtime_options: &HashMap<String, String>,
@@ -3136,6 +3187,8 @@ fn runtime_spawn_attempts(
     let mut attempts = Vec::new();
     for candidate in candidates {
         attempts.push(RuntimeSpawnAttempt {
+            startup_fit: None,
+            automatic_context: false,
             variant: candidate.variant,
             image_ref: candidate.image_ref.clone(),
             runtime_options: runtime_options.clone(),
@@ -3152,6 +3205,8 @@ fn runtime_spawn_attempts(
             let mut fallback_options = runtime_options.clone();
             fallback_options.insert("N_GPU_LAYERS".to_string(), layers.to_string());
             attempts.push(RuntimeSpawnAttempt {
+                startup_fit: None,
+                automatic_context: false,
                 variant: candidate.variant,
                 image_ref: candidate.image_ref.clone(),
                 runtime_options: fallback_options,
@@ -3764,6 +3819,21 @@ mod tests {
 
         assert_eq!(n_gpu_layers, ["N_GPU_LAYERS=16"]);
         assert_eq!(devices, ["AILERON_DEVICE=cpu"]);
+    }
+
+    #[test]
+    fn warm_context_is_reused_only_for_automatic_sizing() {
+        let mut attempt = RuntimeSpawnAttempt {
+            startup_fit: None,
+            automatic_context: true,
+            variant: Variant::Cpu,
+            image_ref: String::new(),
+            runtime_options: HashMap::from([("N_CTX".into(), "1024".into())]),
+        };
+        let running = HashMap::from([("N_CTX".into(), "2048".into())]);
+        assert!(attempt.matches_options(&running));
+        attempt.automatic_context = false;
+        assert!(!attempt.matches_options(&running));
     }
 
     #[test]
@@ -4584,7 +4654,13 @@ for line in sys.stdin:
                     image_ref: "test-image".to_string(),
                 }],
                 Path::new("/model"),
-                &HashMap::new(),
+                &[RuntimeSpawnAttempt {
+                    startup_fit: None,
+                    automatic_context: false,
+                    variant: Variant::Cpu,
+                    image_ref: "test-image".into(),
+                    runtime_options: HashMap::new(),
+                }],
             )
         };
         let PreparedStartup::Cold(plan) = prepare(&mut pool.lock().unwrap(), "cold").unwrap()
@@ -4860,7 +4936,13 @@ for line in sys.stdin:
                     image_ref: "test-image".to_string(),
                 }],
                 Path::new("/model"),
-                &HashMap::new(),
+                &[RuntimeSpawnAttempt {
+                    startup_fit: None,
+                    automatic_context: false,
+                    variant: Variant::Cpu,
+                    image_ref: "test-image".into(),
+                    runtime_options: HashMap::new(),
+                }],
             )
         };
         let PreparedStartup::Cold(plan) = prepare(&mut pool).unwrap() else {

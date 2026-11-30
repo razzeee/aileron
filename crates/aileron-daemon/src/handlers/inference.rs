@@ -50,7 +50,7 @@ type ProfileRuntime = (
     String,
     Vec<RuntimeCandidate>,
     PathBuf,
-    HashMap<String, String>,
+    Vec<crate::container::RuntimeSpawnAttempt>,
 );
 
 const STREAM_RESPONSE_MEDIA_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -114,7 +114,7 @@ struct ResolvedSessionRuntime {
     runtime_id: String,
     image_refs: Vec<RuntimeCandidate>,
     artifact_path: PathBuf,
-    runtime_options: HashMap<String, String>,
+    attempts: Vec<crate::container::RuntimeSpawnAttempt>,
     instructions: String,
 }
 
@@ -1946,7 +1946,7 @@ async fn resolve_request_runtime(
                 runtime_id,
                 image_refs,
                 artifact_path,
-                runtime_options,
+                attempts,
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
@@ -1962,7 +1962,7 @@ async fn resolve_request_runtime(
                 runtime_id,
                 image_refs,
                 artifact_path,
-                runtime_options,
+                attempts,
                 instructions: session.instructions.clone(),
             }
         }
@@ -2013,7 +2013,7 @@ async fn model_container_before_deadline(
             &resolved.runtime_id,
             &resolved.image_refs,
             &resolved.artifact_path,
-            &resolved.runtime_options,
+            &resolved.attempts,
         );
         match result {
             Ok(prepared) => break prepared,
@@ -2442,9 +2442,8 @@ fn ensure_container_matches_resolved(
     if container.matches_any_runtime(
         &resolved.runtime_id,
         resolved.profile_epoch,
-        &resolved.image_refs,
         &resolved.artifact_path,
-        &resolved.runtime_options,
+        &resolved.attempts,
     ) {
         Ok(())
     } else {
@@ -2677,7 +2676,12 @@ fn profile_runtime(
         ));
     }
     validate_runtime_profile_compatibility(use_case, profile)?;
-    let runtime_options = profile_runtime_options(profile, use_case);
+    let attempts = profile_spawn_attempts(
+        profile,
+        use_case,
+        &candidates,
+        &guard.config.container_memory,
+    );
     Ok((
         profile.profile_id.clone(),
         guard
@@ -2691,7 +2695,7 @@ fn profile_runtime(
         profile.runtime_id.clone(),
         candidates,
         profile.artifact_path.clone(),
-        runtime_options,
+        attempts,
     ))
 }
 
@@ -2787,6 +2791,35 @@ fn hex_lower(bytes: &[u8]) -> String {
     output
 }
 
+fn profile_spawn_attempts(
+    profile: &crate::profiles::Profile,
+    use_case: &str,
+    candidates: &[RuntimeCandidate],
+    memory_limit: &str,
+) -> Vec<crate::container::RuntimeSpawnAttempt> {
+    let options = profile_runtime_options(profile, use_case);
+    let mut attempts =
+        crate::container::runtime_spawn_attempts(&profile.runtime_id, candidates, &options);
+    if crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
+        && !(options.contains_key("N_CTX") && options.contains_key("N_GPU_LAYERS"))
+    {
+        let model_id = profile_llmfit_model_id(profile);
+        let system = crate::llmfit_metadata::detect_system(memory_limit);
+        let bytes = profile.gguf_bytes();
+        for attempt in &mut attempts {
+            attempt.automatic_context = !options.contains_key("N_CTX");
+            attempt.startup_fit = crate::llmfit_metadata::apply_llama_runtime_options(
+                &model_id,
+                &mut attempt.runtime_options,
+                &system,
+                attempt.variant,
+                bytes,
+            );
+        }
+    }
+    attempts
+}
+
 fn profile_runtime_options(
     profile: &crate::profiles::Profile,
     use_case: &str,
@@ -2835,14 +2868,6 @@ fn profile_runtime_options(
     } else {
         runtime_options.remove("AILERON_TEXT_GENERATION_ONLY");
     }
-    if runtime_options.contains_key("N_CTX") && runtime_options.contains_key("N_GPU_LAYERS") {
-        return runtime_options;
-    }
-    crate::llmfit_metadata::apply_llama_runtime_options(
-        &profile_llmfit_model_id(profile),
-        &mut runtime_options,
-        &crate::llmfit_metadata::detect_system(),
-    );
     runtime_options
 }
 
@@ -2856,6 +2881,12 @@ fn profile_llmfit_model_id(profile: &crate::profiles::Profile) -> String {
             profiles
                 .into_iter()
                 .find(|candidate| candidate.profile_id == profile.profile_id)
+        })
+        .filter(|candidate| {
+            candidate
+                .gguf
+                .as_ref()
+                .is_none_or(|d| profile.matches_model_digest(d))
         })
         .map(|candidate| candidate.llmfit_model_id)
         .unwrap_or_default()
@@ -3414,6 +3445,7 @@ mod tests {
     #[test]
     fn profile_runtime_options_do_not_apply_llama_options_to_other_runtimes() {
         let profile = crate::profiles::Profile {
+            gguf_quantization: None,
             profile_id: "test-profile".to_string(),
             model_id: "test-model".to_string(),
             llmfit_model_id: "tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf".to_string(),
@@ -3445,12 +3477,12 @@ mod tests {
         let marker = "AILERON_TEXT_GENERATION_ONLY";
         profile.use_cases = vec!["language.summarize".into(), "language.translate".into()];
         assert_eq!(
-            profile_runtime_options(&profile, "language.summarize")
+            profile_runtime_options(&profile, "language.summarize",)
                 .get(marker)
                 .map(String::as_str),
             Some("1")
         );
-        assert!(!profile_runtime_options(&profile, "language.embed").contains_key(marker));
+        assert!(!profile_runtime_options(&profile, "language.embed",).contains_key(marker));
         profile.runtime_options.insert(marker.into(), "1".into());
         for other in [
             "language.embed",
@@ -3459,11 +3491,11 @@ mod tests {
             "unknown",
         ] {
             profile.use_cases.push(other.into());
-            assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+            assert!(!profile_runtime_options(&profile, "language.summarize",).contains_key(marker));
             profile.use_cases.pop();
         }
         profile.use_cases.clear();
-        assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+        assert!(!profile_runtime_options(&profile, "language.summarize",).contains_key(marker));
     }
 
     #[test]
@@ -3489,7 +3521,15 @@ mod tests {
         ] {
             for request in 1..=6 {
                 let start = std::time::Instant::now();
-                std::hint::black_box(profile_runtime_options(&profile, "language.summarize"));
+                std::hint::black_box(profile_spawn_attempts(
+                    &profile,
+                    "language.summarize",
+                    &[RuntimeCandidate {
+                        variant: crate::hardware::Variant::Cpu,
+                        image_ref: String::new(),
+                    }],
+                    "8g",
+                ));
                 println!(
                     "{case} request={request} sizing_ns={}",
                     start.elapsed().as_nanos()
@@ -3556,6 +3596,7 @@ mod tests {
 
     fn test_vision_profile(profile_id: &str, model_id: &str) -> crate::profiles::Profile {
         crate::profiles::Profile {
+            gguf_quantization: None,
             profile_id: profile_id.to_string(),
             model_id: model_id.to_string(),
             llmfit_model_id: String::new(),

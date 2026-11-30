@@ -1,15 +1,16 @@
-//! Minimal adapter for llmfit's embedded Hugging Face model metadata.
-//!
-//! Aileron still treats model manifests as the installable source of truth. The
-//! llmfit is only used to enrich catalog rows with fit and capability metadata
-//! keyed by `llmfit_model_id`.
+//! Combine llmfit model metadata with Aileron's selected downloads and runtime budgets.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::hardware::Variant;
+use crate::manifests::GgufDownload;
 use llmfit_core::{
     Capability, LlmModel, ModelDatabase, ModelFit, ModelFormat, RunMode, SystemSpecs,
 };
+
+mod artifact_fit;
+pub(crate) use artifact_fit::ArtifactFit;
 
 pub const VITS_RUNTIME_ID: &str = "tts-vits";
 pub const SUPPORTED_LANGUAGES_OPTION: &str = "SUPPORTED_LANGUAGES";
@@ -35,18 +36,16 @@ pub fn all() -> &'static [LlmModel] {
     database.get_all_models().as_slice()
 }
 
-pub fn detect_system() -> SystemSpecs {
-    SystemSpecs::detect()
+pub fn detect_system(memory_limit: &str) -> SystemSpecs {
+    let mut system = SystemSpecs::detect();
+    if let Ok(bytes) = crate::container::parse_memory_limit(memory_limit) {
+        system.available_ram_gb = system.available_ram_gb.min(bytes as f64 / 1_073_741_824.0);
+    }
+    system
 }
 
 pub fn fit_score(model: &LlmModel, system: &SystemSpecs) -> f64 {
     ModelFit::analyze(model, system).score
-}
-
-pub fn fit_score_for_category(model: &LlmModel, system: &SystemSpecs, category: &str) -> f64 {
-    let mut model = model.clone();
-    model.use_case = category.to_string();
-    ModelFit::analyze(&model, system).score
 }
 
 pub fn is_supported_vits_tts(model: &LlmModel) -> bool {
@@ -70,22 +69,32 @@ pub fn supported_languages_option(model: &LlmModel) -> Option<String> {
     (!languages.is_empty()).then(|| languages.join(","))
 }
 
-pub fn apply_llama_runtime_options(
+pub(crate) fn apply_llama_runtime_options(
     model_id: &str,
     runtime_options: &mut HashMap<String, String>,
     system: &SystemSpecs,
-) {
+    variant: Variant,
+    bytes: Option<u64>,
+) -> Option<ArtifactFit> {
     if model_id.trim().is_empty() {
-        return;
+        return None;
     }
-    let Some(model) = find(model_id) else {
-        return;
-    };
-    if model.format != ModelFormat::Gguf {
-        return;
+    let model = find(model_id)?;
+    if model.format != ModelFormat::Gguf && bytes.is_none() {
+        return None;
     }
 
-    let fit = ModelFit::analyze(model, system);
+    let fit = ArtifactFit::estimate(
+        model,
+        &GgufDownload {
+            bytes,
+            quant: Some(model.quantization.clone()),
+            ..Default::default()
+        },
+        system,
+        variant,
+        runtime_options,
+    )?;
     if fit.usable_context > 0 {
         runtime_options
             .entry("N_CTX".to_string())
@@ -96,6 +105,7 @@ pub fn apply_llama_runtime_options(
             .entry("N_GPU_LAYERS".to_string())
             .or_insert_with(|| "0".to_string());
     }
+    Some(fit)
 }
 
 fn canonical_slug(name: &str) -> String {

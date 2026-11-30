@@ -333,7 +333,7 @@ struct CatalogProfileDetails {
     utilization_pct: f64,
     estimated_tps: f64,
     best_quant: String,
-    effective_context_length: i64,
+    effective_context_length: Option<i64>,
     fit_notes: Vec<String>,
     score_quality: f64,
     score_speed: f64,
@@ -597,7 +597,7 @@ fn render_cached_library_list(lists: &ModelLists) {
             utilization_pct: profile.utilization_pct.unwrap_or_default(),
             estimated_tps: profile.estimated_tps.unwrap_or_default(),
             best_quant: profile.best_quant.unwrap_or_default(),
-            effective_context_length: profile.effective_context_length.unwrap_or_default(),
+            effective_context_length: profile.effective_context_length,
             fit_notes: profile.fit_notes.unwrap_or_default(),
             score_quality: score_components.quality,
             score_speed: score_components.speed,
@@ -662,25 +662,28 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
     add_detail_row(&list, "Runtime", &details.runtime_id);
     add_detail_row(&list, "Tier", &details.tier);
     if !details.quantization.is_empty() {
-        add_detail_row(&list, "Published quant", &details.quantization);
+        add_detail_row(&list, "Quantization", &details.quantization);
     }
     if details.context_length > 0 {
         add_detail_row(
             &list,
-            "Context length",
+            "Advertised maximum context",
             &format_tokens(details.context_length),
         );
+    }
+    if let Some(tokens) = details.effective_context_length {
+        add_detail_row(&list, "Estimated usable context", &format_tokens(tokens));
     }
     add_detail_row(&list, "Install size", &format_size(details.disk_size_gb));
     add_detail_row(
         &list,
-        "Minimum RAM",
+        "Published minimum RAM",
         &format!("{:.1} GB", details.min_ram_gb),
     );
     if details.recommended_ram_gb > 0.0 {
         add_detail_row(
             &list,
-            "Recommended RAM",
+            "Published recommended RAM",
             &format!("{:.1} GB", details.recommended_ram_gb),
         );
     }
@@ -702,7 +705,7 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
             &list,
             "Estimated memory",
             &format!(
-                "{:.1} GB required / {:.1} GB available",
+                "{:.1} GiB required / {:.1} GiB available",
                 details.memory_required_gb, details.memory_available_gb
             ),
         );
@@ -723,13 +726,6 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
     }
     if !details.best_quant.is_empty() {
         add_detail_row(&list, "Best quant", &details.best_quant);
-    }
-    if details.effective_context_length > 0 {
-        add_detail_row(
-            &list,
-            "Estimation context",
-            &format_tokens(details.effective_context_length),
-        );
     }
     if catalog_score_components_present(details) {
         add_detail_row(&list, "Score breakdown", &score_component_summary(details));
@@ -949,11 +945,7 @@ fn capability_label(capability: &str) -> &str {
 }
 
 fn format_tokens(tokens: i64) -> String {
-    if tokens >= 1000 {
-        format!("{}k tokens", tokens / 1000)
-    } else {
-        format!("{tokens} tokens")
-    }
+    format!("{tokens} tokens")
 }
 
 fn fit_run_path(details: &CatalogProfileDetails) -> String {
@@ -1000,9 +992,14 @@ fn catalog_score_components_present(details: &CatalogProfileDetails) -> bool {
 }
 
 fn score_component_summary(details: &CatalogProfileDetails) -> String {
+    let speed = if details.estimated_tps > 0.0 {
+        format!(", speed {:.0}", details.score_speed)
+    } else {
+        String::new()
+    };
     format!(
-        "Quality {:.0}, speed {:.0}, fit {:.0}, context {:.0}",
-        details.score_quality, details.score_speed, details.score_fit, details.score_context
+        "Quality {:.0}{speed}, fit {:.0}, context {:.0}",
+        details.score_quality, details.score_fit, details.score_context
     )
 }
 
@@ -1019,9 +1016,9 @@ fn non_empty_notes(notes: &[String]) -> String {
 
 fn format_size(gb: f64) -> String {
     if gb >= 0.1 {
-        format!("{gb:.1} GB")
+        format!("{gb:.1} GiB")
     } else {
-        format!("{:.0} MB", gb * 1024.0)
+        format!("{:.0} MiB", gb * 1024.0)
     }
 }
 
@@ -2648,7 +2645,7 @@ mod tests {
 
         assert_eq!(
             task_catalog_metadata(&profile, "language.summarize", "Recommended"),
-            "Recommended · Fit 73/100 · 2.0 GB · 1.0 GB min / 2.0 GB recommended RAM · 0.6 GB VRAM target"
+            "Recommended · Fit 73/100 · 2.0 GiB · 1.0 GB min / 2.0 GB recommended RAM · 0.6 GB VRAM target"
         );
     }
 
@@ -2663,7 +2660,7 @@ mod tests {
 
         assert_eq!(
             installed_task_summary(&installed, &[catalog], "language.summarize"),
-            "gemma-4-e4b-it-q4-k-xl (Unknown fit · 4.8 GB)"
+            "gemma-4-e4b-it-q4-k-xl (Unknown fit · 4.8 GiB)"
         );
     }
 
@@ -2688,7 +2685,7 @@ mod tests {
 
         assert_eq!(
             compact_task_summary(&profile, "language.summarize"),
-            "gemma-4-e4b-it-q4-k-xl · Fit 72/100 · 4.8 GB"
+            "gemma-4-e4b-it-q4-k-xl · Fit 72/100 · 4.8 GiB"
         );
     }
 
@@ -2718,8 +2715,8 @@ mod tests {
 
     #[test]
     fn formats_small_profile_sizes_as_mb() {
-        assert_eq!(format_size(0.0177), "18 MB");
-        assert_eq!(format_size(1.88), "1.9 GB");
+        assert_eq!(format_size(0.0177), "18 MiB");
+        assert_eq!(format_size(1.88), "1.9 GiB");
     }
 
     #[test]

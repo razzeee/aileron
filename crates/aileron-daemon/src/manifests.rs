@@ -97,6 +97,7 @@ struct RawModelManifest {
 impl ModelManifest {
     pub fn into_profile(self, artifact_path: PathBuf) -> crate::profiles::Profile {
         crate::profiles::Profile {
+            gguf_quantization: GgufDownload::from_artifacts(&self.artifacts).and_then(|d| d.quant),
             profile_id: self.profile_id,
             model_id: self.model_id,
             llmfit_model_id: self.llmfit_model_id,
@@ -130,6 +131,8 @@ pub struct RuntimeManifestInfo {
 #[derive(Debug, Clone)]
 pub struct CatalogProfileInfo {
     pub profile_id: String,
+    pub gguf: Option<GgufDownload>,
+    pub runtime_images: Vec<RuntimeImage>,
     pub model_id: String,
     pub llmfit_model_id: String,
     pub runtime_id: String,
@@ -139,6 +142,104 @@ pub struct CatalogProfileInfo {
     pub min_ram_gb: f64,
     pub use_cases: Vec<String>,
     pub specializations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GgufDownload {
+    pub model_sha256: Option<String>,
+    pub model_bytes: u64,
+    pub known_companion_bytes: u64,
+    pub quant: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+impl GgufDownload {
+    pub(crate) fn from_artifacts(artifacts: &[ManifestArtifact]) -> Option<Self> {
+        let model = artifacts.iter().find(|a| a.role == "model")?;
+        let url = reqwest::Url::parse(&model.url).ok()?;
+        let filename = url.path_segments()?.next_back()?;
+        if !filename.to_ascii_lowercase().ends_with(".gguf") && !model.filename.ends_with(".gguf") {
+            return None;
+        }
+        let quant = gguf_quantization(url.path()).or_else(|| gguf_quantization(&model.filename));
+        let bytes = artifacts.iter().try_fold(0u64, |sum, artifact| {
+            (artifact.size_bytes > 0)
+                .then(|| sum.checked_add(artifact.size_bytes))
+                .flatten()
+        });
+        Some(Self {
+            quant,
+            bytes,
+            model_sha256: Some(model.sha256.clone()),
+            model_bytes: model.size_bytes,
+            known_companion_bytes: artifacts
+                .iter()
+                .filter(|a| a.filename != model.filename)
+                .fold(0u64, |sum, a| sum.saturating_add(a.size_bytes)),
+        })
+    }
+}
+
+fn is_artifact_quant(label: &str) -> bool {
+    static CATALOG_QUANTS: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+    llmfit_core::models::quant_is_recognized(label)
+        || llmfit_core::models::is_gguf_quant_label(
+            label.trim_start_matches("UD-").trim_start_matches('I'),
+        )
+        || CATALOG_QUANTS
+            .get_or_init(|| {
+                crate::llmfit_metadata::all()
+                    .iter()
+                    .filter(|m| m.format == ModelFormat::Gguf)
+                    .map(|m| m.quantization.to_ascii_uppercase())
+                    .collect()
+            })
+            .contains(label)
+}
+
+pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
+    let path = filename.to_ascii_uppercase();
+    let mut parts = path.rsplit('/');
+    let filename = parts.next()?;
+    let stem = filename.strip_suffix(".GGUF")?;
+    for (start, _) in stem.char_indices() {
+        if start > 0 && !matches!(stem.as_bytes()[start - 1], b'_' | b'-' | b'.') {
+            continue;
+        }
+        let suffix = &stem[start..];
+        if let Some(quant) = parse_quant_label(suffix) {
+            return Some(quant);
+        }
+    }
+    parts.find_map(parse_quant_label)
+}
+
+fn parse_quant_label(suffix: &str) -> Option<String> {
+    let (prefix, suffix) = suffix
+        .strip_prefix("UD-")
+        .map_or(("", suffix), |q| ("UD-", q));
+    // GGUF publishers use both Q4_K_M and Q4-K-M. Only fold
+    // separators inside the label, leaving filename qualifiers alone.
+    let mut components = suffix.split(['-', '.']);
+    let mut label = components.next()?.to_string();
+    for part in components.take_while(|p| {
+        matches!(
+            *p,
+            "0" | "1" | "K" | "S" | "M" | "L" | "XS" | "XXS" | "XL" | "NL" | "BN"
+        )
+    }) {
+        label.push('_');
+        label.push_str(part);
+    }
+    let field = label.as_str();
+    let field = field
+        .rsplit_once("_V")
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(field, |(quant, _)| quant);
+    if is_artifact_quant(field) {
+        return Some(format!("{prefix}{field}"));
+    }
+    None
 }
 
 impl RuntimeManifestStore {
@@ -219,6 +320,20 @@ impl RuntimeManifestStore {
         candidates
     }
 
+    pub(crate) fn candidates_for_images(
+        &self,
+        runtime_id: &str,
+        images: &[RuntimeImage],
+        detected: Variant,
+    ) -> Vec<RuntimeCandidate> {
+        let candidates = self.resolve_runtime_candidates(runtime_id, detected);
+        if candidates.is_empty() {
+            crate::profiles::runtime_candidates(images, detected)
+        } else {
+            candidates
+        }
+    }
+
     pub fn images_for(&self, runtime_id: &str) -> Vec<RuntimeImage> {
         let runtime = match self.runtimes.get(runtime_id) {
             Some(runtime) => runtime,
@@ -241,10 +356,8 @@ impl RuntimeManifestStore {
         profile: &crate::profiles::Profile,
         detected: Variant,
     ) -> Vec<RuntimeCandidate> {
-        let mut candidates = self.resolve_runtime_candidates(&profile.runtime_id, detected);
-        if candidates.is_empty() {
-            candidates = profile.runtime_candidates(detected);
-        }
+        let mut candidates =
+            self.candidates_for_images(&profile.runtime_id, &profile.runtime_images, detected);
         // Packaged profiles are reconstructed from the catalog. A catalog upgrade may
         // precede the corresponding split rootfs packages on an offline system.
         if profile.source == "system"
@@ -382,6 +495,8 @@ pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
                 seen_llmfit_model_ids.insert(manifest.llmfit_model_id.clone());
             }
             profiles.push(CatalogProfileInfo {
+                gguf: GgufDownload::from_artifacts(&manifest.artifacts),
+                runtime_images: manifest.runtime_images,
                 profile_id: manifest.profile_id,
                 model_id: manifest.model_id,
                 llmfit_model_id: manifest.llmfit_model_id,
@@ -472,8 +587,13 @@ pub(crate) fn generated_llmfit_model_manifest(
 fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
     let runtime_id = generated_profile_runtime_id(model)?;
     let profile_id = generated_llmfit_profile_id(model)?;
-    let disk_size_gb = model.estimate_disk_gb(&model.quantization);
+    let disk_size_gb = model.estimate_disk_gb(&model.quantization) * 1e9 / 1_073_741_824.0;
     Some(CatalogProfileInfo {
+        gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
+            quant: Some(model.quantization.clone()),
+            ..Default::default()
+        }),
+        runtime_images: Vec::new(),
         profile_id: profile_id.clone(),
         model_id: profile_id,
         llmfit_model_id: model.name.clone(),
@@ -549,7 +669,7 @@ fn manifest_disk_size_gb(manifest: &ModelManifest) -> f64 {
         .iter()
         .map(|artifact| artifact.size_bytes)
         .sum();
-    if size_bytes > 0 {
+    if size_bytes > 0 && manifest.artifacts.iter().all(|a| a.size_bytes > 0) {
         size_bytes as f64 / 1024.0 / 1024.0 / 1024.0
     } else {
         manifest.disk_size_gb
@@ -1022,6 +1142,24 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn quantization_preserves_complete_labels_in_file_and_directory_names() {
+        for (path, quant) in [
+            ("Q4_K_M/model.gguf", "Q4_K_M"),
+            ("IQ4_XS/model.gguf", "IQ4_XS"),
+            ("model-NVFP4.gguf", "NVFP4"),
+            ("NVFP4/model.gguf", "NVFP4"),
+            ("model_Q4_K_M.gguf", "Q4_K_M"),
+            ("model_Q4_K_M_v2.gguf", "Q4_K_M"),
+            ("model-Q4-K-M.gguf", "Q4_K_M"),
+            ("Q4-K-M/model.gguf", "Q4_K_M"),
+            ("model_IQ4_K_M.gguf", "IQ4_K_M"),
+            ("model-UD-Q4_K_M.gguf", "UD-Q4_K_M"),
+        ] {
+            assert_eq!(gguf_quantization(path).as_deref(), Some(quant));
+        }
+    }
 
     #[test]
     fn resolves_detected_variant_with_cpu_fallback() {
