@@ -233,8 +233,10 @@ fn append_runtime_image_row(
     image_ref.add_css_class("dim-label");
     details.append(&image_ref);
 
-    let usage = if image.in_use {
+    let usage = if !image.used_by_profiles.is_empty() {
         format!("in use by {}", image.used_by_profiles.join(", "))
+    } else if image.in_use {
+        "in use".to_string()
     } else {
         "unused".to_string()
     };

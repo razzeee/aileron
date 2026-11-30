@@ -35,6 +35,9 @@ mod blob_cache;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
 
+// Do not acquire new image references between a removal's usage check and deletion.
+static RUNTIME_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn io_err(_msg: impl std::fmt::Display) -> varlink::Error {
     varlink::Error::from(varlink::ErrorKind::Io(std::io::ErrorKind::Other))
 }
@@ -172,6 +175,7 @@ impl VarlinkInterface for ModelsHandler {
         image_id: String,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
+            let _removal = RUNTIME_REMOVAL.lock().await;
             let usage = runtime_image_usage(&self.state).await;
             let store = oci_store_for_state(&self.state).await;
             remove_aileron_runtime_image(&store, &image_id, &usage).await
@@ -201,6 +205,7 @@ impl VarlinkInterface for ModelsHandler {
         call: &mut dyn Call_PruneUnusedRuntimeImages,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
+            let _removal = RUNTIME_REMOVAL.lock().await;
             let usage = runtime_image_usage(&self.state).await;
             let store = oci_store_for_state(&self.state).await;
             let images = build_aileron_runtime_images(
@@ -836,8 +841,9 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
     for use_case in &profile.use_cases {
         if !profile_can_handle_use_case(profile, use_case) {
             anyhow::bail!(
-                "profile {} cannot provide {use_case}: vision-foundation requires a task-matched Ultralytics model.pt artifact",
-                profile.profile_id
+                "profile {} cannot provide {use_case} with runtime {}",
+                profile.profile_id,
+                profile.runtime_id
             );
         }
     }
@@ -845,6 +851,13 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
 }
 
 fn profile_can_handle_use_case(profile: &Profile, use_case: &str) -> bool {
+    if profile.runtime_id == WHISPER_RUNTIME_ID {
+        return matches!(use_case, "speech.transcribe" | "speech.translate");
+    }
+    if profile.runtime_id == LLAMA_RUNTIME_ID {
+        return use_case.starts_with("language.")
+            || matches!(use_case, "vision.describe" | "vision.detect" | "vision.ocr");
+    }
     if !matches!(
         use_case,
         "vision.detect" | "vision.segment" | "vision.depth"
@@ -1008,6 +1021,19 @@ async fn runtime_image_usage(state: &SharedState) -> RuntimeImageUsage {
                 .push(profile.profile_id.clone());
         }
     }
+    for (profile_id, install) in &guard.installing_profiles {
+        for image_ref in &install.runtime_refs {
+            profiles_by_ref
+                .entry(image_ref.clone())
+                .or_default()
+                .push(profile_id.clone());
+        }
+    }
+    for key in guard.runtime_downloads.keys() {
+        if let Some(image_ref) = key.strip_prefix("runtime:") {
+            profiles_by_ref.entry(image_ref.to_string()).or_default();
+        }
+    }
     RuntimeImageUsage { profiles_by_ref }
 }
 
@@ -1053,6 +1079,10 @@ fn build_aileron_runtime_images(
         .into_iter()
         .map(|image| {
             let used_by_profiles = usage.used_by(&image);
+            let in_use = image
+                .match_refs()
+                .iter()
+                .any(|name| usage.profiles_by_ref.contains_key(name));
             let update = runtime_image_local_status(&image, update_checks);
             OciRuntimeImage {
                 image_id: image.image_id,
@@ -1060,7 +1090,7 @@ fn build_aileron_runtime_images(
                 runtime_id: image.runtime_id,
                 variant: image.variant,
                 size_bytes: image.size_bytes,
-                in_use: !used_by_profiles.is_empty(),
+                in_use,
                 used_by_profiles,
                 update_available: update.available,
                 update_status: update.status,
@@ -1373,6 +1403,12 @@ struct OciManifest {
     layers: Vec<OciDescriptor>,
 }
 
+impl OciManifest {
+    fn blobs(&self) -> impl Iterator<Item = &OciDescriptor> {
+        std::iter::once(&self.config).chain(&self.layers)
+    }
+}
+
 #[derive(Default, Deserialize)]
 struct OciImageConfig {
     config: Option<OciImageConfigFields>,
@@ -1451,6 +1487,9 @@ async fn remove_aileron_runtime_image(
         );
     }
     if image.in_use {
+        if image.used_by_profiles.is_empty() {
+            anyhow::bail!("runtime image is being updated: {}", image.image_ref);
+        }
         anyhow::bail!(
             "runtime image is used by {}",
             image.used_by_profiles.join(", ")
@@ -1461,6 +1500,7 @@ async fn remove_aileron_runtime_image(
 }
 
 async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> anyhow::Result<()> {
+    let _removal = RUNTIME_REMOVAL.lock().await;
     if !remote_tag_is_checkable(image_ref) {
         anyhow::bail!("runtime image is not a remote tag: {image_ref}");
     }
@@ -1988,7 +2028,8 @@ async fn install_manifest_data_inner(
     validate_profile_use_case_compatibility(&profile)?;
 
     let runtime_images = {
-        let guard = state.0.lock().await;
+        let _removal = RUNTIME_REMOVAL.lock().await;
+        let mut guard = state.0.lock().await;
         let runtime_images = guard
             .runtimes
             .candidates_for_profile(&profile, guard.variant)
@@ -1998,6 +2039,12 @@ async fn install_manifest_data_inner(
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
         }
+        guard
+            .installing_profiles
+            .get_mut(&profile.profile_id)
+            .context("no active profile install")?
+            .runtime_refs
+            .clone_from(&runtime_images);
         runtime_images
     };
 
@@ -2029,6 +2076,7 @@ async fn begin_install(
     guard.installing_profiles.insert(
         profile_id.to_string(),
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes,
             status: "Starting...".to_string(),
@@ -2116,6 +2164,7 @@ async fn begin_runtime_download(
     guard.runtime_downloads.insert(
         key.clone(),
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,
             status: "Preparing runtime image...".to_string(),
@@ -2732,7 +2781,7 @@ fn runtime_blob_total(manifest: &OciManifest) -> Option<u64> {
     }
     let mut sizes = HashMap::new();
     let mut total = 0u64;
-    for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+    for descriptor in manifest.blobs() {
         let hash = descriptor.digest.strip_prefix("sha256:")?;
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
@@ -2774,7 +2823,7 @@ fn sample_runtime_blob_bytes(layout: &Path, manifest: Option<&OciManifest>) -> a
     // the manifest or index themselves as transfer payload.
     let destination = read_selected_manifest(layout).ok();
     for manifest in manifest.into_iter().chain(destination.as_ref()) {
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        for descriptor in manifest.blobs() {
             paths.push(blob_path(layout, &descriptor.digest)?);
         }
     }
@@ -2980,10 +3029,7 @@ fn write_runtime_metadata(
             .cloned()
             .or_else(|| image_ref_variant(image_ref)),
         digest: manifest.digest.clone(),
-        cached_blobs: std::iter::once(&manifest.config)
-            .chain(&manifest.layers)
-            .map(|blob| blob.digest.clone())
-            .collect(),
+        cached_blobs: manifest.blobs().map(|blob| blob.digest.clone()).collect(),
     };
     let metadata_dir = store.join("metadata");
     std::fs::create_dir_all(&metadata_dir)?;
@@ -4014,6 +4060,24 @@ mod tests {
     }
 
     #[test]
+    fn native_profiles_cannot_assign_another_engines_use_cases() {
+        let use_cases = ["speech.transcribe", "language.summarize"];
+        for (runtime, supported, unsupported) in [
+            (LLAMA_RUNTIME_ID, "language.summarize", "speech.transcribe"),
+            (
+                WHISPER_RUNTIME_ID,
+                "speech.transcribe",
+                "language.summarize",
+            ),
+        ] {
+            let profile = profile_with_runtime_and_use_cases(runtime, &use_cases);
+            assert!(profile_supports_use_case(&profile, supported));
+            assert!(!profile_supports_use_case(&profile, unsupported));
+            assert!(validate_profile_use_case_compatibility(&profile).is_err());
+        }
+    }
+
+    #[test]
     fn profile_supports_only_declared_use_cases() {
         let profile = profile_with_use_cases(&["language.summarize", "language.embed"]);
 
@@ -4816,7 +4880,7 @@ mod tests {
         let mut manifest = progress_manifest();
         manifest.layers.push(manifest.layers[0].clone());
         std::fs::create_dir_all(temp.path().join("blobs/sha256")).unwrap();
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        for descriptor in manifest.blobs() {
             std::fs::File::create(blob_path(temp.path(), &descriptor.digest).unwrap())
                 .unwrap()
                 .set_len(descriptor.size.unwrap())
@@ -5384,6 +5448,7 @@ mod tests {
 
     fn install_record() -> InstallRecord {
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,
             status: "Pulling runtime image...".to_string(),

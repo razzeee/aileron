@@ -20,7 +20,7 @@ pub(super) fn seed(store: &Path, layout: &Path, manifest: Option<&OciManifest>) 
     let cache = store.join("cache");
     let mut digests = HashSet::new();
     if let Some(manifest) = manifest {
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        for descriptor in manifest.blobs() {
             digests.insert(descriptor.digest.clone());
         }
     } else if cache.join("blobs/sha256").is_dir() {
@@ -61,7 +61,7 @@ pub(super) fn seed(store: &Path, layout: &Path, manifest: Option<&OciManifest>) 
 pub(super) fn retain(store: &Path, layout: &Path, manifest: &OciManifest) -> Result<()> {
     let cache = store.join("cache");
     fs::create_dir_all(cache.join("blobs/sha256"))?;
-    for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+    for descriptor in manifest.blobs() {
         let source = blob_path(layout, &descriptor.digest)?;
         let target = blob_path(&cache, &descriptor.digest)?;
         if let Ok(current) = target.metadata() {

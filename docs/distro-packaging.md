@@ -180,7 +180,7 @@ The generated bundles:
 - set `noNewPrivileges`
 - set memory and PID limits
 
-New catalog installs select `llama-cpp` or `whisper-cpp`; installed combined-runtime profiles keep their original runtime. Reinstalling the catalog manifest selects the new runtime after preparation and reuses matching model weights. Keep the combined manifest and packaged rootfs available for offline legacy profiles.
+New installs of catalog models that previously used `llm-vision-whisper` select `llama-cpp` or `whisper-cpp`; installed combined-runtime profiles keep their original runtime. Reinstalling the catalog manifest selects the new runtime after preparation and reuses matching model weights. Keep the combined manifest and packaged rootfs available for offline legacy profiles.
 
 The user store retains compressed blobs under `oci/cache/blobs/sha256/`. Pulls reuse identical blobs across image references and updates. Each image still has a separate unpacked rootfs. Removing an image releases blobs no other installed image needs. Older rootfs-only installations populate the cache on their next pull.
 

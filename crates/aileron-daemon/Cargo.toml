@@ -29,11 +29,11 @@ tar             = { workspace = true }
 ocirender       = { workspace = true }
 rustix          = { version = "1", features = ["event", "fs"] }
 base64          = { workspace = true }
+tempfile        = "3"
 
 [dev-dependencies]
 criterion = "0.8"
 hegeltest = { workspace = true }
-tempfile = "3"
 
 [[bench]]
 name = "daemon_bookkeeping"

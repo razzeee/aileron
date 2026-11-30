@@ -33,7 +33,11 @@ updates:
       - "container-images"
 
   - package-ecosystem: "docker"
-    directory: "/runtimes/tts-vits"
+    directories:
+      - "/runtimes/torch-cpu"
+      - "/runtimes/tts-vits"
+      - "/runtimes/tts-phonon"
+      - "/runtimes/vision-foundation"
     schedule:
       interval: "weekly"
     labels:

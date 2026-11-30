@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import ClassVar
@@ -26,6 +27,8 @@ class Registry(BaseHTTPRequestHandler):
     blobs: ClassVar[dict[str, bytes]] = {}
     manifests: ClassVar[dict[str, bytes]] = {}
     transfers: ClassVar[list[str]] = []
+    weight_requested = threading.Event()
+    release_weight = threading.Event()
 
     def do_GET(self):
         self.respond(True)
@@ -34,7 +37,11 @@ class Registry(BaseHTTPRequestHandler):
         self.respond(False)
 
     def respond(self, get):
-        if self.path == "/v2/":
+        if self.path == "/held.gguf":
+            self.weight_requested.set()
+            assert self.release_weight.wait(15)
+            data, mime = b"held weight", "application/octet-stream"
+        elif self.path == "/v2/":
             data, mime = b"{}", "application/json"
         elif "/manifests/" in self.path:
             data = self.manifests.get(
@@ -246,8 +253,26 @@ def check(root, registry, daemon):
             )
             Registry.transfers.clear()
 
-        call("InstallManifest", profile_id="llama-cpp")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            install = pool.submit(
+                call,
+                "InstallUrlProfile",
+                runtime_id="llama-cpp",
+                url=f"http://{registry}/held.gguf",
+                sha256=hashlib.sha256(b"held weight").hexdigest(),
+                mmproj_url="",
+                mmproj_sha256="",
+                use_cases=["language.summarize"],
+            )
+            try:
+                assert Registry.weight_requested.wait(15)
+                assert not call("PruneUnusedRuntimeImages")["removed"]
+            finally:
+                Registry.release_weight.set()
+            held_id = install.result()["progress"]["profile_id"]
         transferred(initial)
+        call("InstallManifest", profile_id="llama-cpp")
+        call("DeleteProfile", profile_id=held_id, force=True)
         (root / "skip-inspect").touch()
         call("InstallManifest", profile_id="whisper-cpp")
         (root / "skip-inspect").unlink()
@@ -285,6 +310,7 @@ def check(root, registry, daemon):
                     entry.is_file()
                     and entry.read_bytes() == version
                     and (entry.parent / "lib/base").read_bytes() == new_base[1]
+                    and not call("ListInstalls")["installs"]
                 )
             )
             transferred(set(initial) - before)
