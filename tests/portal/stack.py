@@ -663,12 +663,11 @@ def main():
                 == "org.freedesktop.DBus.Error.AccessDenied"
             ), denied
 
-            guided = dict(prompt="Summarize", media_fds=dbus.Array([], signature="h"),
-                          fields=fields, tools=tools)
+            guided = dict(prompt="Summarize", media_fds=dbus.Array([], signature="h"))
             for method, params in (
                 ("GetReasoningCapabilities", {}),
-                ("StreamRespondGuided", guided),
-                ("StreamSubmitToolResultsGuided", {**guided, "results": tool_results}),
+                ("StreamRespondGuided", dict(**guided, fields=fields, tools=tools)),
+                ("StreamSubmitToolResultsGuided", dict(**guided, results=tool_results, fields=fields, tools=tools)),
             ):
                 request = xdp.Request(bus, interface)
                 response = request.call(method, session_handle=revoked_sessions[0].handle,

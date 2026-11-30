@@ -217,14 +217,6 @@ async fn generate(
         normalize_stream_input(&request.input, &request.media_paths, &mut media_budget).map(Some)
     }
     .map_err(GenerationError::InvalidInput)?;
-    if !request.media_paths.is_empty() {
-        let _ = state
-            .0
-            .lock()
-            .await
-            .permissions
-            .touch(&resolved.app_id, "vision.image_to_text");
-    }
     let prompt = input
         .as_deref()
         .map(render_text_prompt)
@@ -234,15 +226,20 @@ async fn generate(
         options.response_schema.as_deref(),
     )
     .map_err(GenerationError::InvalidOptions)?;
-    let conversation = state
-        .0
-        .lock()
-        .await
-        .sessions
-        .get(&request.session_id)
-        .ok_or_else(|| GenerationError::SessionNotFound(request.session_id.clone()))?
-        .tools
-        .clone();
+    let conversation = {
+        let mut guard = state.0.lock().await;
+        let session = guard
+            .sessions
+            .get(&request.session_id)
+            .ok_or_else(|| GenerationError::SessionNotFound(request.session_id.clone()))?;
+        let conversation = session.tools.clone();
+        if !request.media_paths.is_empty() {
+            let _ = guard
+                .permissions
+                .touch(&resolved.app_id, "vision.image_to_text");
+        }
+        conversation
+    };
     with_locked_container(
         "Generate2",
         state,
