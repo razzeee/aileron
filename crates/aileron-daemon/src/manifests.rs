@@ -954,7 +954,7 @@ fn validate_artifact_role(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_sha256(value: &str) -> Result<()> {
+pub(crate) fn validate_sha256(value: &str) -> Result<()> {
     if value.len() != 64 || !value.chars().all(|c| c.is_ascii_hexdigit()) {
         bail!("sha256 must be 64 hexadecimal characters");
     }
