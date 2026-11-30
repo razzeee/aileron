@@ -20,6 +20,26 @@ app sandbox -> xdg-desktop-portal D-Bus API -> Varlink -> aileron-daemon -> isol
 
 The app asks for a use case such as summarization or transcription. The user or system policy decides which installed profile satisfies that use case.
 
+Call `org.freedesktop.portal.Desktop` at `/org/freedesktop/portal/desktop` on the session bus. The [patched frontend must enable the model interfaces](../README.md#public-portal-frontend-prototype) before an app can use them. Each interface's full D-Bus name is also its version-1 sandbox entitlement:
+
+| Use cases | D-Bus interface and entitlement grant |
+|---|---|
+| `language.*` | `org.freedesktop.portal.experimental.Language1` |
+| `speech.*` | `org.freedesktop.portal.experimental.SpokenLanguage1` |
+| `vision.*` | `org.freedesktop.portal.experimental.Vision1` |
+
+For example, a text-only Flatpak can declare the following `finish-args`:
+
+```yaml
+finish-args:
+  - "--metadata=Policy entitlement=version=1\x20"
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language1
+```
+
+The `\x20` in the double-quoted YAML string is a space. Flatpak 1.18 writes policy values as lists in `/.flatpak-info`. Without the space the frontend reads `1;` instead of an integer and falls back to entitlement version 0.
+
+Include grants for each portal your app uses, including non-model portals such as the file chooser. With version-1 entitlements, a missing interface grant causes `org.freedesktop.portal.Error.NotAllowed` before the request reaches Aileron. A grant still leaves the user's per-app, per-use-case permission decision to Aileron.
+
 ## Use Cases
 
 Use cases are stable task tokens. Apps should request the narrowest token that matches the user-visible feature.

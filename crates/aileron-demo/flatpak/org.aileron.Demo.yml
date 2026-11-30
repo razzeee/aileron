@@ -16,8 +16,16 @@ finish-args:
   - --share=network
   # pw-play streams synthesized PCM to the user's PipeWire graph.
   - --filesystem=xdg-run/pipewire-0
-  # Required portals — AI portal grants access to aileron-daemon.
   - --talk-name=org.freedesktop.portal.Desktop
+  # Flatpak serializes policy values as lists in /.flatpak-info. The space
+  # lets the portal read the integer 1 before the appended semicolon.
+  - "--metadata=Policy entitlement=version=1\x20"
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language1
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.SpokenLanguage1
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Vision1
+  # GTK reads desktop settings and uses the file chooser for images and audio files.
+  - --add-policy=entitlement.grant=org.freedesktop.portal.Settings
+  - --add-policy=entitlement.grant=org.freedesktop.portal.FileChooser
   # No access to $XDG_RUNTIME_DIR of the host session (no direct socket access).
 
 build-options:

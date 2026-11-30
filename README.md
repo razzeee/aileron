@@ -20,7 +20,7 @@ Aileron solves both. The host-side inference API uses a Varlink Unix socket. Fla
 ```
 ┌─────────────────────────────────────────┐
 │  Flatpak sandbox                        │
-│  aileron-demo  ──── D-Bus ────────────► │──► org.freedesktop.portal.{Language,SpokenLanguage,Vision}
+│  aileron-demo  ──── D-Bus ────────────► │──► org.freedesktop.portal.experimental.{Language1,SpokenLanguage1,Vision1}
 └─────────────────────────────────────────┘             │
                                                         │ xdg-desktop-portal frontend
                                                         │ Varlink (Unix socket)
@@ -128,7 +128,7 @@ The packaged user service starts `/usr/bin/aileron-daemon`. Adjust `ExecStart=` 
 
 ### Public portal frontend prototype
 
-The public `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, and `org.freedesktop.portal.Vision` APIs require the patched `xdg-desktop-portal` frontend in this repository. A stock system `xdg-desktop-portal` does not expose these public interfaces yet. Sandboxed apps and the demo should call the public frontend interfaces; the frontend derives the app identity and connects directly to the daemon over Varlink.
+The three experimental model interfaces require the patched `xdg-desktop-portal` frontend in this repository. They are disabled by default. Enable them on the frontend process when starting it:
 
 ```sh
 git submodule update --init xdg-desktop-portal
@@ -136,7 +136,8 @@ meson setup xdg-desktop-portal/build-aileron xdg-desktop-portal
 meson compile -C xdg-desktop-portal/build-aileron
 
 systemctl --user stop xdg-desktop-portal.service
-xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal --replace -v
+XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
+  xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal --replace -v
 ```
 
 Keep that patched frontend process running while testing the public APIs. If the system portal reclaims `org.freedesktop.portal.Desktop`, restart the command above.
@@ -447,15 +448,15 @@ method KillSession(session_id: string) -> ()
 
 ## D-Bus portal interfaces
 
-The patched xdg-desktop-portal frontend serves all three public interfaces on `/org/freedesktop/portal/desktop`.
+The patched xdg-desktop-portal frontend exports the enabled interfaces on `/org/freedesktop/portal/desktop`. Each full interface name below is also its [version-1 sandbox entitlement grant](docs/app-developer-guide.md#mental-model).
 
 The portal does not talk to containers directly. It translates D-Bus calls into `aileron.Inference` Varlink calls, and the daemon owns permissions, sessions, model assignments, and container stdio.
 
 | Public interface | Use-case prefix | Methods |
 |---|---|---|
-| `org.freedesktop.portal.Language` | `language.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamResponse`, `StreamRespondGuided`, `StreamSubmitToolResultsGuided`, `StreamEmbed` |
-| `org.freedesktop.portal.SpokenLanguage` | `speech.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamTranscribe`, `StreamSynthesize` |
-| `org.freedesktop.portal.Vision` | `vision.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamDescribe`, `StreamOcr`, `StreamDetect`, `StreamSegment`, `StreamDepth` |
+| `org.freedesktop.portal.experimental.Language1` | `language.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamResponse`, `StreamRespondGuided`, `StreamSubmitToolResultsGuided`, `StreamEmbed` |
+| `org.freedesktop.portal.experimental.SpokenLanguage1` | `speech.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamTranscribe`, `StreamSynthesize` |
+| `org.freedesktop.portal.experimental.Vision1` | `vision.*` | `GetUseCaseAvailability`, `CreateSession`, `Prewarm`, `StreamDescribe`, `StreamOcr`, `StreamDetect`, `StreamSegment`, `StreamDepth` |
 
 Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public frontend derives the app identity, returns request handles for operations that may prompt, load, or stream, and closes backend sessions when the app calls `Close` on the corresponding `org.freedesktop.portal.Session` object.
 
@@ -471,7 +472,7 @@ Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public 
 | `CreateSession` | `parent_window: s, use_case: s, instructions: s, options: a{sv}` | `handle: o` | Creates a session bound to the assigned profile; the request response contains `session_handle: o` |
 | `Prewarm` | `session_handle: o, options: a{sv}` | `handle: o` | Optional latency optimization that starts the container for the session's assigned profile before the first user-visible operation; first inference starts it on demand if skipped; close the request to stop waiting for completion |
 
-### Language Methods
+### Language1 Methods
 
 | Method | Parameters | Returns | Notes |
 |---|---|---|---|
@@ -480,7 +481,7 @@ Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public 
 | `StreamSubmitToolResultsGuided` | `session_handle: o, prompt: s, media_fds: ah, results: a(sss), fields: a(sssb), tools: a(sss), options: a{sv}` | `handle: o` | Full language generation sessions only; continues after the app executes or rejects tool calls; emits guided signals |
 | `StreamEmbed` | `session_handle: o, text: s, options: a{sv}` | `handle: o` | `language.embed` sessions only; emits one `EmbeddingReceived` signal |
 
-### SpokenLanguage Methods
+### SpokenLanguage1 Methods
 
 | Method | Parameters | Returns | Notes |
 |---|---|---|---|
@@ -489,7 +490,7 @@ Apps call the public interfaces on `org.freedesktop.portal.Desktop`. The public 
 
 Streaming D-Bus methods return an `org.freedesktop.portal.Request` handle immediately. Callers should subscribe to both the stream signal and the request's `Response` signal before invoking a stream method when using caller-chosen `handle_token` values. Stream payload signals are correlated by `request_handle`; the request response indicates success, portal/backend cancellation, or failure. `session_handle_token` is not used for stream methods because they operate on an existing `session_handle`. If the app calls `Close` on the request, the request is unexported and the app should not wait for a later `Response` on that handle.
 
-### Vision Methods
+### Vision1 Methods
 
 | Method | Parameters | Returns | Notes |
 |---|---|---|---|
@@ -508,16 +509,16 @@ Audio and image payloads are passed to the public portal as readable, sealable m
 | Signal | Parameters | Fired when |
 |---|---|---|
 | `ModelLoading` | `request_handle: o, session_handle: o, message: s` | The portal is about to use or prepare the backing model/runtime for a request; available on each interface |
-| `TokenReceived` | `request_handle: o, session_handle: o, token: s, done: b` | Each token during `StreamResponse` on `Language` |
-| `GuidedSnapshotReceived` | `request_handle: o, session_handle: o, snapshot_json: s, done: b` | Each validated JSON snapshot during `StreamRespondGuided` on `Language` |
-| `GuidedToolCallsReceived` | `request_handle: o, session_handle: o, tool_calls: a(sss), done: b` | Tool calls requested during `StreamRespondGuided` or `StreamSubmitToolResultsGuided` on `Language` |
-| `EmbeddingReceived` | `request_handle: o, session_handle: o, embedding: ad, embedding_pipeline_id: s, done: b` | Embedding vector and compatibility metadata during `StreamEmbed` on `Language` |
-| `TranscriptionReceived` | `request_handle: o, session_handle: o, text: s, done: b` | Each segment during `StreamTranscribe` on `SpokenLanguage` |
+| `TokenReceived` | `request_handle: o, session_handle: o, token: s, done: b` | Each token during `StreamResponse` on `Language1` |
+| `GuidedSnapshotReceived` | `request_handle: o, session_handle: o, snapshot_json: s, done: b` | Each validated JSON snapshot during `StreamRespondGuided` on `Language1` |
+| `GuidedToolCallsReceived` | `request_handle: o, session_handle: o, tool_calls: a(sss), done: b` | Tool calls requested during `StreamRespondGuided` or `StreamSubmitToolResultsGuided` on `Language1` |
+| `EmbeddingReceived` | `request_handle: o, session_handle: o, embedding: ad, embedding_pipeline_id: s, done: b` | Embedding vector and compatibility metadata during `StreamEmbed` on `Language1` |
+| `TranscriptionReceived` | `request_handle: o, session_handle: o, text: s, done: b` | Each segment during `StreamTranscribe` on `SpokenLanguage1` |
 | `AudioReceived` | `request_handle: o, session_handle: o, audio: ay, sample_rate: u, channels: u, sample_format: s, done: b` | Each self-describing PCM chunk during `StreamSynthesize`; the terminal signal may have empty audio |
-| `VisionTextReceived` | `request_handle: o, session_handle: o, text: s, done: b` | Each text token during `StreamDescribe` or `StreamOcr` on `Vision` |
-| `VisionDetectionsReceived` | `request_handle: o, session_handle: o, detections: a(sddddd), done: b` | Detection result during `StreamDetect` on `Vision` |
-| `VisionMasksReceived` | `request_handle: o, session_handle: o, masks: a(sdddddsii), done: b` | Mask result during `StreamSegment` on `Vision` |
-| `VisionDepthReceived` | `request_handle: o, session_handle: o, depth: (iiadsdd), done: b` | Estimated meter depth map during `StreamDepth` on `Vision` |
+| `VisionTextReceived` | `request_handle: o, session_handle: o, text: s, done: b` | Each text token during `StreamDescribe` or `StreamOcr` on `Vision1` |
+| `VisionDetectionsReceived` | `request_handle: o, session_handle: o, detections: a(sddddd), done: b` | Detection result during `StreamDetect` on `Vision1` |
+| `VisionMasksReceived` | `request_handle: o, session_handle: o, masks: a(sdddddsii), done: b` | Mask result during `StreamSegment` on `Vision1` |
+| `VisionDepthReceived` | `request_handle: o, session_handle: o, depth: (iiadsdd), done: b` | Estimated meter depth map during `StreamDepth` on `Vision1` |
 
 The current prototype returns portal/backend cancellations through the request `Response` signal with response code `1`, and stream failures with response code `2`, an `error` string, and when available an `error_name` string such as `aileron.Inference.RequestCancelled` or `aileron.Inference.InvalidInput`. Apps should still branch on availability `code` values before creating sessions.
 
@@ -525,12 +526,12 @@ The current prototype returns portal/backend cancellations through the request `
 
 There is no direct portal-to-container transport. The complete inference API path is:
 
-1. Sandboxed app calls `org.freedesktop.portal.Language`, `org.freedesktop.portal.SpokenLanguage`, or `org.freedesktop.portal.Vision` over session D-Bus.
+1. The sandboxed app calls its enabled model interface on `org.freedesktop.portal.Desktop` over session D-Bus.
 2. The frontend derives the app identity and calls `aileron.Inference` on the daemon’s Varlink socket.
 3. `aileron-daemon` validates permissions/options, resolves the assigned profile for the session use-case, and serializes one request at a time to the profile container over stdio.
 4. The container returns newline-delimited JSON chunks on stdout; the daemon aggregates or streams them back through Varlink, and the portal returns a D-Bus value or emits D-Bus signals.
 
-The stable API surfaces are the D-Bus portal interface, the Varlink `aileron.Inference` interface, and the container stdio protocol below. Containers should not assume anything about D-Bus, and portal clients should not assume anything about container JSON beyond the semantics exposed by the portal methods.
+The experimental D-Bus interfaces, the Varlink `aileron.Inference` interface, and the container stdio protocol below are separate APIs. Containers should not assume anything about D-Bus, and portal clients should not assume anything about container JSON beyond the semantics exposed by the portal methods.
 
 ## Container stdio protocol
 
