@@ -2808,7 +2808,7 @@ fn profile_spawn_attempts(
         let bytes = profile.gguf_bytes();
         for attempt in &mut attempts {
             attempt.automatic_context = !options.contains_key("N_CTX");
-            crate::llmfit_metadata::apply_llama_runtime_options(
+            attempt.startup_fit = crate::llmfit_metadata::apply_llama_runtime_options(
                 &model_id,
                 &mut attempt.runtime_options,
                 &system,

@@ -69,24 +69,22 @@ pub fn supported_languages_option(model: &LlmModel) -> Option<String> {
     (!languages.is_empty()).then(|| languages.join(","))
 }
 
-pub fn apply_llama_runtime_options(
+pub(crate) fn apply_llama_runtime_options(
     model_id: &str,
     runtime_options: &mut HashMap<String, String>,
     system: &SystemSpecs,
     variant: Variant,
     bytes: Option<u64>,
-) {
+) -> Option<ArtifactFit> {
     if model_id.trim().is_empty() {
-        return;
+        return None;
     }
-    let Some(model) = find(model_id) else {
-        return;
-    };
+    let model = find(model_id)?;
     if model.format != ModelFormat::Gguf && bytes.is_none() {
-        return;
+        return None;
     }
 
-    let Some(fit) = ArtifactFit::estimate(
+    let fit = ArtifactFit::estimate(
         model,
         &GgufDownload {
             bytes,
@@ -96,9 +94,7 @@ pub fn apply_llama_runtime_options(
         system,
         variant,
         runtime_options,
-    ) else {
-        return;
-    };
+    )?;
     if fit.usable_context > 0 {
         runtime_options
             .entry("N_CTX".to_string())
@@ -109,6 +105,7 @@ pub fn apply_llama_runtime_options(
             .entry("N_GPU_LAYERS".to_string())
             .or_insert_with(|| "0".to_string());
     }
+    Some(fit)
 }
 
 fn canonical_slug(name: &str) -> String {

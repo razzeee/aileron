@@ -341,13 +341,18 @@ impl VarlinkInterface for ModelsHandler {
                 download.bytes = Some(bytes);
             }
         }
+        let loaded_fits = self
+            .rt
+            .block_on(async { self.state.2.lock().await.loaded_fits() });
         let select_variant = |profile: &manifests::CatalogProfileInfo| {
             let candidates = runtimes.candidates_for_profile(
                 &profile.runtime_id,
                 &profile.runtime_images,
                 variant,
             );
-            if installed.contains_key(&profile.profile_id) {
+            if let Some(loaded) = loaded_fits.get(&profile.profile_id) {
+                Some(loaded.variant)
+            } else if installed.contains_key(&profile.profile_id) {
                 crate::container::installed_runtime_variant(&candidates, &config)
             } else {
                 candidates.first().map(|candidate| candidate.variant)
@@ -379,15 +384,20 @@ impl VarlinkInterface for ModelsHandler {
                 let download = profile.gguf.as_ref().filter(|_| {
                     crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
                 });
+                let loaded = download.and_then(|_| loaded_fits.get(&profile.profile_id));
                 let artifact = metadata.zip(download).zip(runtime_variant).and_then(
                     |((model, download), variant)| {
-                        let fit = crate::llmfit_metadata::ArtifactFit::estimate(
-                            model,
-                            download,
-                            &llmfit_system,
-                            variant,
-                            &profile.runtime_options,
-                        )?;
+                        let fit = if let Some(loaded) = loaded {
+                            loaded.estimate.clone()?
+                        } else {
+                            crate::llmfit_metadata::ArtifactFit::estimate(
+                                model,
+                                download,
+                                &llmfit_system,
+                                variant,
+                                &profile.runtime_options,
+                            )?
+                        };
                         let speed = fit.speed(model, download, &llmfit_system, variant);
                         Some((fit, download, speed))
                     },
@@ -439,7 +449,13 @@ impl VarlinkInterface for ModelsHandler {
                     .use_cases
                     .iter()
                     .any(|use_case| use_case == "speech.synthesize");
-                let fit_level = if missing_runtime || unknown_budget {
+                let fit_level = if loaded.is_some()
+                    && fit_analysis
+                        .as_ref()
+                        .is_none_or(|fit| fit.fit_level == llmfit_core::FitLevel::TooTight)
+                {
+                    "fits_minimum"
+                } else if missing_runtime || unknown_budget {
                     "unknown"
                 } else {
                     catalog_fit_level_for_profile(
@@ -483,7 +499,9 @@ impl VarlinkInterface for ModelsHandler {
                         variant,
                     })
                 };
-                let recommendation_reason = if unknown_budget {
+                let recommendation_reason = if loaded.is_some() {
+                    "This model is already loaded.".to_string()
+                } else if unknown_budget {
                     "GPU memory is unknown for the selected runtime.".to_string()
                 } else if missing_runtime {
                     "No compatible runtime image is available for this profile.".to_string()
@@ -559,13 +577,16 @@ impl VarlinkInterface for ModelsHandler {
                         .as_ref()
                         .filter(|_| download.is_none())
                         .map(|fit| fit.best_quant.clone()),
-                    effective_context_length: (!is_tts)
-                        .then(|| {
-                            fit_analysis
-                                .as_ref()
-                                .map(|fit| i64::from(fit.usable_context))
+                    effective_context_length: if let Some(loaded) = loaded {
+                        loaded.context.map(|ctx| {
+                            metadata.map_or(ctx, |model| ctx.min(i64::from(model.context_length)))
                         })
-                        .flatten(),
+                    } else {
+                        fit_analysis
+                            .as_ref()
+                            .filter(|_| !is_tts)
+                            .map(|fit| i64::from(fit.usable_context))
+                    },
                     fit_notes: (!is_tts)
                         .then(|| fit_analysis.as_ref().map(|fit| fit.notes.clone()))
                         .flatten(),
@@ -4141,6 +4162,37 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_stalled_size_probe_releases_install() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("model");
+        let state = install_test_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut weight = test_weight(&listener);
+        weight.size_bytes = 0;
+        begin_install(&state, "profile", 0).await.unwrap();
+        let cancel = async {
+            let socket = serve_weight_response(&listener, None, "").await;
+            let mut guard = state.0.lock().await;
+            request_cancel_install(&mut guard, "profile");
+            socket
+        };
+        let artifacts = [weight];
+        let (result, _stalled_socket) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                install_artifacts(&state, "profile", &target, &artifacts),
+                cancel
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "install cancelled for profile"
+        );
+        assert!(!target.exists());
     }
 
     #[tokio::test]

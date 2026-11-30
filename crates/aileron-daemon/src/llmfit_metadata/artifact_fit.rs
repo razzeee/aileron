@@ -4,6 +4,7 @@ use crate::hardware::Variant;
 use crate::manifests::GgufDownload;
 use llmfit_core::{LlmModel, ModelFit, RunMode, SystemSpecs};
 
+#[derive(Debug, Clone)]
 pub(crate) struct ArtifactFit {
     pub usable_context: u32,
     pub memory_required_gb: f64,
@@ -174,7 +175,8 @@ impl ArtifactFit {
         let device_filter = match variant {
             Variant::Cuda => options.contains_key("CUDA_VISIBLE_DEVICES"),
             Variant::Rocm => {
-                options.contains_key("HIP_VISIBLE_DEVICES")
+                options.contains_key("CUDA_VISIBLE_DEVICES")
+                    || options.contains_key("HIP_VISIBLE_DEVICES")
                     || options.contains_key("ROCR_VISIBLE_DEVICES")
             }
             Variant::Vulkan => {

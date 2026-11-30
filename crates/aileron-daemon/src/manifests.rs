@@ -207,36 +207,39 @@ pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
             continue;
         }
         let suffix = &stem[start..];
-        let (prefix, suffix) = suffix
-            .strip_prefix("UD-")
-            .map_or(("", suffix), |q| ("UD-", q));
-        // GGUF publishers use both Q4_K_M and Q4-K-M. Only fold
-        // separators inside the label, leaving filename qualifiers alone.
-        let mut components = suffix.split(['-', '.']);
-        let mut label = components.next()?.to_string();
-        for part in components.take_while(|p| {
-            matches!(
-                *p,
-                "0" | "1" | "K" | "S" | "M" | "L" | "XS" | "XXS" | "XL" | "NL" | "BN"
-            )
-        }) {
-            label.push('_');
-            label.push_str(part);
-        }
-        let field = label.as_str();
-        let field = field
-            .rsplit_once("_V")
-            .filter(|(_, version)| {
-                !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit())
-            })
-            .map_or(field, |(quant, _)| quant);
-        if is_artifact_quant(field) {
-            return Some(format!("{prefix}{field}"));
+        if let Some(quant) = parse_quant_label(suffix) {
+            return Some(quant);
         }
     }
-    parts
-        .find(|part| is_artifact_quant(part))
-        .map(str::to_string)
+    parts.find_map(parse_quant_label)
+}
+
+fn parse_quant_label(suffix: &str) -> Option<String> {
+    let (prefix, suffix) = suffix
+        .strip_prefix("UD-")
+        .map_or(("", suffix), |q| ("UD-", q));
+    // GGUF publishers use both Q4_K_M and Q4-K-M. Only fold
+    // separators inside the label, leaving filename qualifiers alone.
+    let mut components = suffix.split(['-', '.']);
+    let mut label = components.next()?.to_string();
+    for part in components.take_while(|p| {
+        matches!(
+            *p,
+            "0" | "1" | "K" | "S" | "M" | "L" | "XS" | "XXS" | "XL" | "NL" | "BN"
+        )
+    }) {
+        label.push('_');
+        label.push_str(part);
+    }
+    let field = label.as_str();
+    let field = field
+        .rsplit_once("_V")
+        .filter(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(field, |(quant, _)| quant);
+    if is_artifact_quant(field) {
+        return Some(format!("{prefix}{field}"));
+    }
+    None
 }
 
 impl RuntimeManifestStore {
@@ -1152,6 +1155,7 @@ mod tests {
             ("model_Q4_K_M.gguf", "Q4_K_M"),
             ("model_Q4_K_M_v2.gguf", "Q4_K_M"),
             ("model-Q4-K-M.gguf", "Q4_K_M"),
+            ("Q4-K-M/model.gguf", "Q4_K_M"),
             ("model_IQ4_K_M.gguf", "IQ4_K_M"),
             ("model-UD-Q4_K_M.gguf", "UD-Q4_K_M"),
         ] {

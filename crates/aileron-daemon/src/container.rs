@@ -298,8 +298,9 @@ impl Drop for RuntimeProcess {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct RuntimeSpawnAttempt {
+    pub(crate) startup_fit: Option<crate::llmfit_metadata::ArtifactFit>,
     pub(crate) automatic_context: bool,
     pub(crate) variant: Variant,
     image_ref: String,
@@ -2578,9 +2579,17 @@ fn value_type_name(v: &Value) -> &'static str {
 /// Pool handle for a running container.
 #[derive(Clone)]
 pub struct ContainerHandle {
+    loaded_fit: Option<LoadedFit>,
     inner: Arc<Mutex<Container>>,
     process: Arc<RuntimeProcessHandle>,
     published: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub(crate) struct LoadedFit {
+    pub variant: Variant,
+    pub context: Option<i64>,
+    pub estimate: Option<crate::llmfit_metadata::ArtifactFit>,
 }
 
 impl ContainerHandle {
@@ -2604,6 +2613,7 @@ impl ContainerHandle {
     fn new_with_published(container: Container, published: bool) -> Self {
         let process = container.process.clone();
         Self {
+            loaded_fit: None,
             inner: Arc::new(Mutex::new(container)),
             process,
             published: Arc::new(AtomicBool::new(published)),
@@ -2685,6 +2695,14 @@ impl Default for ContainerPool {
 }
 
 impl ContainerPool {
+    pub(crate) fn loaded_fits(&self) -> HashMap<String, LoadedFit> {
+        self.containers
+            .iter()
+            .filter(|(_, handle)| handle.is_published() && !handle.is_terminating())
+            .filter_map(|(id, handle)| Some((id.clone(), handle.loaded_fit.clone()?)))
+            .collect()
+    }
+
     pub fn new() -> Self {
         Self {
             containers: HashMap::new(),
@@ -3052,7 +3070,18 @@ impl ContainerStartup {
                         container.process.wait_terminated_blocking();
                         bail!(reason);
                     }
-                    return Ok(ContainerHandle::new_pending(container));
+                    let mut handle = ContainerHandle::new_pending(container);
+                    if runtime_supports_llama_runtime_options(runtime_id) {
+                        handle.loaded_fit = Some(LoadedFit {
+                            variant: attempt.variant,
+                            context: attempt
+                                .runtime_options
+                                .get("N_CTX")
+                                .and_then(|s| s.parse().ok()),
+                            estimate: attempt.startup_fit.clone(),
+                        });
+                    }
+                    return Ok(handle);
                 }
                 Err(error) => {
                     should_continue().map_err(anyhow::Error::msg)?;
@@ -3158,6 +3187,7 @@ pub(crate) fn runtime_spawn_attempts(
     let mut attempts = Vec::new();
     for candidate in candidates {
         attempts.push(RuntimeSpawnAttempt {
+            startup_fit: None,
             automatic_context: false,
             variant: candidate.variant,
             image_ref: candidate.image_ref.clone(),
@@ -3175,6 +3205,7 @@ pub(crate) fn runtime_spawn_attempts(
             let mut fallback_options = runtime_options.clone();
             fallback_options.insert("N_GPU_LAYERS".to_string(), layers.to_string());
             attempts.push(RuntimeSpawnAttempt {
+                startup_fit: None,
                 automatic_context: false,
                 variant: candidate.variant,
                 image_ref: candidate.image_ref.clone(),
@@ -3793,6 +3824,7 @@ mod tests {
     #[test]
     fn warm_context_is_reused_only_for_automatic_sizing() {
         let mut attempt = RuntimeSpawnAttempt {
+            startup_fit: None,
             automatic_context: true,
             variant: Variant::Cpu,
             image_ref: String::new(),
@@ -4623,6 +4655,7 @@ for line in sys.stdin:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
+                    startup_fit: None,
                     automatic_context: false,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
@@ -4904,6 +4937,7 @@ for line in sys.stdin:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
+                    startup_fit: None,
                     automatic_context: false,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
