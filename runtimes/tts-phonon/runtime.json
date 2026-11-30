@@ -1,0 +1,8 @@
+{
+  "runtime_id": "tts-phonon",
+  "capabilities": ["synthesize"],
+  "variants": ["cpu"],
+  "artifact_layout": {
+    "model": "/model/model.q8.gguf, config.json, tokenizer.json, default-voice.safetensors, and optional voice-<id>.safetensors"
+  }
+}

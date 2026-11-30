@@ -1,0 +1,6 @@
+{
+  "runtime_id": "tts-phonon",
+  "images": {
+    "cpu": "ghcr.io/razzeee/aileron-runtime-tts-phonon:cpu"
+  }
+}

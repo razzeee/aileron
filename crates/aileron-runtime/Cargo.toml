@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = []
+phonon = ["dep:ptts"]
 llama-server = ["dep:reqwest", "dep:tempfile", "dep:nix", "dep:signal-hook", "dep:uuid"]
 whisper = ["dep:whisper-rs"]
 whisper-cuda = ["whisper", "whisper-rs/cuda"]
@@ -17,6 +18,7 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
+ptts = { version = "0.8", features = ["hf"], optional = true }
 # Container-private HTTP needs neither TLS nor system proxy discovery.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"], optional = true }
 tempfile = { version = "3", optional = true }
@@ -38,3 +40,8 @@ path = "src/bin/stub.rs"
 name = "aileron-runtime-asr-whisper-cpp"
 path = "src/bin/asr_whisper_cpp.rs"
 required-features = ["whisper"]
+
+[[bin]]
+name = "aileron-runtime-tts-phonon"
+path = "src/bin/tts_phonon.rs"
+required-features = ["phonon"]

@@ -59,6 +59,7 @@ Reusable runtime images live in `runtimes/`. Model artifacts are installed separ
 |---|---|
 | `runtimes/llm-vision-whisper/` | combined Rust llama.cpp and whisper.cpp runtime for text, vision, and speech |
 | `runtimes/tts-vits/` | offline CPU Transformers runtime for generated VITS text-to-speech profiles |
+| `runtimes/tts-phonon/` | [offline streaming CPU runtime for Phonon English speech synthesis](runtimes/tts-phonon/README.md) |
 | `runtimes/stub/` | no-ML test runtime implementing the stdio protocol |
 
 ## Building

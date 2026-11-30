@@ -10,6 +10,7 @@ on:
       - "runtimes/llm-vision-whisper/**"
       - "runtimes/vision-foundation/**"
       - "runtimes/tts-vits/**"
+      - "runtimes/tts-phonon/**"
       - "runtimes/stub/**"
       - "crates/aileron-runtime/**"
   workflow_dispatch:
@@ -192,9 +193,16 @@ jobs:
           cache-from: type=gha,scope=aileron-runtime-vision-foundation-cpu
           cache-to: type=gha,mode=max,scope=aileron-runtime-vision-foundation-cpu
 
-  tts-vits:
-    name: tts-vits cpu
+  tts:
+    name: ${{ matrix.runtime }} cpu
     runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - runtime: tts-vits
+            engine: VITS
+          - runtime: tts-phonon
+            engine: Phonon
     steps:
       - uses: actions/checkout@v7
 
@@ -218,23 +226,23 @@ jobs:
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
-          file: runtimes/tts-vits/Dockerfile
+          file: runtimes/${{ matrix.runtime }}/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-tts-vits:cpu
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-tts-vits:${{ github.sha }}-cpu
+            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:cpu
+            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:${{ github.sha }}-cpu
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.title=aileron-runtime-tts-vits
+            org.opencontainers.image.title=aileron-runtime-${{ matrix.runtime }}
             org.opencontainers.image.version=cpu
-            org.opencontainers.image.description=Aileron offline CPU VITS text-to-speech runtime.
+            org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
             org.opencontainers.image.licenses=GPL-3.0-or-later
-            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/tts-vits/README.md
+            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
           annotations: |
-            index,manifest:org.opencontainers.image.description=Aileron offline CPU VITS text-to-speech runtime.
+            index,manifest:org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
             index,manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
-            index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/tts-vits/README.md
-          cache-from: type=gha,scope=aileron-runtime-tts-vits-cpu
-          cache-to: type=gha,mode=max,scope=aileron-runtime-tts-vits-cpu
+            index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
+          cache-from: type=gha,scope=aileron-runtime-${{ matrix.runtime }}-cpu
+          cache-to: type=gha,mode=max,scope=aileron-runtime-${{ matrix.runtime }}-cpu

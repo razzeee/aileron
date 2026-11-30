@@ -1,0 +1,142 @@
+use std::path::Path;
+
+use aileron_runtime::{Request, send, send_unsupported, serve_requests};
+use anyhow::{Context, Result, ensure};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use ptts::checkpoint::{Checkpoint, ResolveOptions};
+use ptts::preprocess::Lang;
+use ptts::synth::{DeviceKind, Quant, SpeechOptions, Synth};
+use serde_json::{Value, json};
+
+fn main() -> Result<()> {
+    let dir = std::env::var_os("MODEL_DIR").unwrap_or_else(|| "/model".into());
+    let dir = Path::new(&dir);
+    let checkpoint = Checkpoint::resolve(
+        dir,
+        ResolveOptions {
+            quant: Quant::Q80,
+            weights: Some("model.q8.gguf"),
+        },
+    )?;
+    let mut synth = checkpoint
+        .builder(Lang::En)
+        .device(DeviceKind::Cpu)
+        .build()?;
+    synth.add_voice_file("default", &dir.join("default-voice.safetensors"))?;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let filename = entry.file_name();
+        if let Some(name) = filename
+            .to_str()
+            .and_then(|s| s.strip_prefix("voice-"))
+            .and_then(|s| s.strip_suffix(".safetensors"))
+        {
+            synth.add_voice_file(name, &entry.path())?;
+        }
+    }
+    serve_requests("aileron-tts-phonon", |req| synthesize(&synth, req))
+}
+
+fn synthesize(synth: &Synth, req: Request) -> Result<()> {
+    if req.request_type != "synthesize" {
+        return send_unsupported(&req, true);
+    }
+    let text = req.text.as_deref().unwrap_or_default();
+    if text.trim().is_empty() || text.contains('\0') || text.len() > 16 * 1024 {
+        return send(
+            json!({"id": req.id, "done": true, "error": "invalid_input", "reason": "Expected a non-empty phrase of at most 16 KiB without NUL characters"}),
+        );
+    }
+    let language = req.language_hint.as_deref().unwrap_or_default().trim();
+    let primary = language.split(['-', '_']).next().unwrap_or_default();
+    if !language.is_empty()
+        && !["en", "eng"]
+            .iter()
+            .any(|tag| primary.eq_ignore_ascii_case(tag))
+    {
+        return send(
+            json!({"id": req.id, "done": true, "error": "unsupported_language", "reason": "This profile supports English only"}),
+        );
+    }
+    let mut options = SpeechOptions::default();
+    if let Some(voice) = req.voice_id.as_ref().filter(|v| !v.is_empty()) {
+        if !synth.voices().contains(voice) {
+            return send(
+                json!({"id": req.id, "done": true, "error": "invalid_input", "reason": "Unknown voice_id for this profile"}),
+            );
+        }
+        options = options.voice(voice);
+    }
+    let stream = synth
+        .stream_with(text, &options)
+        .context("starting speech synthesis")?;
+    stream_audio(&req.id, stream.sample_rate(), stream, send)
+}
+
+fn stream_audio(
+    id: &str,
+    sample_rate: u32,
+    stream: impl IntoIterator<Item = ptts::Result<Vec<f32>>>,
+    mut emit: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    let mut sent_audio = false;
+    for samples in stream {
+        // The protocol limits decoded chunks to 256 KiB of whole PCM frames.
+        for frames in samples?.chunks(128 * 1024) {
+            let mut pcm = Vec::with_capacity(2 * frames.len());
+            ensure!(
+                frames.iter().all(|s| s.is_finite()),
+                "Phonon returned a non-finite sample"
+            );
+            ptts::wav::write_samples(&mut pcm, frames)?;
+            let mut event = json!({"id": id, "audio": STANDARD.encode(pcm)});
+            if !sent_audio {
+                event["sample_rate"] = sample_rate.into();
+                event["sample_format"] = "s16le".into();
+                event["channels"] = 1.into();
+            }
+            emit(event)?;
+            sent_audio = true;
+        }
+    }
+    ensure!(sent_audio, "Phonon produced no audio for this phrase");
+    emit(json!({"id": id, "audio": "", "done": true}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn emits_pcm_before_asking_for_more_samples() {
+        let emitted = Cell::new(0);
+        let samples = (0..2).map(|index| {
+            assert_eq!(emitted.get(), index);
+            Ok(vec![0.0, 1.0])
+        });
+        stream_audio("phrase", 24_000, samples, |event| {
+            let index = emitted.get();
+            assert_eq!(event["id"], "phrase");
+            if index < 2 {
+                assert_eq!(
+                    STANDARD.decode(event["audio"].as_str().unwrap())?,
+                    [0, 0, 255, 127]
+                );
+                if index == 0 {
+                    assert_eq!(event["sample_rate"], 24_000);
+                    assert_eq!(event["channels"], 1);
+                    assert_eq!(event["sample_format"], "s16le");
+                }
+            } else {
+                assert_eq!(event["audio"], "");
+                assert_eq!(event["done"], true);
+            }
+            emitted.set(index + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(emitted.get(), 3);
+    }
+}
