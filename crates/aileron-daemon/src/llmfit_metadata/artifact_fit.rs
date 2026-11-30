@@ -146,10 +146,17 @@ impl ArtifactFit {
         system: &SystemSpecs,
         variant: Variant,
         options: &HashMap<String, String>,
-    ) -> Self {
+    ) -> Option<Self> {
         let quant = download.quant.as_deref().unwrap_or(&model.quantization);
         let weight_gib = download.bytes.map_or_else(
-            || model.estimate_disk_gb(quant) * 1_000_000_000.0 / 1_073_741_824.0,
+            || {
+                let model_bytes = if download.model_bytes > 0 {
+                    download.model_bytes as f64
+                } else {
+                    model.estimate_disk_gb(quant) * 1_000_000_000.0
+                };
+                (model_bytes + download.known_companion_bytes as f64) / 1_073_741_824.0
+            },
             |bytes| bytes as f64 / 1_073_741_824.0,
         );
         let fixed = weight_gib + model.estimate_memory_gb(quant, 0) - model.estimate_disk_gb(quant);
@@ -173,6 +180,9 @@ impl ArtifactFit {
                 Self::free_on_one_card(g).unwrap_or(total).min(total)
             })
         });
+        if variant != Variant::Cpu && layers.is_some_and(|n| n != 0) && gpu_pool.is_none() {
+            return None;
+        }
         let target = configured.unwrap_or(cap.min(4096));
         let target_memory = fixed + kv_per_token * f64::from(target);
         let full_gpu = match layers {
@@ -215,12 +225,12 @@ impl ArtifactFit {
         } else {
             llmfit_core::FitLevel::Good
         };
-        Self {
+        Some(Self {
             usable_context,
             memory_required_gb: required,
             memory_available_gb: available,
             run_mode,
             level,
-        }
+        })
     }
 }

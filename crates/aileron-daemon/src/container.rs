@@ -299,10 +299,10 @@ impl Drop for RuntimeProcess {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RuntimeSpawnAttempt {
-    variant: Variant,
+pub(crate) struct RuntimeSpawnAttempt {
+    pub(crate) variant: Variant,
     image_ref: String,
-    runtime_options: HashMap<String, String>,
+    pub(crate) runtime_options: HashMap<String, String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -427,24 +427,21 @@ impl Container {
         &self.runtime_options
     }
 
-    pub fn matches_any_runtime(
+    pub(crate) fn matches_any_runtime(
         &self,
         runtime_id: &str,
         profile_epoch: u64,
-        candidates: &[RuntimeCandidate],
         artifact_path: &Path,
-        runtime_options: &HashMap<String, String>,
+        attempts: &[RuntimeSpawnAttempt],
     ) -> bool {
         self.runtime_id == runtime_id
             && self.profile_epoch == profile_epoch
             && self.artifact_path == artifact_path
-            && runtime_spawn_attempts(runtime_id, candidates, runtime_options)
-                .iter()
-                .any(|attempt| {
-                    attempt.image_ref == self.image_ref
-                        && attempt.variant == self.variant
-                        && attempt.runtime_options == self.runtime_options
-                })
+            && attempts.iter().any(|attempt| {
+                attempt.image_ref == self.image_ref
+                    && attempt.variant == self.variant
+                    && attempt.runtime_options == self.runtime_options
+            })
     }
 
     /// Spawn a hardened OCI runtime bundle for the given image and block until the
@@ -2801,7 +2798,7 @@ impl ContainerPool {
             runtime_id,
             candidates,
             artifact_path,
-            runtime_options,
+            &runtime_spawn_attempts(runtime_id, candidates, runtime_options),
         )? {
             PreparedStartup::Warm(handle) => {
                 should_continue().map_err(anyhow::Error::msg)?;
@@ -2825,7 +2822,7 @@ impl ContainerPool {
         runtime_id: &str,
         candidates: &[RuntimeCandidate],
         artifact_path: &Path,
-        runtime_options: &HashMap<String, String>,
+        attempts: &[RuntimeSpawnAttempt],
     ) -> Result<PreparedStartup> {
         if candidates.is_empty() {
             bail!("no runtime images resolved for profile {profile_id}");
@@ -2838,7 +2835,6 @@ impl ContainerPool {
         {
             bail!("container startup is being finalized for profile {profile_id}; retry request");
         }
-        let attempts = runtime_spawn_attempts(runtime_id, candidates, runtime_options);
 
         let mut replace_existing = false;
         if let Some(handle) = self.containers.get(profile_id) {
@@ -2892,7 +2888,7 @@ impl ContainerPool {
             profile_epoch,
             runtime_id: runtime_id.to_string(),
             candidates: candidates.to_vec(),
-            attempts,
+            attempts: attempts.to_vec(),
             artifact_path: artifact_path.to_path_buf(),
             memory_limit: self.memory_limit.clone(),
             oci_store: self.oci_store.clone(),
@@ -3139,7 +3135,7 @@ impl ContainerPool {
     }
 }
 
-fn runtime_spawn_attempts(
+pub(crate) fn runtime_spawn_attempts(
     runtime_id: &str,
     candidates: &[RuntimeCandidate],
     runtime_options: &HashMap<String, String>,
@@ -4595,7 +4591,11 @@ for line in sys.stdin:
                     image_ref: "test-image".to_string(),
                 }],
                 Path::new("/model"),
-                &HashMap::new(),
+                &[RuntimeSpawnAttempt {
+                    variant: Variant::Cpu,
+                    image_ref: "test-image".into(),
+                    runtime_options: HashMap::new(),
+                }],
             )
         };
         let PreparedStartup::Cold(plan) = prepare(&mut pool.lock().unwrap(), "cold").unwrap()
@@ -4871,7 +4871,11 @@ for line in sys.stdin:
                     image_ref: "test-image".to_string(),
                 }],
                 Path::new("/model"),
-                &HashMap::new(),
+                &[RuntimeSpawnAttempt {
+                    variant: Variant::Cpu,
+                    image_ref: "test-image".into(),
+                    runtime_options: HashMap::new(),
+                }],
             )
         };
         let PreparedStartup::Cold(plan) = prepare(&mut pool).unwrap() else {

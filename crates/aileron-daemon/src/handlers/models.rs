@@ -312,11 +312,31 @@ impl VarlinkInterface for ModelsHandler {
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
         let mut profiles = manifests::list_catalog_profiles().unwrap_or_default();
         for profile in &mut profiles {
-            if let Some(download) = &mut profile.gguf
-                && let Some(bytes) = installed
-                    .get(&profile.profile_id)
-                    .and_then(Profile::gguf_bytes)
-            {
+            let Some(saved) = installed.get(&profile.profile_id) else {
+                continue;
+            };
+            profile.model_id.clone_from(&saved.model_id);
+            if !saved.llmfit_model_id.is_empty() {
+                profile.llmfit_model_id.clone_from(&saved.llmfit_model_id);
+            }
+            profile.runtime_id.clone_from(&saved.runtime_id);
+            profile.runtime_options.clone_from(&saved.runtime_options);
+            profile.runtime_images.clone_from(&saved.runtime_images);
+            profile.use_cases.clone_from(&saved.use_cases);
+            profile.specializations.clone_from(&saved.specializations);
+            if let Some(bytes) = saved.gguf_bytes() {
+                let download = profile.gguf.get_or_insert_with(Default::default);
+                let model = saved.artifact_hashes.iter().find(|a| {
+                    a.role == "model" || (a.role.is_empty() && a.filename.ends_with(".gguf"))
+                });
+                let matches_digest = model
+                    .zip(download.model_sha256.as_ref())
+                    .is_some_and(|(a, digest)| a.sha256.eq_ignore_ascii_case(digest));
+                download.quant = saved
+                    .gguf_quantization
+                    .clone()
+                    .or_else(|| model.and_then(|a| manifests::gguf_quantization(&a.filename)))
+                    .or_else(|| matches_digest.then(|| download.quant.clone()).flatten());
                 download.bytes = Some(bytes);
             }
         }
@@ -345,29 +365,28 @@ impl VarlinkInterface for ModelsHandler {
                 let runtime =
                     catalog_runtime_metadata(&profile.runtime_id, metadata, &llmfit_system);
                 let installed_profile = installed.get(&profile.profile_id);
-                let images = installed_profile.map_or(profile.runtime_images.as_slice(), |p| {
-                    p.runtime_images.as_slice()
-                });
-                let candidates =
-                    runtimes.candidates_for_profile(&profile.runtime_id, images, variant);
+                let candidates = runtimes.candidates_for_profile(
+                    &profile.runtime_id,
+                    &profile.runtime_images,
+                    variant,
+                );
                 let runtime_variant = installed_profile
                     .and_then(|_| crate::container::installed_runtime_variant(&candidates, &config))
                     .or_else(|| candidates.first().map(|candidate| candidate.variant));
                 let download = profile.gguf.as_ref().filter(|_| {
                     crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
                 });
-                let artifact = metadata.zip(download).zip(runtime_variant).map(
+                let artifact = metadata.zip(download).zip(runtime_variant).and_then(
                     |((model, download), variant)| {
                         let fit = crate::llmfit_metadata::ArtifactFit::estimate(
                             model,
                             download,
                             &llmfit_system,
                             variant,
-                            installed_profile
-                                .map_or(&profile.runtime_options, |p| &p.runtime_options),
-                        );
+                            &profile.runtime_options,
+                        )?;
                         let speed = fit.speed(model, download, &llmfit_system, variant);
-                        (fit, download, speed)
+                        Some((fit, download, speed))
                     },
                 );
                 let adjust = |mut fit: llmfit_core::ModelFit| {
@@ -377,8 +396,12 @@ impl VarlinkInterface for ModelsHandler {
                     fit
                 };
                 let missing_runtime = runtime_variant.is_none();
-                let fit_metadata = metadata.filter(|_| !missing_runtime);
-                let mut fit_analysis = runtime.fit.filter(|_| !missing_runtime).map(adjust);
+                let unknown_budget = download.is_some()
+                    && metadata.is_some()
+                    && artifact.is_none()
+                    && !missing_runtime;
+                let fit_metadata = metadata.filter(|_| !missing_runtime && !unknown_budget);
+                let mut fit_analysis = runtime.fit.filter(|_| fit_metadata.is_some()).map(adjust);
                 if let Some(fit) = &mut fit_analysis
                     && matches!(
                         fit.fit_level,
@@ -413,7 +436,7 @@ impl VarlinkInterface for ModelsHandler {
                     .use_cases
                     .iter()
                     .any(|use_case| use_case == "speech.synthesize");
-                let fit_level = if missing_runtime {
+                let fit_level = if missing_runtime || unknown_budget {
                     "unknown"
                 } else {
                     catalog_fit_level_for_profile(
@@ -457,7 +480,9 @@ impl VarlinkInterface for ModelsHandler {
                         variant,
                     })
                 };
-                let recommendation_reason = if missing_runtime {
+                let recommendation_reason = if unknown_budget {
+                    "GPU memory is unknown for the configured layer count.".to_string()
+                } else if missing_runtime {
                     "No compatible runtime image is configured for this profile.".to_string()
                 } else if is_tts {
                     manifest_recommendation_reason()
@@ -2047,13 +2072,12 @@ fn select_hf_model_file<'a>(
     let mut candidates = siblings
         .iter()
         .filter(|sibling| is_model_gguf_candidate(sibling))
-        .filter(|sibling| {
-            let filename = sibling.rfilename.rsplit('/').next().unwrap_or_default();
-            match manifests::gguf_quantization(filename) {
+        .filter(
+            |sibling| match manifests::gguf_quantization(&sibling.rfilename) {
                 Some(actual) => hf_match_key(&actual) == quant_key,
                 None => false,
-            }
-        })
+            },
+        )
         .collect::<Vec<_>>();
     candidates.sort_by_key(|sibling| hf_file_score(&sibling.rfilename));
     candidates
@@ -4266,6 +4290,7 @@ mod tests {
 
     fn profile_with_runtime_and_use_cases(runtime_id: &str, use_cases: &[&str]) -> Profile {
         Profile {
+            gguf_quantization: None,
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             llmfit_model_id: String::new(),
@@ -4352,7 +4377,8 @@ mod tests {
             &system,
             variant,
             &manifest.runtime_options,
-        );
+        )
+        .unwrap();
         assert!(fit.usable_context > 0 && fit.usable_context < model.context_length);
         let mut runtime_options = manifest.runtime_options;
         crate::llmfit_metadata::apply_llama_runtime_options(
@@ -4377,6 +4403,7 @@ mod tests {
                 variant,
                 &HashMap::new(),
             )
+            .unwrap()
         };
         assert!(estimate(&manifest.artifacts[..1]).usable_context > 0);
         assert_eq!(estimate(&manifest.artifacts).usable_context, 0);
@@ -4394,6 +4421,7 @@ mod tests {
         let download = manifests::GgufDownload {
             quant: Some("Q4_K_M".into()),
             bytes: Some(2 << 30),
+            ..Default::default()
         };
         let mut system = cpu_only_system_specs();
         system.has_gpu = true;
@@ -4419,14 +4447,14 @@ mod tests {
                 ]),
             )
         };
-        let gpu = estimate(Variant::Cuda, "-1");
+        let gpu = estimate(Variant::Cuda, "-1").unwrap();
         assert_eq!(
             (gpu.run_mode, gpu.memory_available_gb, gpu.usable_context),
             (RunMode::Gpu, 9.0, 2048)
         );
-        assert_eq!(estimate(Variant::Rocm, "-1").run_mode, RunMode::CpuOffload);
+        assert!(estimate(Variant::Rocm, "-1").is_none());
         for (variant, layers) in [(Variant::Cpu, "-1"), (Variant::Cuda, "0")] {
-            let cpu = estimate(variant, layers);
+            let cpu = estimate(variant, layers).unwrap();
             assert_eq!(
                 (cpu.run_mode, cpu.memory_available_gb),
                 (RunMode::CpuOnly, system.available_ram_gb)

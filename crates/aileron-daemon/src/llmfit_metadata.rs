@@ -86,16 +86,19 @@ pub fn apply_llama_runtime_options(
         return;
     }
 
-    let fit = ArtifactFit::estimate(
+    let Some(fit) = ArtifactFit::estimate(
         model,
         &GgufDownload {
             bytes,
             quant: Some(model.quantization.clone()),
+            ..Default::default()
         },
         system,
         variant,
         runtime_options,
-    );
+    ) else {
+        return;
+    };
     if fit.usable_context > 0 {
         runtime_options
             .entry("N_CTX".to_string())

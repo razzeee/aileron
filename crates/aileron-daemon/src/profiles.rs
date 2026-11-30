@@ -31,6 +31,8 @@ pub struct ArtifactHash {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gguf_quantization: Option<String>,
     pub profile_id: String,
     pub model_id: String,
     #[serde(default)]
@@ -369,6 +371,7 @@ mod tests {
 
     fn profile_with_runtime_images(runtime_images: Vec<RuntimeImage>) -> Profile {
         Profile {
+            gguf_quantization: None,
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             llmfit_model_id: String::new(),

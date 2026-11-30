@@ -97,6 +97,7 @@ struct RawModelManifest {
 impl ModelManifest {
     pub fn into_profile(self, artifact_path: PathBuf) -> crate::profiles::Profile {
         crate::profiles::Profile {
+            gguf_quantization: GgufDownload::from_artifacts(&self.artifacts).and_then(|d| d.quant),
             profile_id: self.profile_id,
             model_id: self.model_id,
             llmfit_model_id: self.llmfit_model_id,
@@ -143,8 +144,11 @@ pub struct CatalogProfileInfo {
     pub specializations: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct GgufDownload {
+    pub model_sha256: Option<String>,
+    pub model_bytes: u64,
+    pub known_companion_bytes: u64,
     pub quant: Option<String>,
     pub bytes: Option<u64>,
 }
@@ -157,32 +161,48 @@ impl GgufDownload {
         if !filename.to_ascii_lowercase().ends_with(".gguf") && !model.filename.ends_with(".gguf") {
             return None;
         }
-        let quant = gguf_quantization(filename).or_else(|| gguf_quantization(&model.filename));
+        let quant = gguf_quantization(url.path()).or_else(|| gguf_quantization(&model.filename));
         let bytes = artifacts.iter().try_fold(0u64, |sum, artifact| {
             (artifact.size_bytes > 0)
                 .then(|| sum.checked_add(artifact.size_bytes))
                 .flatten()
         });
-        Some(Self { quant, bytes })
+        Some(Self {
+            quant,
+            bytes,
+            model_sha256: Some(model.sha256.clone()),
+            model_bytes: model.size_bytes,
+            known_companion_bytes: artifacts
+                .iter()
+                .filter(|a| a.filename != model.filename)
+                .fold(0u64, |sum, a| sum.saturating_add(a.size_bytes)),
+        })
     }
 }
 
 pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
-    let filename = filename.rsplit('/').next()?.to_ascii_uppercase();
+    let path = filename.to_ascii_uppercase();
+    let mut parts = path.rsplit('/');
+    let filename = parts.next()?;
     let stem = filename.strip_suffix(".GGUF")?;
-    let mut fields = stem.rsplit(['-', '.']).peekable();
-    while let Some(field) = fields.next() {
+    for (start, _) in stem.char_indices() {
+        if start > 0 && !matches!(stem.as_bytes()[start - 1], b'_' | b'-' | b'.') {
+            continue;
+        }
+        let suffix = &stem[start..];
+        let (prefix, suffix) = suffix
+            .strip_prefix("UD-")
+            .map_or(("", suffix), |q| ("UD-", q));
+        let field = suffix.split(['-', '.']).next()?;
         if llmfit_core::models::quant_is_recognized(field)
             || llmfit_core::models::is_gguf_quant_label(field.trim_start_matches('I'))
         {
-            return Some(if fields.peek() == Some(&"UD") {
-                format!("UD-{field}")
-            } else {
-                field.to_string()
-            });
+            return Some(format!("{prefix}{field}"));
         }
     }
-    None
+    parts
+        .find(|part| llmfit_core::models::quant_is_recognized(part))
+        .map(str::to_string)
 }
 
 impl RuntimeManifestStore {
@@ -536,7 +556,7 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
     Some(CatalogProfileInfo {
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(model.quantization.clone()),
-            bytes: None,
+            ..Default::default()
         }),
         runtime_images: Vec::new(),
         profile_id: profile_id.clone(),
@@ -1087,6 +1107,18 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn quantization_preserves_complete_labels_in_file_and_directory_names() {
+        for (path, quant) in [
+            ("Q4_K_M/model.gguf", "Q4_K_M"),
+            ("model_Q4_K_M.gguf", "Q4_K_M"),
+            ("model_IQ4_K_M.gguf", "IQ4_K_M"),
+            ("model-UD-Q4_K_M.gguf", "UD-Q4_K_M"),
+        ] {
+            assert_eq!(gguf_quantization(path).as_deref(), Some(quant));
+        }
+    }
 
     #[test]
     fn resolves_detected_variant_with_cpu_fallback() {
