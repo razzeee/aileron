@@ -88,7 +88,25 @@ def stub_weights():
             thread.join()
 
 
-def check_synthesis_voices(env, bus, app_id, management, create_session, weight_url):
+def package_voice(env, voice):
+    contents = voice.encode()
+    sha256 = hashlib.sha256(contents).hexdigest()
+    digest = hashlib.sha256(b"model.bin\0" + sha256.encode()).hexdigest()
+    bundle = Path(env["AILERON_SYSTEM_DATA_DIR"]) / "voice-models" / digest
+    bundle.mkdir(parents=True)
+    (bundle / "model.bin").write_bytes(contents)
+    catalog = Path(env["AILERON_MANIFEST_DIRS"]) / "models"
+    catalog.mkdir(exist_ok=True)
+    (catalog / "packaged-speakers.json").write_text(json.dumps(dict(
+        profile_id="packaged-speakers", runtime_id="stub", use_cases=["speech.synthesize"],
+        runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
+        artifacts=[dict(filename="model.bin", url="https://example.invalid/model.bin", sha256=sha256)],
+        voices=[dict(id=voice, name=voice.title())],
+    )))
+    return bundle
+
+
+def check_synthesis_voices(env, bus, app_id, management, create_session, weight_url, old_bundle):
     import tests.xdp_utils as xdp
 
     task = "speech.synthesize"
@@ -169,6 +187,21 @@ def check_synthesis_voices(env, bus, app_id, management, create_session, weight_
         assert (Path(other["artifact_path"]) / "model.bin").read_bytes() == b"other"
         assert (artifact_dir / "model.bin").read_bytes() == b"stub"
     print("PASS: named voices follow the installed profile; the default survives reinstallation")
+    management("aileron.Models.AssignUseCase", profile_id="packaged-speakers", use_case=task)
+    original = create_session(bus, "packaged", portal, task)
+    assert original.results["voices"] == [("original", "Original")]
+    old_session = xdp.Session.from_response(bus, original)
+    package_voice(env, "updated")
+    (old_bundle / "model.bin").unlink()
+    old_bundle.rmdir()
+    updated = create_session(bus, "updated", portal, task)
+    assert updated.results["voices"] == [("updated", "Updated")]
+    new_session = xdp.Session.from_response(bus, updated)
+    synthesize(old_session, "original", False)
+    synthesize(new_session, "updated", True)
+    old_session.close(wait_for_impl=False)
+    new_session.close(wait_for_impl=False)
+    print("PASS: package upgrades refresh named voices on a new speech session")
 
 
 def main():
@@ -337,6 +370,7 @@ def main():
             wait_for(bus_path.exists)
             bus = dbus.bus.BusConnection(env["DBUS_SESSION_BUS_ADDRESS"])
             stack.callback(bus.close)
+            old_bundle = package_voice(env, "original")
             daemon = start("daemon", [str(binaries / "aileron-daemon")])
             wait_for((Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket").exists)
             start("permissions", [str(build / "document-portal/xdg-permission-store")])
@@ -730,7 +764,7 @@ def main():
                 "regrant permits new sessions but does not revive old handles"
             )
             with stub_weights() as weight_url:
-                check_synthesis_voices(env, bus, app_id, management, create_session, weight_url)
+                check_synthesis_voices(env, bus, app_id, management, create_session, weight_url, old_bundle)
             response = create_session(bus, "shutdown")
             assert response.response == 0
             frontend.send_signal(signal.SIGHUP)

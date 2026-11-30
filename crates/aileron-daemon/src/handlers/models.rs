@@ -1910,9 +1910,9 @@ async fn install_manifest_data_inner(
     manifest: ModelManifest,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_use_cases(&manifest.use_cases)?;
-    let artifact_dir = manifest.artifact_dir()?;
-    // Do not follow a nested model directory into another bundle's storage.
     let root = crate::profiles::data_dir();
+    let artifact_dir = manifest.artifact_dir(&root)?;
+    // Do not follow a nested model directory into another bundle's storage.
     for entry in artifact_dir.ancestors().take_while(|path| *path != root) {
         anyhow::ensure!(
             !entry.is_symlink(),
@@ -1945,6 +1945,17 @@ async fn install_manifest_data_inner(
         &manifest.artifacts,
     )
     .await?;
+    if !profile.voices.is_empty() {
+        for artifact in &manifest.artifacts {
+            tokio::fs::File::open(artifact_dir.join(&artifact.filename))
+                .await?
+                .sync_all()
+                .await?;
+        }
+        for dir in artifact_dir.ancestors().take_while(|dir| *dir != root) {
+            tokio::fs::File::open(dir).await?.sync_all().await?;
+        }
+    }
     register_profile(state, profile).await
 }
 
@@ -2965,11 +2976,15 @@ async fn register_profile(
     }
     // An assignment must never outlive a crash pointing at an unpublished revision.
     let previous = guard.profiles.insert(profile)?;
-    let assignment_result = if auto_assigned.is_empty() {
+    let assignment_result = (|| -> anyhow::Result<()> {
+        let root = crate::profiles::data_dir();
+        std::fs::File::open(root.join("profiles"))?.sync_all()?;
+        std::fs::File::open(root)?.sync_all()?;
+        if !auto_assigned.is_empty() {
+            assignments.save()?;
+        }
         Ok(())
-    } else {
-        assignments.save()
-    };
+    })();
     let result = if let Err(error) = assignment_result {
         let restored = match previous {
             Some(old) => guard.profiles.insert(old),

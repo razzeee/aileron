@@ -115,12 +115,32 @@ impl ProfileStore {
             .or_else(|| self.system_profiles.get(profile_id))
     }
 
+    pub fn refresh_removed_system_voice_bundle(&mut self, id: &str) -> Result<bool> {
+        if self.profiles.contains_key(id) {
+            return Ok(false);
+        }
+        let Some(profile) = self.system_profiles.get(id) else {
+            return Ok(false);
+        };
+        if profile.voices.is_empty() || profile.artifact_path.is_dir() {
+            return Ok(false);
+        }
+        let path = crate::manifests::find_model_manifest(id)?
+            .with_context(|| format!("system profile {id} is not installed"))?;
+        let manifest = crate::manifests::read_model_manifest_path(&path)?;
+        let replacement = system_profile(manifest)?
+            .with_context(|| format!("system voice bundle for {id} is not installed"))?;
+        self.system_profiles.insert(id.to_string(), replacement);
+        Ok(true)
+    }
+
     pub fn insert(&mut self, profile: Profile) -> Result<Option<Profile>> {
         validate_profile(&profile)?;
         std::fs::create_dir_all(profiles_dir())?;
         let path = profile_path(&profile.profile_id);
         let pending = tempfile::NamedTempFile::new_in(profiles_dir())?;
         serde_json::to_writer_pretty(pending.as_file(), &profile)?;
+        pending.as_file().sync_all()?;
         pending
             .persist(&path)
             .with_context(|| format!("write profile {}", path.display()))?;
@@ -214,14 +234,6 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(data_home).join("aileron")
 }
 
-pub fn model_dir(model_id: &str) -> PathBuf {
-    data_dir().join("models").join(model_id)
-}
-
-pub fn system_model_dir(model_id: &str) -> PathBuf {
-    system_data_dir().join("models").join(model_id)
-}
-
 pub fn system_data_dir() -> PathBuf {
     std::env::var("AILERON_SYSTEM_DATA_DIR")
         .map(PathBuf::from)
@@ -275,22 +287,25 @@ fn load_system_profiles() -> Result<HashMap<String, Profile>> {
                 continue;
             }
             let manifest = crate::manifests::read_model_manifest_path(&path)?;
-            let artifact_dir = system_model_dir(&manifest.model_id);
-            if !artifact_dir.is_dir()
-                || !system_artifacts_match(&artifact_dir, &manifest.artifacts)?
-            {
-                continue;
+            if let Some(profile) = system_profile(manifest)? {
+                profiles
+                    .entry(profile.profile_id.clone())
+                    .or_insert(profile);
             }
-
-            let mut profile = manifest.into_profile(artifact_dir);
-            profile.installed_at = "system".to_string();
-            profile.source = "system".to_string();
-            profiles
-                .entry(profile.profile_id.clone())
-                .or_insert(profile);
         }
     }
     Ok(profiles)
+}
+
+fn system_profile(manifest: crate::manifests::ModelManifest) -> Result<Option<Profile>> {
+    let artifact_dir = manifest.artifact_dir(&system_data_dir())?;
+    if !artifact_dir.is_dir() || !system_artifacts_match(&artifact_dir, &manifest.artifacts)? {
+        return Ok(None);
+    }
+    let mut profile = manifest.into_profile(artifact_dir);
+    profile.installed_at = "system".to_string();
+    profile.source = "system".to_string();
+    Ok(Some(profile))
 }
 
 fn system_artifacts_match(

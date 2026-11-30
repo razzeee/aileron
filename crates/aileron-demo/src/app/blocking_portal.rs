@@ -26,6 +26,18 @@ impl<'a> BlockingProxy<'a> {
         block_on(self.0.call(method, body))
     }
 
+    pub(super) fn call_method<B: Serialize + DynamicType>(
+        &self,
+        method: &str,
+        body: &B,
+    ) -> Result<Message> {
+        block_on(self.0.call_method(method, body))
+    }
+
+    pub(super) fn destination(&self) -> &zbus::names::BusName<'a> {
+        self.0.destination()
+    }
+
     pub(super) fn receive_signal(&self, name: &'static str) -> Result<SignalIterator> {
         block_on(self.0.receive_signal(name)).map(|stream| SignalIterator(Some(stream)))
     }

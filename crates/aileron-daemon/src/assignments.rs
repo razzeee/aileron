@@ -46,6 +46,7 @@ impl Assignments {
         std::fs::create_dir_all(parent)?;
         let pending = tempfile::NamedTempFile::new_in(parent)?;
         serde_json::to_writer_pretty(pending.as_file(), self)?;
+        pending.as_file().sync_all()?;
         pending.persist(path)?;
         Ok(())
     }

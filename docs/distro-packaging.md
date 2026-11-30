@@ -76,6 +76,7 @@ Suggested install locations:
 | packaged runtime rootfs trees | `/usr/lib/aileron/oci/rootfs/<store-key>/` |
 | packaged runtime metadata | `/usr/lib/aileron/oci/metadata/<store-key>.json` |
 | packaged model artifacts | `/usr/lib/aileron/models/<model-id>/` |
+| packaged models with named voices | `/usr/lib/aileron/voice-models/<digest>/` |
 
 ## Shipping Manifests, Runtimes, And Models
 
@@ -119,7 +120,7 @@ $XDG_DATA_HOME/aileron/models/<model-id>/
 $XDG_DATA_HOME/aileron/voice-models/<digest>/  (bundles with named voices)
 ```
 
-Packaged system profiles use `/usr/lib/aileron/models/<model-id>/`, including profiles with named voices.
+Packaged profiles use the same relative paths under `/usr/lib/aileron/`.
 
 `<store-key>` is derived from the image reference by keeping ASCII letters, digits, `.`, `-`, and `_`, and replacing every other character with `_`. For example, `ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu` becomes `ghcr.io_razzeee_aileron-runtime-llm-vision-whisper_cpu`.
 
@@ -134,7 +135,10 @@ Model packages should install artifacts under:
 
 ```text
 /usr/lib/aileron/models/<model-id>/
+/usr/lib/aileron/voice-models/<digest>/  (bundles with named voices)
 ```
+
+For a named-voice bundle, sort the manifest artifacts by filename. For each artifact, feed its UTF-8 filename, one NUL byte, and the 64 lowercase ASCII characters of its SHA-256 into a single SHA-256 hash. The lowercase hex result is `<digest>`. Install changed files under their new digest; never overwrite an older digest with different files. A new speech session reloads the packaged profile when its previous bundle directory has been removed.
 
 The daemon verifies packaged model artifacts against manifest SHA-256 values before exposing the system-backed profile. Incomplete or corrupted system model directories are ignored.
 
@@ -151,6 +155,7 @@ Important subdirectories:
 | Path | Owner | Description |
 |---|---|---|
 | `$XDG_DATA_HOME/aileron/models/` | daemon | Downloaded model artifacts |
+| `$XDG_DATA_HOME/aileron/voice-models/` | daemon | Downloaded bundles with named voices |
 | `$XDG_DATA_HOME/aileron/oci/` | daemon | OCI layouts, rendered rootfs trees, metadata, and generated bundles |
 | `$XDG_DATA_HOME/aileron/manifests/` | user/admin | Optional user-provided manifests |
 

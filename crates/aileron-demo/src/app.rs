@@ -160,6 +160,58 @@ fn create_public_session(
         .map(|(handle, _)| handle)
 }
 
+fn request_token(prefix: &str) -> String {
+    format!("{prefix}_{}", glib::uuid_string_random().replace('-', "_"))
+}
+
+struct PendingPortalRequest {
+    handle: OwnedObjectPath,
+    owner: zbus::names::UniqueName<'static>,
+    responses: zbus::MessageStream,
+}
+
+impl PendingPortalRequest {
+    async fn result(mut self) -> anyhow::Result<PortalOptions> {
+        use futures_lite::StreamExt;
+        while let Some(message) = self.responses.next().await {
+            let message = message?;
+            let header = message.header();
+            if header.sender() == Some(&self.owner) && header.path() == Some(&self.handle) {
+                return portal_response_results(&message);
+            }
+        }
+        anyhow::bail!("request closed without a Response signal")
+    }
+}
+
+fn start_portal_request<B: Serialize + zbus::DynamicType>(
+    conn: &zbus::Connection,
+    proxy: &BlockingProxy<'_>,
+    method: &str,
+    body: &B,
+) -> anyhow::Result<PendingPortalRequest> {
+    // Subscribe before the call: even a suffixed handle can complete before the method returns.
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(proxy.destination().clone())
+        .interface(REQUEST_IFACE)
+        .member("Response")
+        .build()?;
+    let responses = zbus::block_on(zbus::MessageStream::for_match_rule(rule, conn, None))?;
+    let reply = proxy.call_method(method, body)?;
+    let handle: OwnedObjectPath = reply.body().deserialize()?;
+    let owner = reply
+        .header()
+        .sender()
+        .ok_or_else(|| anyhow::anyhow!("portal reply has no sender"))?
+        .to_owned();
+    Ok(PendingPortalRequest {
+        handle,
+        owner,
+        responses,
+    })
+}
+
 fn create_public_session_on_connection(
     proxy: &BlockingProxy<'_>,
     conn: &zbus::Connection,
@@ -167,44 +219,34 @@ fn create_public_session_on_connection(
     instructions: &str,
     cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<(OwnedObjectPath, PortalOptions)> {
-    let token_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let handle_token = format!("create_{token_suffix}");
-    let session_handle_token = format!("session_{token_suffix}");
-    let request_path = portal_request_path(conn, &handle_token)?;
-    let request_proxy = BlockingProxy::new(conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-    let mut response_iter = request_proxy.receive_signal("Response")?;
     let mut options = empty_options();
     options.insert(
         "handle_token".to_string(),
-        string_option_value(&handle_token),
+        string_option_value(&request_token("create")),
     );
     options.insert(
         "session_handle_token".to_string(),
-        string_option_value(&session_handle_token),
+        string_option_value(&request_token("session")),
     );
 
-    let request_handle: OwnedObjectPath =
-        proxy.call("CreateSession", &("", use_case, instructions, options))?;
-    anyhow::ensure!(
-        request_handle.as_str() == request_path,
-        "CreateSession returned unexpected request handle: {request_handle}"
-    );
-    let message = match cancel {
-        Some(cancel) => match zbus::block_on(cancel.until_cancelled(response_iter.next_async())) {
-            Some(message) => message,
+    let pending = start_portal_request(
+        conn,
+        proxy,
+        "CreateSession",
+        &("", use_case, instructions, options),
+    )?;
+    let request_handle = pending.handle.clone();
+    let response = pending.result();
+    let mut results = match cancel {
+        Some(cancel) => match zbus::block_on(cancel.until_cancelled(response)) {
+            Some(result) => result?,
             None => {
                 let _ = close_public_request_on_connection(conn, &request_handle);
                 anyhow::bail!("session creation cancelled");
             }
         },
-        None => response_iter.next(),
+        None => zbus::block_on(response)?,
     };
-    let message =
-        message.ok_or_else(|| anyhow::anyhow!("request closed without a Response signal"))?;
-    let mut results = portal_response_results(&message)?;
     let session_handle = results
         .remove("session_handle")
         .ok_or_else(|| anyhow::anyhow!("CreateSession response omitted session_handle"))?;
@@ -1335,36 +1377,33 @@ fn summarize_streaming(
     });
 
     let mut options = generation_options(512, "", "");
-    let token = "summary";
-    let request_path = portal_request_path(&call_conn, token)?;
-    let request_proxy =
-        BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-    let mut response_iter = request_proxy.receive_signal("Response")?;
-    options.insert("handle_token".into(), string_option_value(token));
+    options.insert(
+        "handle_token".into(),
+        string_option_value(&request_token("summary")),
+    );
     tx.send(DemoEvent::Phase(DemoPhase::RequestingStream))?;
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
+    let stream_result = start_portal_request(
+        &call_conn,
+        &proxy,
         "StreamResponse",
         &(&session_handle, &input_json, Vec::<OwnedFd>::new(), options),
     );
-    let request_handle = match stream_result {
+    let pending = match stream_result {
         Ok(handle) => handle,
         Err(error) => {
             let _ = close_public_session_on_connection(&call_conn, &session_handle);
-            return Err(error.into());
+            return Err(error);
         }
     };
+    let request_handle = pending.handle.clone();
     let mut operation_guard = PortalOperationGuard {
         connection: call_conn.clone(),
         request: request_handle.clone(),
         session: session_handle.clone(),
         armed: true,
     };
-    anyhow::ensure!(
-        request_handle.as_str() == request_path,
-        "unexpected summary request handle: {request_handle}"
-    );
     std::thread::spawn(move || {
-        let result = wait_request_response_from_iter(&mut response_iter).map(|_| ());
+        let result = zbus::block_on(pending.result()).map(|_| ());
         let _ = stream_event_tx.send(Ok(TokenStreamEvent::RequestDone(result)));
     });
 
@@ -1573,27 +1612,20 @@ impl PhraseSynthesizer for PortalPhraseSynthesizer {
         let mut options = execution_options();
         options.insert("voice_id".into(), string_option_value(&self.voice_id));
         options.insert("language_hint".into(), string_option_value(""));
-        let token_suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let handle_token = format!("synthesize_{token_suffix}");
-        let request_path = portal_request_path(&call_conn, &handle_token)?;
-        let request_proxy =
-            BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-        let mut response_iter = request_proxy.receive_signal("Response")?;
-        options.insert("handle_token".into(), string_option_value(&handle_token));
-        let request_handle: OwnedObjectPath =
-            proxy.call("StreamSynthesize", &(&self.session_handle, phrase, options))?;
-        if request_handle.as_str() != request_path {
-            anyhow::bail!(
-                "StreamSynthesize returned unexpected request handle: {}",
-                request_handle.as_str()
-            );
-        }
+        options.insert(
+            "handle_token".into(),
+            string_option_value(&request_token("synthesize")),
+        );
+        let pending = start_portal_request(
+            &call_conn,
+            &proxy,
+            "StreamSynthesize",
+            &(&self.session_handle, phrase, options),
+        )?;
+        let request_handle = pending.handle.clone();
         *self.active_request.lock().unwrap() = Some(request_handle.clone());
         std::thread::spawn(move || {
-            let result = wait_request_response_from_iter(&mut response_iter).map(|_| ());
+            let result = zbus::block_on(pending.result()).map(|_| ());
             let _ = event_tx.send(Ok(AudioStreamEvent::RequestDone(result)));
         });
         let mut operation_guard = PortalOperationGuard {
@@ -3299,6 +3331,54 @@ fn media_file_from_bytes(bytes: &[u8]) -> anyhow::Result<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "requires a session bus"]
+    fn early_response_matches_the_handle_returned_by_the_portal() {
+        use super::{
+            BlockingProxy, PORTAL_PATH, PortalOptions, REQUEST_IFACE, start_portal_request,
+        };
+        use zbus::{Connection, OwnedObjectPath};
+        struct TestPortal;
+        #[zbus::interface(name = "org.aileron.TestPortal")]
+        impl TestPortal {
+            async fn create(&self, #[zbus(connection)] connection: &Connection) -> OwnedObjectPath {
+                let handle = "/org/freedesktop/portal/desktop/request/test/token_1";
+                connection
+                    .emit_signal(
+                        None::<&str>,
+                        handle,
+                        REQUEST_IFACE,
+                        "Response",
+                        &(0u32, PortalOptions::new()),
+                    )
+                    .await
+                    .unwrap();
+                handle.try_into().unwrap()
+            }
+        }
+        let service = zbus::block_on(
+            zbus::connection::Builder::session()
+                .serve_at(PORTAL_PATH, TestPortal)
+                .build(),
+        )
+        .unwrap();
+        let client = zbus::block_on(Connection::session()).unwrap();
+        let proxy = BlockingProxy::new(
+            &client,
+            service.unique_name().unwrap().as_str(),
+            PORTAL_PATH,
+            "org.aileron.TestPortal",
+        )
+        .unwrap();
+        let request = start_portal_request(&client, &proxy, "Create", &()).unwrap();
+        let results = zbus::block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), request.result()).await
+        })
+        .unwrap()
+        .unwrap();
+        assert!(results.is_empty());
+    }
+
     use super::{
         DemoMode, VisionDepthMapDbus, concise_error, format_depth, guided_chat_answer_draft,
         is_session_not_found_message, normalize_depth_for_display,

@@ -831,6 +831,16 @@ async fn create_session_record(
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
+    if use_case == "speech.synthesize"
+        && guard
+            .profiles
+            .refresh_removed_system_voice_bundle(&profile_id)
+            .map_err(|error| CreateSessionError::ModelUnavailable(error.to_string()))?
+    {
+        let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
+        *epoch = epoch.saturating_add(1);
+        state.set_profile_epoch(&profile_id, *epoch);
+    }
     let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!(
             "assigned profile {profile_id} is not installed"
