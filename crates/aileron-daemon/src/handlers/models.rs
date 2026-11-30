@@ -28,6 +28,9 @@ use aileron_varlink::aileron_Models::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod runtime_cleanup;
+use runtime_cleanup::remove_runtime_tree;
+
 fn io_err(_msg: impl std::fmt::Display) -> varlink::Error {
     varlink::Error::from(varlink::ErrorKind::Io(std::io::ErrorKind::Other))
 }
@@ -1408,7 +1411,9 @@ async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> any
 
 async fn remove_oci_runtime_rootfs(store: &Path, image_id: &str) -> anyhow::Result<()> {
     let path = store.join("rootfs").join(image_id);
-    tokio::fs::remove_dir_all(&path).await?;
+    tokio::task::spawn_blocking(move || remove_runtime_tree(&path))
+        .await
+        .context("runtime removal task failed")??;
     let _ = tokio::fs::remove_file(store.join("metadata").join(format!("{image_id}.json"))).await;
     Ok(())
 }
@@ -2287,8 +2292,27 @@ fn pull_runtime_image_blocking(
         Ok(())
     })();
 
-    let _ = std::fs::remove_dir_all(&oci_layout);
-    let _ = std::fs::remove_dir_all(&rootfs_tmp);
+    finish_runtime_pull_cleanup(result, &[&oci_layout, &rootfs_tmp])
+}
+
+fn finish_runtime_pull_cleanup(
+    mut result: anyhow::Result<()>,
+    paths: &[&Path],
+) -> anyhow::Result<()> {
+    // Try every staging directory, even if the pull or an earlier cleanup failed.
+    for path in paths {
+        if let Err(error) = remove_runtime_tree(path) {
+            let message = format!(
+                "failed to clean runtime directory {}: {error}",
+                path.display()
+            );
+            tracing::warn!("{message}");
+            result = match result {
+                Ok(()) => Err(anyhow::anyhow!(message)),
+                Err(original) => Err(original.context(message)),
+            };
+        }
+    }
     result
 }
 
@@ -2367,26 +2391,52 @@ fn replace_runtime_rootfs(
             rootfs_final.display()
         )
     }) {
-        rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old);
+        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
+            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
+        }
         return Err(error);
     }
 
     if let Err(error) = write_metadata() {
-        rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old);
+        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
+            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
+        }
         return Err(error);
     }
 
     if had_old {
-        let _ = std::fs::remove_dir_all(old_rootfs);
+        // Metadata is committed: a cleanup failure must not roll back the new image.
+        remove_runtime_tree(&old_rootfs).with_context(|| {
+            format!(
+                "runtime installed, but failed to remove previous image at {}",
+                old_rootfs.display()
+            )
+        })?;
     }
     Ok(())
 }
 
-fn rollback_runtime_rootfs(rootfs_final: &Path, old_rootfs: &Path, had_old: bool) {
-    let _ = std::fs::remove_dir_all(rootfs_final);
-    if had_old && old_rootfs.exists() {
-        let _ = std::fs::rename(old_rootfs, rootfs_final);
+fn rollback_runtime_rootfs(
+    rootfs_final: &Path,
+    old_rootfs: &Path,
+    had_old: bool,
+) -> anyhow::Result<()> {
+    remove_runtime_tree(rootfs_final).with_context(|| {
+        format!(
+            "failed to remove rejected runtime {}; previous image retained at {}",
+            rootfs_final.display(),
+            old_rootfs.display()
+        )
+    })?;
+    if had_old {
+        std::fs::rename(old_rootfs, rootfs_final).with_context(|| {
+            format!(
+                "failed to restore previous runtime from {}",
+                old_rootfs.display()
+            )
+        })?;
     }
+    Ok(())
 }
 
 enum RuntimePullProgress {
@@ -4536,6 +4586,152 @@ mod tests {
         render_oci_layout_dir(Path::new(&oci_layout), &rootfs).expect("render real OCI layout");
 
         let _ = std::fs::remove_dir_all(rootfs);
+    }
+
+    #[test]
+    fn runtime_staging_cleanup_reports_errors_and_attempts_remaining_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let invalid = fixture.path().join("not-a-directory");
+        let staging = fixture.path().join("staging");
+        std::fs::write(&invalid, "unexpected file").unwrap();
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("partial"), "partial download").unwrap();
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let error = finish_runtime_pull_cleanup(
+            Err(anyhow::anyhow!("pull cancelled")),
+            &[&invalid, &staging],
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("pull cancelled"));
+        assert!(message.contains("not-a-directory"));
+        assert!(!staging.exists());
+        assert!(finish_runtime_pull_cleanup(Ok(()), &[&invalid]).is_err());
+    }
+
+    #[test]
+    fn replace_runtime_rootfs_reports_cleanup_failure_after_commit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = tempfile::tempdir().unwrap();
+        let old = store.path().join("rootfs/runtime");
+        let tmp = store.path().join("tmp");
+        let new = tmp.join("new-rootfs");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("entrypoint"), "old").unwrap();
+        std::fs::write(new.join("entrypoint"), "new").unwrap();
+        let result = replace_runtime_rootfs(store.path(), "runtime", &new, || {
+            // Emulate a cleanup failure after the image and metadata are committed.
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
+            Ok(())
+        });
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("runtime installed"));
+        assert!(error.to_string().contains("old-rootfs-"));
+        assert_eq!(
+            std::fs::read_to_string(old.join("entrypoint")).unwrap(),
+            "new"
+        );
+    }
+
+    #[test]
+    fn replace_runtime_rootfs_reports_failed_rollback_and_preserves_backup() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = tempfile::tempdir().unwrap();
+        let rootfs = store.path().join("rootfs");
+        let old = rootfs.join("runtime");
+        let tmp = store.path().join("tmp");
+        let new = tmp.join("new-rootfs");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("entrypoint"), "old").unwrap();
+        std::fs::write(new.join("entrypoint"), "new").unwrap();
+        let result = replace_runtime_rootfs(store.path(), "runtime", &new, || {
+            std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o555))?;
+            anyhow::bail!("metadata failed")
+        });
+        std::fs::set_permissions(&rootfs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains("metadata failed"));
+        assert!(message.contains("rollback failed"));
+        let backup = std::fs::read_dir(&tmp)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(backup.join("entrypoint")).unwrap(),
+            "old"
+        );
+    }
+
+    #[test]
+    fn replace_runtime_rootfs_removes_read_only_old_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = tempfile::tempdir().unwrap();
+        let old = store.path().join("rootfs/runtime/usr/bin");
+        let new = store.path().join("tmp/new-rootfs");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(old.join("tool"), "old executable").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        replace_runtime_rootfs(store.path(), "runtime", &new, || Ok(())).unwrap();
+
+        let leftovers: Vec<_> = std::fs::read_dir(store.path().join("tmp"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        // Allow fixture cleanup even when the regression leaves a read-only image.
+        for path in &leftovers {
+            std::fs::set_permissions(path.join("usr/bin"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        assert!(
+            leftovers.is_empty(),
+            "obsolete runtime was not removed: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn replace_runtime_rootfs_rolls_back_read_only_new_image() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let store = tempfile::tempdir().unwrap();
+        let old = store.path().join("rootfs/runtime");
+        let new = store.path().join("tmp/new-rootfs");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(new.join("usr/bin")).unwrap();
+        std::fs::write(old.join("entrypoint"), "old").unwrap();
+        std::fs::write(new.join("usr/bin/tool"), "new").unwrap();
+        std::fs::set_permissions(new.join("usr/bin"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+
+        let error = replace_runtime_rootfs(store.path(), "runtime", &new, || {
+            anyhow::bail!("metadata failed")
+        })
+        .unwrap_err();
+        if old.join("usr/bin").exists() {
+            std::fs::set_permissions(old.join("usr/bin"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        assert!(format!("{error:#}").contains("metadata failed"));
+        assert_eq!(
+            std::fs::read_to_string(old.join("entrypoint")).unwrap(),
+            "old"
+        );
+        assert_eq!(
+            std::fs::read_dir(store.path().join("tmp")).unwrap().count(),
+            0
+        );
     }
 
     #[test]

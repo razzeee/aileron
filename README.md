@@ -716,6 +716,7 @@ Running the daemon as a user service means `crun` executes runtime bundles rootl
 | `$XDG_DATA_HOME/aileron/profiles/*.json` | Installed user profile records |
 | `$XDG_DATA_HOME/aileron/oci/rootfs/*` | Rendered runtime root filesystems |
 | `$XDG_DATA_HOME/aileron/oci/metadata/*.json` | Runtime image metadata used for listing and cleanup |
+| `$XDG_DATA_HOME/aileron/oci/tmp/old-rootfs-*` | Previous runtime image. Keep it if a runtime update fails to roll back. |
 | `$XDG_DATA_HOME/aileron/manifests/models/*.json` | User-installed model manifests |
 | `$XDG_DATA_HOME/aileron/manifests/runtimes/*.json` | User-installed runtime manifests |
 | `/etc/aileron/manifests/models/*.json` | Admin-provided model manifests |
