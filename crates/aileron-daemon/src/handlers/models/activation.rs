@@ -106,7 +106,24 @@ pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
             .or_else(|| name.strip_prefix("rootfs-"))
             .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
         {
-            remove_runtime_tree(&entry.path())?;
+            let path = entry.path();
+            if name.starts_with("oci-layout-") && path.join("copy.lock").try_exists()? {
+                let lease = fs::File::open(path.join("copy.lock"))?;
+                match lease.try_lock() {
+                    Ok(()) => {}
+                    Err(fs::TryLockError::WouldBlock) => {
+                        // This UUID belongs to an orphaned copy; no new pull reuses it.
+                        std::thread::Builder::new().spawn(move || {
+                            if let Err(error) = lease.lock().and_then(|()| remove_runtime_tree(&path)) {
+                                tracing::warn!(%error, path = %path.display(), "could not clean abandoned OCI layout");
+                            }
+                        })?;
+                        continue;
+                    }
+                    Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
+            }
+            remove_runtime_tree(&path)?;
         }
     }
     if let Err(error) = super::blob_cache::prune(store) {

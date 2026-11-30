@@ -93,7 +93,7 @@ use crate::profiles::RuntimeCandidate;
 
 const NVIDIA_LIBRARY_DIR: &str = "/usr/local/nvidia/lib64";
 #[cfg(test)]
-const ML_RUNTIME_ID: &str = crate::manifests::LLAMA_RUNTIME_ID;
+use crate::manifests::LLAMA_RUNTIME_ID;
 const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
 pub const MAX_SYNTHESIS_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_SYNTHESIS_VOICE_ID_BYTES: usize = 128;
@@ -3779,33 +3779,35 @@ mod tests {
             },
         ];
 
-        let attempts = runtime_spawn_attempts(ML_RUNTIME_ID, &candidates, &HashMap::new());
-        let attempt_summary = attempts
-            .iter()
-            .map(|attempt| {
-                (
-                    attempt.image_ref.as_str(),
-                    attempt
-                        .runtime_options
-                        .get("N_GPU_LAYERS")
-                        .map(String::as_str),
-                )
-            })
-            .collect::<Vec<_>>();
+        for runtime_id in [LLAMA_RUNTIME_ID, crate::manifests::COMBINED_RUNTIME_ID] {
+            let attempts = runtime_spawn_attempts(runtime_id, &candidates, &HashMap::new());
+            let attempt_summary = attempts
+                .iter()
+                .map(|attempt| {
+                    (
+                        attempt.image_ref.as_str(),
+                        attempt
+                            .runtime_options
+                            .get("N_GPU_LAYERS")
+                            .map(String::as_str),
+                    )
+                })
+                .collect::<Vec<_>>();
 
-        assert_eq!(
-            attempt_summary,
-            vec![
-                ("registry.example/ai/summarizer:cuda", None),
-                ("registry.example/ai/summarizer:cuda", Some("64")),
-                ("registry.example/ai/summarizer:cuda", Some("32")),
-                ("registry.example/ai/summarizer:cuda", Some("16")),
-                ("registry.example/ai/summarizer:cuda", Some("8")),
-                ("registry.example/ai/summarizer:cuda", Some("4")),
-                ("registry.example/ai/summarizer:cuda", Some("0")),
-                ("registry.example/ai/summarizer:cpu", None),
-            ]
-        );
+            assert_eq!(
+                attempt_summary,
+                vec![
+                    ("registry.example/ai/summarizer:cuda", None),
+                    ("registry.example/ai/summarizer:cuda", Some("64")),
+                    ("registry.example/ai/summarizer:cuda", Some("32")),
+                    ("registry.example/ai/summarizer:cuda", Some("16")),
+                    ("registry.example/ai/summarizer:cuda", Some("8")),
+                    ("registry.example/ai/summarizer:cuda", Some("4")),
+                    ("registry.example/ai/summarizer:cuda", Some("0")),
+                    ("registry.example/ai/summarizer:cpu", None),
+                ]
+            );
+        }
     }
 
     #[test]
@@ -3851,7 +3853,7 @@ mod tests {
         let mut runtime_options = HashMap::new();
         runtime_options.insert("N_GPU_LAYERS".to_string(), "12".to_string());
 
-        let attempts = runtime_spawn_attempts(ML_RUNTIME_ID, &candidates, &runtime_options);
+        let attempts = runtime_spawn_attempts(LLAMA_RUNTIME_ID, &candidates, &runtime_options);
 
         assert_eq!(attempts.len(), 2);
         assert!(attempts.iter().all(|attempt| {
@@ -3870,7 +3872,7 @@ mod tests {
             image_ref: "registry.example/ai/summarizer@sha256:abcdef".to_string(),
         }];
 
-        let attempts = runtime_spawn_attempts(ML_RUNTIME_ID, &candidates, &HashMap::new());
+        let attempts = runtime_spawn_attempts(LLAMA_RUNTIME_ID, &candidates, &HashMap::new());
 
         assert_eq!(attempts.len(), 7);
         assert_eq!(attempts[0].runtime_options.get("N_GPU_LAYERS"), None);
@@ -3910,7 +3912,7 @@ mod tests {
 
         let err = match pool.get_or_spawn_any(
             "profile",
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             &candidates,
             &artifact_path,
             &HashMap::new(),
@@ -3958,7 +3960,7 @@ mod tests {
 
         let err = match pool.get_or_spawn_any(
             "profile",
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             &candidates,
             &artifact_path,
             &HashMap::new(),
@@ -4495,7 +4497,7 @@ mod tests {
             runtime_metadata: None,
             image_identity: "test-image".to_owned(),
             variant,
-            runtime_id: ML_RUNTIME_ID.to_string(),
+            runtime_id: LLAMA_RUNTIME_ID.to_string(),
             profile_epoch: 0,
             image_ref: image_ref.to_string(),
             artifact_path: artifact_path.to_path_buf(),
@@ -4576,7 +4578,7 @@ for line in sys.stdin:
             pool.prepare_startup(
                 profile,
                 0,
-                ML_RUNTIME_ID,
+                LLAMA_RUNTIME_ID,
                 &[RuntimeCandidate {
                     variant: Variant::Cpu,
                     image_ref: "test-image".to_string(),
@@ -4852,7 +4854,7 @@ for line in sys.stdin:
             pool.prepare_startup(
                 "cold",
                 0,
-                ML_RUNTIME_ID,
+                LLAMA_RUNTIME_ID,
                 &[RuntimeCandidate {
                     variant: Variant::Cpu,
                     image_ref: "test-image".to_string(),
@@ -5208,7 +5210,7 @@ for line in sys.stdin:
             ("N_THREADS".into(), "2".into()),
         ]);
         let mut container = Container::spawn(
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             0,
             &RuntimeCandidate {
                 variant: Variant::Cpu,
@@ -5389,7 +5391,7 @@ for line in sys.stdin:
         let artifact_path = PathBuf::from(std::env::var("AILERON_LLAMA_SERVER_MODEL_DIR").unwrap());
         let store = PathBuf::from(std::env::var("AILERON_OCI_STORE").unwrap());
         let mut container = Container::spawn(
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             0,
             &RuntimeCandidate {
                 variant: Variant::Cpu,
@@ -5450,7 +5452,7 @@ for line in sys.stdin:
         };
 
         let mut container = Container::spawn(
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             0,
             &candidate,
             &artifact_path,
@@ -5604,7 +5606,7 @@ for line in sys.stdin:
 
         let mut checks = 0;
         let cancelled = Container::spawn(
-            ML_RUNTIME_ID,
+            LLAMA_RUNTIME_ID,
             0,
             &candidate,
             &artifact_path,

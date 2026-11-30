@@ -2415,7 +2415,6 @@ fn pull_runtime_image_blocking(
             },
             inspected.as_ref().map(|(_, manifest)| manifest),
             cancel_check,
-            &pull_lock,
         )?;
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let manifest = read_selected_manifest(&oci_layout)?;
@@ -2571,7 +2570,6 @@ fn copy_image_to_oci_layout(
     mut on_progress: impl FnMut(RuntimePullProgress),
     manifest: Option<&OciManifest>,
     cancel_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-    pull_lock: &std::fs::File,
 ) -> anyhow::Result<()> {
     let source = if image_ref.contains("://") {
         image_ref.to_string()
@@ -2580,10 +2578,17 @@ fn copy_image_to_oci_layout(
     };
     let destination = format!("oci:{}:image", oci_layout.display());
     let cached = sample_runtime_blob_bytes(oci_layout, manifest)?;
-    // Skopeo needs no input. Let its stdin hold the shared staging lock so
-    // restart cleanup also waits for a copy whose daemon was terminated.
+    std::fs::create_dir_all(oci_layout)?;
+    let lease = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(oci_layout.join("copy.lock"))?;
+    lease.lock_shared()?;
+    // Keep this private layout alive if Skopeo outlives the daemon. Other images
+    // can be recovered and served without waiting for its registry connection.
     let mut child = std::process::Command::new("skopeo")
-        .stdin(Stdio::from(pull_lock.try_clone()?))
+        .stdin(Stdio::from(lease))
         .args([
             "copy",
             "--override-os",
@@ -4895,8 +4900,6 @@ mod tests {
     #[ignore = "requires skopeo and public registry access; writes only to a temporary directory"]
     fn runtime_real_copy_progress_and_cancellation() {
         let temp = tempfile::tempdir().unwrap();
-        let lock = activation::pull_lock(temp.path()).unwrap();
-        lock.lock_shared().unwrap();
         let (reference, manifest) =
             remote_runtime_manifest("docker.io/library/alpine:latest").unwrap();
         let total = runtime_blob_total(&manifest).unwrap();
@@ -4917,7 +4920,6 @@ mod tests {
             },
             Some(&manifest),
             None,
-            &lock,
         )
         .unwrap();
         assert_eq!(previous, total);
@@ -4932,7 +4934,6 @@ mod tests {
             |event| assert!(!matches!(event, RuntimePullProgress::Status(_))),
             Some(&manifest),
             Some(cancel),
-            &lock,
         );
         assert!(result.unwrap_err().to_string().contains("cancelled"));
         assert!(sample_runtime_blob_bytes(&cancel_layout, None).unwrap() > 0);
@@ -4954,7 +4955,6 @@ mod tests {
                 },
                 Some(&manifest),
                 cancel,
-                &lock,
             );
             assert!(result.is_err());
             assert!(!finalized);

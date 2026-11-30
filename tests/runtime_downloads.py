@@ -354,7 +354,7 @@ exec "$REAL_SKOPEO" "$@"
             process.kill()
             process.wait(timeout=10)
             # Only the orphaned copy still holds the shared lock.
-            with (store / "pull.lock").open() as lock:
+            with (abandoned / "copy.lock").open() as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -362,7 +362,16 @@ exec "$REAL_SKOPEO" "$@"
                 else:
                     raise AssertionError("copy lost its staging lock")
             process = subprocess.Popen([daemon], env=env, cwd=root)
-            wait_for(lambda: not endpoint.exists())
+
+            def serving_profiles():
+                try:
+                    return any(
+                        p["profile_id"] == legacy_id for p in call("List")["profiles"]
+                    )
+                except (FileNotFoundError, ConnectionRefusedError):
+                    return False
+
+            wait_for(serving_profiles)
             assert staged_blob.samefile(cached_engine)
         finally:
             pause.unlink(missing_ok=True)
