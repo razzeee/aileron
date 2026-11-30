@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use aileron_runtime::{Request, send, send_unsupported, serve_requests, terminal_error};
+use aileron_runtime::{Request, send, serve_requests, terminal_error};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -37,7 +37,11 @@ fn main() -> Result<()> {
 
 fn synthesize(synth: &Synth, req: Request) -> Result<()> {
     if req.request_type != "synthesize" {
-        return send_unsupported(&req, true);
+        return send(terminal_error(
+            &req.id,
+            "unsupported_request",
+            "This runtime only supports synthesis",
+        ));
     }
     let text = req.text.as_deref().unwrap_or_default();
     if text.trim().is_empty() || text.contains('\0') || text.len() > 16 * 1024 {
@@ -115,6 +119,15 @@ fn stream_audio(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn unsupported_sample_rate_emits_no_audio() {
+        let error = stream_audio("phrase", 16_000, [Ok(vec![0.0])], |_| {
+            panic!("unexpected audio")
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("24 kHz"));
+    }
 
     #[test]
     fn emits_pcm_before_asking_for_more_samples() {

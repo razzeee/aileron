@@ -2789,6 +2789,17 @@ fn profile_runtime_options(
 ) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
     if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
+        // xn and Rayon both size their pools from this setting. Leave room
+        // for the decoder and other threads under the container's PID limit.
+        let max_threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        let threads = runtime_options
+            .get("RAYON_NUM_THREADS")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(max_threads)
+            .clamp(1, max_threads);
+        runtime_options.insert("RAYON_NUM_THREADS".into(), threads.to_string());
         let voice_ids: Vec<_> = profile
             .artifact_hashes
             .iter()
@@ -3373,6 +3384,18 @@ mod tests {
     fn vision_ocr_allows_empty_output() {
         assert!(vision_text_allows_empty_output("vision.ocr"));
         assert!(!vision_text_allows_empty_output("vision.describe"));
+    }
+
+    #[test]
+    fn phonon_worker_pools_stay_within_the_container_task_limit() {
+        let mut profile = test_vision_profile("phonon", "phonon");
+        profile.runtime_id = crate::manifests::PHONON_RUNTIME_ID.into();
+        profile
+            .runtime_options
+            .insert("RAYON_NUM_THREADS".into(), "256".into());
+        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let threads: usize = options["RAYON_NUM_THREADS"].parse().unwrap();
+        assert!((1..=8).contains(&threads));
     }
 
     #[test]
