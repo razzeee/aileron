@@ -130,6 +130,8 @@ pub struct RuntimeManifestInfo {
 #[derive(Debug, Clone)]
 pub struct CatalogProfileInfo {
     pub profile_id: String,
+    pub gguf: Option<GgufDownload>,
+    pub runtime_images: Vec<RuntimeImage>,
     pub model_id: String,
     pub llmfit_model_id: String,
     pub runtime_id: String,
@@ -139,6 +141,48 @@ pub struct CatalogProfileInfo {
     pub min_ram_gb: f64,
     pub use_cases: Vec<String>,
     pub specializations: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GgufDownload {
+    pub quant: Option<String>,
+    pub bytes: Option<u64>,
+}
+
+impl GgufDownload {
+    pub(crate) fn from_artifacts(artifacts: &[ManifestArtifact]) -> Option<Self> {
+        let model = artifacts.iter().find(|a| a.role == "model")?;
+        let url = reqwest::Url::parse(&model.url).ok()?;
+        let filename = url.path_segments()?.next_back()?;
+        if !filename.to_ascii_lowercase().ends_with(".gguf") && !model.filename.ends_with(".gguf") {
+            return None;
+        }
+        let quant = gguf_quantization(filename).or_else(|| gguf_quantization(&model.filename));
+        let bytes = artifacts.iter().try_fold(0u64, |sum, artifact| {
+            (artifact.size_bytes > 0)
+                .then(|| sum.checked_add(artifact.size_bytes))
+                .flatten()
+        });
+        Some(Self { quant, bytes })
+    }
+}
+
+pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
+    let filename = filename.rsplit('/').next()?.to_ascii_uppercase();
+    let stem = filename.strip_suffix(".GGUF")?;
+    let mut fields = stem.rsplit(['-', '.']).peekable();
+    while let Some(field) = fields.next() {
+        if llmfit_core::models::quant_is_recognized(field)
+            || llmfit_core::models::is_gguf_quant_label(field.trim_start_matches('I'))
+        {
+            return Some(if fields.peek() == Some(&"UD") {
+                format!("UD-{field}")
+            } else {
+                field.to_string()
+            });
+        }
+    }
+    None
 }
 
 impl RuntimeManifestStore {
@@ -217,6 +261,20 @@ impl RuntimeManifestStore {
             }
         }
         candidates
+    }
+
+    pub(crate) fn candidates_for_profile(
+        &self,
+        runtime_id: &str,
+        images: &[RuntimeImage],
+        detected: Variant,
+    ) -> Vec<RuntimeCandidate> {
+        let candidates = self.resolve_runtime_candidates(runtime_id, detected);
+        if candidates.is_empty() {
+            crate::profiles::runtime_candidates(images, detected)
+        } else {
+            candidates
+        }
     }
 
     pub fn images_for(&self, runtime_id: &str) -> Vec<RuntimeImage> {
@@ -382,6 +440,8 @@ pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
                 seen_llmfit_model_ids.insert(manifest.llmfit_model_id.clone());
             }
             profiles.push(CatalogProfileInfo {
+                gguf: GgufDownload::from_artifacts(&manifest.artifacts),
+                runtime_images: manifest.runtime_images,
                 profile_id: manifest.profile_id,
                 model_id: manifest.model_id,
                 llmfit_model_id: manifest.llmfit_model_id,
@@ -474,6 +534,11 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
     let profile_id = generated_llmfit_profile_id(model)?;
     let disk_size_gb = model.estimate_disk_gb(&model.quantization);
     Some(CatalogProfileInfo {
+        gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
+            quant: Some(model.quantization.clone()),
+            bytes: None,
+        }),
+        runtime_images: Vec::new(),
         profile_id: profile_id.clone(),
         model_id: profile_id,
         llmfit_model_id: model.name.clone(),

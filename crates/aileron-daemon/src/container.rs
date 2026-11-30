@@ -1867,6 +1867,17 @@ pub fn runtime_rootfs_path(user_store: &Path, image_ref: &str) -> Option<PathBuf
     runtime_rootfs_path_in_stores(user_store, &default_system_oci_store(), image_ref)
 }
 
+pub(crate) fn installed_runtime_variant(
+    candidates: &[RuntimeCandidate],
+    config: &crate::Config,
+) -> Option<Variant> {
+    let store = config.oci_store.clone().unwrap_or_else(default_oci_store);
+    candidates
+        .iter()
+        .find(|candidate| runtime_rootfs_path(&store, &candidate.image_ref).is_some())
+        .map(|candidate| candidate.variant)
+}
+
 pub fn runtime_rootfs_path_in_stores(
     user_store: &Path,
     system_store: &Path,
@@ -2348,7 +2359,7 @@ fn parse_ldconfig_cache(output: &str) -> HashMap<String, PathBuf> {
     libraries
 }
 
-fn parse_memory_limit(limit: &str) -> Result<i64> {
+pub(crate) fn parse_memory_limit(limit: &str) -> Result<i64> {
     let limit = limit.trim();
     let split = limit
         .find(|ch: char| !ch.is_ascii_digit())

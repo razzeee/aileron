@@ -2677,7 +2677,10 @@ fn profile_runtime(
         ));
     }
     validate_runtime_profile_compatibility(use_case, profile)?;
-    let runtime_options = profile_runtime_options(profile, use_case);
+    let variant = crate::container::installed_runtime_variant(&candidates, &guard.config)
+        .unwrap_or(candidates[0].variant);
+    let runtime_options =
+        profile_runtime_options(profile, use_case, variant, &guard.config.container_memory);
     Ok((
         profile.profile_id.clone(),
         guard
@@ -2790,6 +2793,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 fn profile_runtime_options(
     profile: &crate::profiles::Profile,
     use_case: &str,
+    variant: crate::hardware::Variant,
+    memory_limit: &str,
 ) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
     if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
@@ -2841,7 +2846,9 @@ fn profile_runtime_options(
     crate::llmfit_metadata::apply_llama_runtime_options(
         &profile_llmfit_model_id(profile),
         &mut runtime_options,
-        &crate::llmfit_metadata::detect_system(),
+        &crate::llmfit_metadata::detect_system(memory_limit),
+        variant,
+        profile.gguf_bytes(),
     );
     runtime_options
 }
@@ -3428,7 +3435,12 @@ mod tests {
             source: "test".to_string(),
         };
 
-        let runtime_options = profile_runtime_options(&profile, "vision.segment");
+        let runtime_options = profile_runtime_options(
+            &profile,
+            "vision.segment",
+            crate::hardware::Variant::Cpu,
+            "8g",
+        );
 
         assert!(!runtime_options.contains_key("N_CTX"));
         assert!(!runtime_options.contains_key("N_GPU_LAYERS"));
@@ -3445,12 +3457,25 @@ mod tests {
         let marker = "AILERON_TEXT_GENERATION_ONLY";
         profile.use_cases = vec!["language.summarize".into(), "language.translate".into()];
         assert_eq!(
-            profile_runtime_options(&profile, "language.summarize")
-                .get(marker)
-                .map(String::as_str),
+            profile_runtime_options(
+                &profile,
+                "language.summarize",
+                crate::hardware::Variant::Cpu,
+                "8g"
+            )
+            .get(marker)
+            .map(String::as_str),
             Some("1")
         );
-        assert!(!profile_runtime_options(&profile, "language.embed").contains_key(marker));
+        assert!(
+            !profile_runtime_options(
+                &profile,
+                "language.embed",
+                crate::hardware::Variant::Cpu,
+                "8g"
+            )
+            .contains_key(marker)
+        );
         profile.runtime_options.insert(marker.into(), "1".into());
         for other in [
             "language.embed",
@@ -3459,11 +3484,27 @@ mod tests {
             "unknown",
         ] {
             profile.use_cases.push(other.into());
-            assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+            assert!(
+                !profile_runtime_options(
+                    &profile,
+                    "language.summarize",
+                    crate::hardware::Variant::Cpu,
+                    "8g"
+                )
+                .contains_key(marker)
+            );
             profile.use_cases.pop();
         }
         profile.use_cases.clear();
-        assert!(!profile_runtime_options(&profile, "language.summarize").contains_key(marker));
+        assert!(
+            !profile_runtime_options(
+                &profile,
+                "language.summarize",
+                crate::hardware::Variant::Cpu,
+                "8g"
+            )
+            .contains_key(marker)
+        );
     }
 
     #[test]
@@ -3489,7 +3530,12 @@ mod tests {
         ] {
             for request in 1..=6 {
                 let start = std::time::Instant::now();
-                std::hint::black_box(profile_runtime_options(&profile, "language.summarize"));
+                std::hint::black_box(profile_runtime_options(
+                    &profile,
+                    "language.summarize",
+                    crate::hardware::Variant::Cpu,
+                    "8g",
+                ));
                 println!(
                     "{case} request={request} sizing_ns={}",
                     start.elapsed().as_nanos()

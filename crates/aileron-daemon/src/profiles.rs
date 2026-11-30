@@ -141,6 +141,33 @@ impl ProfileStore {
 }
 
 impl Profile {
+    pub fn gguf_bytes(&self) -> Option<u64> {
+        if self.artifact_hashes.is_empty() {
+            let model = self.artifact_path.join("model.gguf").metadata().ok()?.len();
+            let projector = match self.artifact_path.join("mmproj.gguf").metadata() {
+                Ok(file) => file.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(_) => return None,
+            };
+            return model.checked_add(projector);
+        }
+        if !self.artifact_hashes.iter().any(|artifact| {
+            (artifact.role == "model" || artifact.role.is_empty())
+                && artifact.filename.to_ascii_lowercase().ends_with(".gguf")
+        }) {
+            return None;
+        }
+        self.artifact_hashes.iter().try_fold(0u64, |sum, artifact| {
+            sum.checked_add(
+                self.artifact_path
+                    .join(&artifact.filename)
+                    .metadata()
+                    .ok()?
+                    .len(),
+            )
+        })
+    }
+
     pub fn supports_use_case(&self, use_case: &str) -> bool {
         self.use_cases.iter().any(|supported| supported == use_case)
     }
@@ -186,25 +213,31 @@ impl Profile {
     }
 
     pub fn runtime_candidates(&self, detected: Variant) -> Vec<RuntimeCandidate> {
-        let mut candidates = Vec::new();
-        for variant_tag in detected.fallback_tags() {
-            let Some(variant) = Variant::from_tag(variant_tag) else {
-                continue;
-            };
-            if let Some(image_ref) = self
-                .runtime_images
-                .iter()
-                .find(|img| img.variant == *variant_tag)
-                .map(|img| img.image_ref.clone())
-                && !candidates.iter().any(|candidate: &RuntimeCandidate| {
-                    candidate.variant == variant && candidate.image_ref == image_ref
-                })
-            {
-                candidates.push(RuntimeCandidate { variant, image_ref });
-            }
-        }
-        candidates
+        runtime_candidates(&self.runtime_images, detected)
     }
+}
+
+pub(crate) fn runtime_candidates(
+    images: &[RuntimeImage],
+    detected: Variant,
+) -> Vec<RuntimeCandidate> {
+    let mut candidates = Vec::new();
+    for variant_tag in detected.fallback_tags() {
+        let Some(variant) = Variant::from_tag(variant_tag) else {
+            continue;
+        };
+        if let Some(image_ref) = images
+            .iter()
+            .find(|img| img.variant == *variant_tag)
+            .map(|img| img.image_ref.clone())
+            && !candidates.iter().any(|candidate: &RuntimeCandidate| {
+                candidate.variant == variant && candidate.image_ref == image_ref
+            })
+        {
+            candidates.push(RuntimeCandidate { variant, image_ref });
+        }
+    }
+    candidates
 }
 
 pub fn data_dir() -> PathBuf {
