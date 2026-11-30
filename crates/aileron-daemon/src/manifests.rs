@@ -92,7 +92,35 @@ struct RawModelManifest {
     artifacts: Vec<ManifestArtifact>,
 }
 
+pub(crate) fn hex_digest(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 impl ModelManifest {
+    pub fn artifact_dir(&self) -> PathBuf {
+        if self.voices.is_empty() {
+            return crate::profiles::model_dir(&self.model_id);
+        }
+        // Persist the bundle path and its speaker list in the same profile write.
+        // A reinstall must never replace the files behind a previous selection.
+        use sha2::{Digest, Sha256};
+        let mut files: Vec<_> = self
+            .artifacts
+            .iter()
+            .map(|file| (&file.filename, file.sha256.to_ascii_lowercase()))
+            .collect();
+        files.sort_unstable();
+        let mut hash = Sha256::new();
+        for (filename, sha256) in files {
+            hash.update(filename.as_bytes());
+            hash.update([0]);
+            hash.update(sha256.as_bytes());
+        }
+        crate::profiles::data_dir()
+            .join("voice-models")
+            .join(hex_digest(&hash.finalize()))
+    }
+
     pub fn into_profile(self, artifact_path: PathBuf) -> crate::profiles::Profile {
         crate::profiles::Profile {
             profile_id: self.profile_id,
@@ -1015,6 +1043,31 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn voice_bundle_path_depends_on_files_instead_of_model_id_or_manifest_order() {
+        let mut manifest = parse_model_manifest_json(&serde_json::json!({
+            "profile_id": "speakers",
+            "runtime_id": "speech-runtime",
+            "use_cases": ["speech.synthesize"],
+            "artifacts": [
+                {"role":"model","filename":"model.bin","url":"https://example.org/model.bin","sha256":"1".repeat(64)},
+                {"role":"voices","filename":"voices.bin","url":"https://example.org/voices.bin","sha256":"2".repeat(64)}
+            ],
+            "voices":[{"id":"one","name":"One"}]
+        }).to_string()).unwrap();
+        let original = manifest.artifact_dir();
+        manifest.model_id = "different/model".into();
+        manifest.artifacts.reverse();
+        assert_eq!(manifest.artifact_dir(), original);
+        manifest.artifacts[0].sha256 = "3".repeat(64);
+        assert_ne!(manifest.artifact_dir(), original);
+        manifest.voices.clear();
+        assert_eq!(
+            manifest.artifact_dir(),
+            crate::profiles::model_dir(&manifest.model_id)
+        );
+    }
 
     #[test]
     fn synthesis_voices_survive_install_and_reload() {

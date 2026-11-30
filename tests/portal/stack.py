@@ -6,7 +6,7 @@ Run after cargo build -p aileron-daemon -p aileron-runtime.
 
 import argparse
 import array
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -66,7 +66,29 @@ def find_stub(daemon_pid, executable):
     raise AssertionError("cannot locate the harness-owned OCI stub")
 
 
-def check_synthesis_voices(env, bus, app_id, management, create_session):
+@contextmanager
+def stub_weights():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            weights = {"/first": b"stub", "/other": b"other"}
+            if self.path not in weights:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(weights[self.path])
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_synthesis_voices(env, bus, app_id, management, create_session, weight_url):
     import tests.xdp_utils as xdp
 
     task = "speech.synthesize"
@@ -74,16 +96,13 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
     model_id = "stub-speaker-family/model"
     profile_id = "stub-speakers"
     data_dir = Path(env["AILERON_DATA_HOME"]) / "aileron"
-    artifact_dir = data_dir / "models" / model_id
-    artifact_dir.mkdir(parents=True)
-    (artifact_dir / "model.bin").write_bytes(b"stub")
     manifest = dict(
         profile_id=profile_id,
         model_id=model_id,
         runtime_id="stub",
         runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
         use_cases=[task],
-        artifacts=[dict(filename="model.bin", url="https://example.invalid/model.bin",
+        artifacts=[dict(filename="model.bin", url=f"{weight_url}/first",
                         sha256=hashlib.sha256(b"stub").hexdigest())],
     )
     catalog = Path(env["AILERON_MANIFEST_DIRS"]) / "models"
@@ -116,39 +135,27 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
     manifest["voices"] = [dict(id="other", name="Other")]
     manifest["use_cases"].append("language.translate")
 
-    class WeightHandler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"other")
-
     assignments = data_dir / "assignments.json"
     old_assignments = json.loads(assignments.read_text())
     installed = data_dir / "profiles" / f"{profile_id}.json"
-    with HTTPServer(("127.0.0.1", 0), WeightHandler) as server:
-        thread = Thread(target=server.serve_forever)
-        thread.start()
+    artifact_dir = Path(json.loads(installed.read_text())["artifact_path"])
+    manifest["artifacts"][0]["url"] = f"{weight_url}/other"
+    (catalog / f"{profile_id}.json").write_text(json.dumps(manifest))
+    for path, reason in [(assignments, "automatic use-case assignments"), (installed, "write profile")]:
+        saved = path.with_suffix(".saved")
+        path.rename(saved)
+        path.mkdir()
         try:
-            manifest["artifacts"][0]["url"] = f"http://127.0.0.1:{server.server_port}/model.bin"
-            (catalog / f"{profile_id}.json").write_text(json.dumps(manifest))
-            for path, reason in [(assignments, "automatic use-case assignments"), (installed, "write profile")]:
-                saved = path.with_suffix(".saved")
-                path.rename(saved)
-                path.mkdir()
-                try:
-                    error = management("aileron.Models.InstallManifest", profile_id=profile_id,
-                                       expected_error="aileron.Models.InstallFailed")
-                    assert reason in error["reason"], error
-                finally:
-                    path.rmdir()
-                    saved.rename(path)
-                assert json.loads(assignments.read_text()) == old_assignments
-                assert (artifact_dir / "model.bin").read_bytes() == b"stub"
-                synthesize(sessions[0], "first", False)
-                synthesize(sessions[1], "replacement", True)
+            error = management("aileron.Models.InstallManifest", profile_id=profile_id,
+                               expected_error="aileron.Models.InstallFailed")
+            assert reason in error["reason"], error
         finally:
-            server.shutdown()
-            thread.join()
+            path.rmdir()
+            saved.rename(path)
+        assert json.loads(assignments.read_text()) == old_assignments
+        assert (artifact_dir / "model.bin").read_bytes() == b"stub"
+        synthesize(sessions[0], "first", False)
+        synthesize(sessions[1], "replacement", True)
     for session in sessions:
         session.close(wait_for_impl=False)
 
@@ -156,9 +163,10 @@ def check_synthesis_voices(env, bus, app_id, management, create_session):
     for target in [model_id, "stub-speaker-family", f"{model_id}/child"]:
         manifest["model_id"] = target
         (catalog / "other-speakers.json").write_text(json.dumps(manifest))
-        error = management("aileron.Models.InstallManifest", profile_id="other-speakers",
-                           expected_error="aileron.Models.InstallFailed")
-        assert "different model_id" in error["reason"], error
+        management("aileron.Models.InstallManifest", profile_id="other-speakers")
+        other = json.loads((installed.parent / "other-speakers.json").read_text())
+        assert (Path(other["artifact_path"]) / "model.bin").read_bytes() == b"other"
+        assert (artifact_dir / "model.bin").read_bytes() == b"stub"
     print("PASS: named voices follow the installed profile; the default survives reinstallation")
 
 
@@ -302,7 +310,8 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         (data / "assignments.json").write_text(
-            json.dumps(dict.fromkeys(profile["use_cases"], "ci-stub"))
+            json.dumps({**dict.fromkeys(profile["use_cases"], "ci-stub"),
+                        "speech.synthesize": "interrupted-install"})
         )
         (data / "permissions.json").write_text(
             json.dumps(
@@ -719,7 +728,8 @@ def main():
                 "PASS: persisted revocation invalidates existing sessions; "
                 "regrant permits new sessions but does not revive old handles"
             )
-            check_synthesis_voices(env, bus, app_id, management, create_session)
+            with stub_weights() as weight_url:
+                check_synthesis_voices(env, bus, app_id, management, create_session, weight_url)
             response = create_session(bus, "shutdown")
             assert response.response == 0
             frontend.send_signal(signal.SIGHUP)

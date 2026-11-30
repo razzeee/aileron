@@ -147,21 +147,17 @@ impl Profile {
         self.use_cases.iter().any(|supported| supported == use_case)
     }
 
-    pub fn has_artifacts(&self, artifacts: &[crate::manifests::ManifestArtifact]) -> bool {
-        self.artifact_hashes.len() == artifacts.len()
-            && artifacts.iter().all(|declared| {
+    fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
+        // Apply catalog corrections to older installs of the same runtime and artifacts.
+        if self.runtime_id == manifest.runtime_id
+            && !manifest.artifacts.is_empty()
+            && self.artifact_hashes.len() == manifest.artifacts.len()
+            && manifest.artifacts.iter().all(|declared| {
                 self.artifact_hashes.iter().any(|installed| {
                     installed.filename == declared.filename
                         && installed.sha256.eq_ignore_ascii_case(&declared.sha256)
                 })
             })
-    }
-
-    fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
-        // Apply catalog corrections to older installs of the same runtime and artifacts.
-        if self.runtime_id == manifest.runtime_id
-            && !manifest.artifacts.is_empty()
-            && self.has_artifacts(&manifest.artifacts)
             && !manifest
                 .use_cases
                 .iter()

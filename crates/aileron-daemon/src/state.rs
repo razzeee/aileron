@@ -151,8 +151,12 @@ pub struct SharedState(
 impl SharedState {
     pub async fn load(config: Config) -> anyhow::Result<Self> {
         let permissions = PermissionStore::load()?;
-        let assignments = Assignments::load()?;
+        let mut assignments = Assignments::load()?;
         let profiles = ProfileStore::load()?;
+        // An automatic assignment may have reached disk just before an interrupted install.
+        assignments
+            .0
+            .retain(|task, id| profiles.get(id).is_some_and(|p| p.supports_use_case(task)));
         let runtimes = RuntimeManifestStore::load()?;
         let mut containers = ContainerPool::new();
         containers.idle_timeout_secs = config.idle_timeout_secs;
