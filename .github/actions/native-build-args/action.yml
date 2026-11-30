@@ -1,0 +1,23 @@
+name: Read native engine build arguments
+description: Select the pinned builder, runtime base and packages for one backend.
+inputs:
+  variant:
+    description: Native engine backend
+    required: true
+outputs:
+  args:
+    description: Build arguments, one per line
+    value: ${{ steps.read.outputs.args }}
+runs:
+  using: composite
+  steps:
+    - id: read
+      shell: bash
+      env:
+        VARIANT: ${{ inputs.variant }}
+      run: |
+        {
+          echo 'args<<EOF'
+          jq -er --arg variant "$VARIANT" '.[$variant][]' runtimes/llm-vision-whisper/build-args.json
+          echo EOF
+        } >> "$GITHUB_OUTPUT"

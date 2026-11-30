@@ -222,14 +222,9 @@ jobs:
 
       - name: Read native engine build arguments
         id: native
-        env:
-          VARIANT: ${{ matrix.variant }}
-        run: |
-          {
-            echo 'args<<EOF'
-            jq -er --arg variant "$VARIANT" '.[$variant][]' runtimes/llm-vision-whisper/build-args.json
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/native-build-args
+        with:
+          variant: ${{ matrix.variant }}
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 

@@ -1,5 +1,6 @@
 """Check layer downloads through the daemon, Skopeo and a local OCI registry."""
 
+import fcntl
 import gzip
 import hashlib
 import io
@@ -13,7 +14,6 @@ import tarfile
 import tempfile
 import threading
 import time
-import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -219,8 +219,15 @@ def check(root, registry, daemon):
     bin_dir.mkdir()
     skopeo = bin_dir / "skopeo"
     skopeo.write_text(
-        '#!/bin/sh\nif [ "$1" = inspect ] && [ -f "$HOME/skip-inspect" ]; then exit 1; fi\n'
-        'exec "$REAL_SKOPEO" "$@"\n'
+        """#!/bin/sh
+if [ "$1" = inspect ] && [ -f "$HOME/skip-inspect" ]; then exit 1; fi
+if [ "$1" = copy ] && [ -f "$HOME/pause-copy" ]; then
+    touch "$HOME/copy-paused"
+    while [ -f "$HOME/pause-copy" ]; do sleep 0.05; done
+    exit 0
+fi
+exec "$REAL_SKOPEO" "$@"
+"""
     )
     skopeo.chmod(0o755)
     env = dict(
@@ -336,13 +343,29 @@ def check(root, registry, daemon):
             )
         )
         assert entry.read_bytes() == version
-        process.terminate()
-        process.wait(timeout=10)
-        abandoned = store / "tmp" / f"oci-layout-{uuid.uuid4()}"
-        staged_blobs = abandoned / "blobs/sha256"
-        staged_blobs.mkdir(parents=True)
-        (staged_blobs / cached_engine.name).hardlink_to(cached_engine)
-        process = subprocess.Popen([daemon], env=env, cwd=root)
+        pause = root / "pause-copy"
+        pause.touch()
+        try:
+            call("UpdateRuntimeImage", image_ref=image_ref)
+            wait_for((root / "copy-paused").exists)
+            (abandoned,) = (store / "tmp").glob("oci-layout-*")
+            staged_blob = abandoned / "blobs/sha256" / cached_engine.name
+            assert staged_blob.samefile(cached_engine)
+            process.kill()
+            process.wait(timeout=10)
+            # Only the orphaned copy still holds the shared lock.
+            with (store / "pull.lock").open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("copy lost its staging lock")
+            process = subprocess.Popen([daemon], env=env, cwd=root)
+            wait_for(lambda: not endpoint.exists())
+            assert staged_blob.samefile(cached_engine)
+        finally:
+            pause.unlink(missing_ok=True)
         wait_for(lambda: not abandoned.exists() and endpoint.exists())
         call("DeleteProfile", profile_id=legacy_id, force=True)
         for repo in ["llama-cpp", "whisper-cpp"]:

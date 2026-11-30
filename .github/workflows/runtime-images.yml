@@ -7,6 +7,7 @@ on:
       - ".github/workflows/runtime-images.yml"
       - ".github/workflows/publish-tts.yml"
       - ".github/actions/runtime-base/**"
+      - ".github/actions/native-build-args/**"
       - "runtimes/torch-cpu/**"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -40,14 +41,9 @@ jobs:
 
       - name: Read native engine build arguments
         id: native
-        env:
-          VARIANT: ${{ matrix.variant }}
-        run: |
-          {
-            echo 'args<<EOF'
-            jq -er --arg variant "$VARIANT" '.[$variant][]' runtimes/llm-vision-whisper/build-args.json
-            echo EOF
-          } >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/native-build-args
+        with:
+          variant: ${{ matrix.variant }}
 
       - name: Compute image namespace
         run: echo "IMAGE_NAMESPACE=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
