@@ -318,7 +318,7 @@ def main():
                        capability="vision.image_to_text", allowed=True)
             image = root / "pixel.png"
             image.write_bytes(base64.b64decode(
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+hq1sAAAAASUVORK5CYII="
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC"
             ))
             image_input = '[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]'
             image_args = dict(input_json=image_input, media_paths=[str(image)], options={})
