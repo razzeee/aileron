@@ -36,8 +36,8 @@ jobs:
           key: core-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: core-${{ runner.os }}-
 
-      - name: Install system deps (dbus only)
-        run: sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+      - name: Install system deps
+        run: sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config skopeo
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -66,6 +66,11 @@ jobs:
           -p aileron-daemon
           -p aileron-runtime
           -- -D warnings
+
+      - name: Check incremental runtime downloads against a local registry
+        run: |
+          cargo build --locked -p aileron-daemon
+          python3 tests/runtime_downloads.py target/debug/aileron-daemon
 
       - name: Private llama-server adapter tests
         run: |
@@ -211,36 +216,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - variant: cpu
-            build_args: RUNTIME_VARIANT=cpu
-          - variant: cuda
-            build_args: |
-              RUNTIME_VARIANT=cuda
-              BUILDER_IMAGE=nvidia/cuda:13.3.0-devel-ubuntu24.04
-              FINAL_IMAGE=nvidia/cuda:13.3.0-runtime-ubuntu24.04
-              CUDA_DOCKER_ARCH=all
-              CMAKE_ARGS=-DGGML_CUDA=on
-              LDFLAGS=-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs
-          - variant: rocm
-            build_args: |
-              RUNTIME_VARIANT=rocm
-              BUILDER_IMAGE=rocm/dev-ubuntu-22.04:7.2.4
-              FINAL_IMAGE=rocm/dev-ubuntu-22.04:7.2.4
-              APT_PACKAGES=hipblas-dev rocblas-dev
-              RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates hipblas-dev rocblas-dev
-              CMAKE_ARGS=-DGGML_HIP=on -DAMDGPU_TARGETS=gfx900;gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201
-              FORCE_CMAKE=1
-          - variant: vulkan
-            build_args: |
-              RUNTIME_VARIANT=vulkan
-              BUILDER_IMAGE=fedora:latest
-              FINAL_IMAGE=fedora:latest
-              APT_PACKAGES=vulkan-loader-devel glslc glslang spirv-headers-devel
-              RUNTIME_APT_PACKAGES=libgomp libstdc++ libgcc ca-certificates vulkan-loader mesa-vulkan-drivers
-              CMAKE_ARGS=-DGGML_VULKAN=on
+        variant: [cpu, cuda, rocm, vulkan]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Read native engine build arguments
+        id: native
+        uses: ./.github/actions/native-build-args
+        with:
+          variant: ${{ matrix.variant }}
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -249,7 +233,7 @@ jobs:
         with:
           context: .
           file: runtimes/llm-vision-whisper/Dockerfile
-          build-args: ${{ matrix.build_args }}
+          build-args: ${{ steps.native.outputs.args }}
           tags: aileron/llama-server:ci
           load: true
           push: false

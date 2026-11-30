@@ -117,7 +117,10 @@ impl ProfileStore {
         validate_profile(&profile)?;
         std::fs::create_dir_all(profiles_dir())?;
         let path = profile_path(&profile.profile_id);
-        std::fs::write(&path, serde_json::to_string_pretty(&profile)?)
+        let mut staged = tempfile::NamedTempFile::new_in(profiles_dir())?;
+        serde_json::to_writer_pretty(&mut staged, &profile)?;
+        staged
+            .persist(&path)
             .with_context(|| format!("write profile {}", path.display()))?;
         self.profiles.insert(profile.profile_id.clone(), profile);
         Ok(())
@@ -144,7 +147,10 @@ impl Profile {
 
     fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
         // Apply catalog corrections to older installs of the same runtime and artifacts.
-        if self.runtime_id == manifest.runtime_id
+        let matching_runtime = self.runtime_id == manifest.runtime_id
+            || (self.runtime_id == crate::manifests::COMBINED_RUNTIME_ID
+                && manifest.runtime_id == crate::manifests::WHISPER_RUNTIME_ID);
+        if matching_runtime
             && !manifest.artifacts.is_empty()
             && self.artifact_hashes.len() == manifest.artifacts.len()
             && manifest.artifacts.iter().all(|declared| {

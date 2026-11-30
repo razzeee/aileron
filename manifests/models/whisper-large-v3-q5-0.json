@@ -2,7 +2,7 @@
   "profile_id": "whisper-large-v3-q5-0",
   "model_id": "whisper-large-v3-q5-0",
   "llmfit_model_id": "openai/whisper-large-v3",
-  "runtime_id": "llm-vision-whisper",
+  "runtime_id": "whisper-cpp",
   "tier": "balanced",
   "use_cases": [
     "speech.transcribe",

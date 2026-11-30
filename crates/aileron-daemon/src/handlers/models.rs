@@ -9,7 +9,10 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::manifests::{self, ManifestArtifact, ModelManifest};
+use crate::manifests::{
+    self, COMBINED_RUNTIME_ID, LLAMA_RUNTIME_ID, ManifestArtifact, ModelManifest,
+    WHISPER_RUNTIME_ID,
+};
 use crate::observability;
 use crate::profiles::Profile;
 use crate::request_execution;
@@ -28,8 +31,15 @@ use aileron_varlink::aileron_Models::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod activation;
+pub(crate) use activation::recover_runtime_activations;
+use activation::replace_runtime_rootfs;
+mod blob_cache;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
+
+// Do not acquire new image references between a removal's usage check and deletion.
+static RUNTIME_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn io_err(_msg: impl std::fmt::Display) -> varlink::Error {
     varlink::Error::from(varlink::ErrorKind::Io(std::io::ErrorKind::Other))
@@ -157,7 +167,7 @@ impl VarlinkInterface for ModelsHandler {
             .rt
             .block_on(async { list_runtime_images_for_state(&self.state).await });
         match images {
-            Ok(images) => call.reply(images),
+            Ok((images, cache_bytes)) => call.reply(images, Some(cache_bytes)),
             Err(e) => Err(io_err(e)),
         }
     }
@@ -168,6 +178,7 @@ impl VarlinkInterface for ModelsHandler {
         image_id: String,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
+            let _removal = RUNTIME_REMOVAL.lock().await;
             let usage = runtime_image_usage(&self.state).await;
             let store = oci_store_for_state(&self.state).await;
             remove_aileron_runtime_image(&store, &image_id, &usage).await
@@ -197,6 +208,7 @@ impl VarlinkInterface for ModelsHandler {
         call: &mut dyn Call_PruneUnusedRuntimeImages,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
+            let _removal = RUNTIME_REMOVAL.lock().await;
             let usage = runtime_image_usage(&self.state).await;
             let store = oci_store_for_state(&self.state).await;
             let images = build_aileron_runtime_images(
@@ -206,7 +218,10 @@ impl VarlinkInterface for ModelsHandler {
             );
             let mut removed = Vec::new();
             let mut errors = Vec::new();
-            for image in images.into_iter().filter(|image| !image.in_use) {
+            for image in images
+                .into_iter()
+                .filter(|image| !image.in_use && image.source == "user")
+            {
                 match remove_oci_runtime_rootfs(&store, &image.image_id).await {
                     Ok(()) => removed.push(image.image_ref),
                     Err(e) => errors.push(RuntimeImageCleanupError {
@@ -215,6 +230,7 @@ impl VarlinkInterface for ModelsHandler {
                     }),
                 }
             }
+            blob_cache::prune(&store)?;
             Ok::<_, anyhow::Error>((removed, errors))
         });
         match result {
@@ -484,14 +500,40 @@ impl VarlinkInterface for ModelsHandler {
                     size_bytes: 0,
                 });
             }
-            let model_id = generated_model_id(&runtime_id, &filename, &sha256);
+            let mut runtime_options = HashMap::new();
+            let mut model_id = generated_model_id(&runtime_id, &filename, &sha256);
+            if matches!(runtime_id.as_str(), LLAMA_RUNTIME_ID | WHISPER_RUNTIME_ID) {
+                runtime_options.insert("MODEL_PATH".to_string(), format!("/model/{filename}"));
+                if let Some(projector) = artifacts.get(1) {
+                    if projector.filename == filename {
+                        return call.reply_install_failed(
+                            filename,
+                            "model and projector filenames must differ".into(),
+                        );
+                    }
+                    runtime_options.insert(
+                        "MMPROJ_PATH".to_string(),
+                        format!("/model/{}", projector.filename),
+                    );
+                }
+                let legacy_id = generated_model_id(COMBINED_RUNTIME_ID, &filename, &sha256);
+                let state = self.state.0.lock().await;
+                if state.profiles.get(&model_id).is_none()
+                    && state.profiles.get(&legacy_id).is_some_and(|profile| {
+                        profile.runtime_id == COMBINED_RUNTIME_ID
+                            || profile.runtime_id == runtime_id
+                    })
+                {
+                    model_id = legacy_id;
+                }
+            }
             let profile_id = model_id.clone();
             let manifest = ModelManifest {
                 profile_id: profile_id.clone(),
                 model_id,
                 llmfit_model_id: String::new(),
                 runtime_id,
-                runtime_options: Default::default(),
+                runtime_options,
                 tier: String::new(),
                 disk_size_gb: 0.0,
                 min_ram_gb: 0.0,
@@ -791,34 +833,51 @@ fn profile_supports_use_case(profile: &Profile, use_case: &str) -> bool {
 }
 
 fn catalog_profile_is_compatible(profile: &manifests::CatalogProfileInfo) -> bool {
-    profile.runtime_id == "vision-foundation"
-        || !profile
-            .use_cases
-            .iter()
-            .any(|use_case| use_case == "vision.segment")
+    profile
+        .use_cases
+        .iter()
+        .all(|use_case| runtime_can_handle_use_case(&profile.runtime_id, use_case))
 }
 
 fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<()> {
     for use_case in &profile.use_cases {
         if !profile_can_handle_use_case(profile, use_case) {
+            if profile.runtime_id == "vision-foundation" {
+                anyhow::bail!(
+                    "profile {} cannot provide {use_case}: vision-foundation requires a task-matched Ultralytics model.pt artifact",
+                    profile.profile_id
+                );
+            }
             anyhow::bail!(
-                "profile {} cannot provide {use_case}: vision-foundation requires a task-matched Ultralytics model.pt artifact",
-                profile.profile_id
+                "profile {} cannot provide {use_case} with runtime {}",
+                profile.profile_id,
+                profile.runtime_id
             );
         }
     }
     Ok(())
 }
 
-fn profile_can_handle_use_case(profile: &Profile, use_case: &str) -> bool {
-    if !matches!(
-        use_case,
-        "vision.detect" | "vision.segment" | "vision.depth"
-    ) {
-        return true;
+fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> bool {
+    match runtime_id {
+        WHISPER_RUNTIME_ID => manifests::WHISPER_USE_CASES.contains(&use_case),
+        LLAMA_RUNTIME_ID => {
+            use_case.starts_with("language.")
+                || manifests::LLAMA_VISION_USE_CASES.contains(&use_case)
+        }
+        "vision-foundation" => true,
+        _ => use_case != "vision.segment",
     }
-    if profile.runtime_id != "vision-foundation" {
-        return use_case != "vision.segment";
+}
+
+fn profile_can_handle_use_case(profile: &Profile, use_case: &str) -> bool {
+    if profile.runtime_id != "vision-foundation"
+        || !matches!(
+            use_case,
+            "vision.detect" | "vision.segment" | "vision.depth"
+        )
+    {
+        return runtime_can_handle_use_case(&profile.runtime_id, use_case);
     }
 
     profile.artifact_hashes.len() == 1
@@ -916,16 +975,18 @@ struct RuntimeImageUsage {
 }
 
 impl RuntimeImageUsage {
-    fn used_by(&self, image: &StoredRuntimeImage) -> Vec<String> {
+    fn used_by(&self, image: &StoredRuntimeImage) -> (bool, Vec<String>) {
+        let mut in_use = false;
         let mut profiles = Vec::new();
         for image_ref in image.match_refs() {
             if let Some(used_by) = self.profiles_by_ref.get(&image_ref) {
+                in_use = true;
                 profiles.extend(used_by.iter().cloned());
             }
         }
         profiles.sort();
         profiles.dedup();
-        profiles
+        (in_use, profiles)
     }
 }
 
@@ -964,11 +1025,27 @@ async fn runtime_image_usage(state: &SharedState) -> RuntimeImageUsage {
     let guard = state.0.lock().await;
     let mut profiles_by_ref: HashMap<String, Vec<String>> = HashMap::new();
     for profile in guard.profiles.all() {
-        for image_ref in resolve_runtime_images(&guard, profile) {
+        for candidate in guard
+            .runtimes
+            .candidates_for_profile(profile, guard.variant)
+        {
             profiles_by_ref
-                .entry(image_ref.to_string())
+                .entry(candidate.image_ref)
                 .or_default()
                 .push(profile.profile_id.clone());
+        }
+    }
+    for (profile_id, install) in &guard.installing_profiles {
+        for image_ref in &install.runtime_refs {
+            profiles_by_ref
+                .entry(image_ref.clone())
+                .or_default()
+                .push(profile_id.clone());
+        }
+    }
+    for key in guard.runtime_downloads.keys() {
+        if let Some(image_ref) = key.strip_prefix("runtime:") {
+            profiles_by_ref.entry(image_ref.to_string()).or_default();
         }
     }
     RuntimeImageUsage { profiles_by_ref }
@@ -981,7 +1058,7 @@ async fn oci_store_for_state(state: &SharedState) -> PathBuf {
 
 async fn list_runtime_images_for_state(
     state: &SharedState,
-) -> anyhow::Result<Vec<OciRuntimeImage>> {
+) -> anyhow::Result<(Vec<OciRuntimeImage>, i64)> {
     let usage = runtime_image_usage(state).await;
     let store = oci_store_for_state(state).await;
     let update_checks = {
@@ -990,7 +1067,11 @@ async fn list_runtime_images_for_state(
     };
     let stored = stored_aileron_runtime_images(&store)?;
     schedule_runtime_update_checks(state, &stored, &update_checks).await;
-    Ok(build_aileron_runtime_images(stored, &usage, &update_checks))
+    let cache_bytes = directory_size_bytes(&store.join("cache")).unwrap_or(0);
+    Ok((
+        build_aileron_runtime_images(stored, &usage, &update_checks),
+        cache_bytes.min(i64::MAX as u64) as i64,
+    ))
 }
 
 fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRuntimeImage>> {
@@ -1011,7 +1092,7 @@ fn build_aileron_runtime_images(
     let mut images = images
         .into_iter()
         .map(|image| {
-            let used_by_profiles = usage.used_by(&image);
+            let (in_use, used_by_profiles) = usage.used_by(&image);
             let update = runtime_image_local_status(&image, update_checks);
             OciRuntimeImage {
                 image_id: image.image_id,
@@ -1019,7 +1100,7 @@ fn build_aileron_runtime_images(
                 runtime_id: image.runtime_id,
                 variant: image.variant,
                 size_bytes: image.size_bytes,
-                in_use: !used_by_profiles.is_empty(),
+                in_use,
                 used_by_profiles,
                 update_available: update.available,
                 update_status: update.status,
@@ -1297,6 +1378,8 @@ struct RuntimeRootfsMetadata {
     runtime_id: Option<String>,
     variant: Option<String>,
     digest: Option<String>,
+    #[serde(default)]
+    cached_blobs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1328,6 +1411,12 @@ struct OciManifest {
     digest: Option<String>,
     config: OciDescriptor,
     layers: Vec<OciDescriptor>,
+}
+
+impl OciManifest {
+    fn blobs(&self) -> impl Iterator<Item = &OciDescriptor> {
+        std::iter::once(&self.config).chain(&self.layers)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1408,15 +1497,20 @@ async fn remove_aileron_runtime_image(
         );
     }
     if image.in_use {
+        if image.used_by_profiles.is_empty() {
+            anyhow::bail!("runtime image is being updated: {}", image.image_ref);
+        }
         anyhow::bail!(
             "runtime image is used by {}",
             image.used_by_profiles.join(", ")
         );
     }
-    remove_oci_runtime_rootfs(store, &image.image_id).await
+    remove_oci_runtime_rootfs(store, &image.image_id).await?;
+    blob_cache::prune(store)
 }
 
 async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> anyhow::Result<()> {
+    let _removal = RUNTIME_REMOVAL.lock().await;
     if !remote_tag_is_checkable(image_ref) {
         anyhow::bail!("runtime image is not a remote tag: {image_ref}");
     }
@@ -1445,26 +1539,16 @@ async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> any
 }
 
 async fn remove_oci_runtime_rootfs(store: &Path, image_id: &str) -> anyhow::Result<()> {
-    let path = store.join("rootfs").join(image_id);
-    tokio::task::spawn_blocking(move || remove_runtime_tree(&path))
-        .await
-        .context("runtime removal task failed")??;
-    let _ = tokio::fs::remove_file(store.join("metadata").join(format!("{image_id}.json"))).await;
-    Ok(())
-}
-
-fn resolve_runtime_images<'a>(
-    guard: &'a crate::state::Inner,
-    profile: &'a Profile,
-) -> Vec<&'a str> {
-    let manifest_images = guard
-        .runtimes
-        .resolve_candidates(&profile.runtime_id, guard.variant);
-    if !manifest_images.is_empty() {
-        return manifest_images;
-    }
-
-    profile.runtime_image_candidates(guard.variant)
+    let store = store.to_owned();
+    let key = image_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _guard = blob_cache::lock();
+        activation::recover(&store, &key)?;
+        remove_runtime_tree(&store.join("rootfs").join(&key))?;
+        let _ = std::fs::remove_file(store.join("metadata").join(format!("{key}.json")));
+        Ok(())
+    })
+    .await?
 }
 
 fn runtime_support_error_string(guard: &crate::state::Inner, runtime_id: &str) -> String {
@@ -1480,6 +1564,12 @@ fn filename_from_url(url: &str) -> anyhow::Result<String> {
     let filename = without_query.rsplit('/').next().unwrap_or("").trim();
     if filename.is_empty() {
         anyhow::bail!("model file URL must end with a filename");
+    }
+    if matches!(filename, "." | "..")
+        || filename.contains('\\')
+        || filename.chars().any(char::is_control)
+    {
+        anyhow::bail!("invalid artifact filename");
     }
     Ok(filename.to_string())
 }
@@ -1949,14 +2039,23 @@ async fn install_manifest_data_inner(
     validate_profile_use_case_compatibility(&profile)?;
 
     let runtime_images = {
-        let guard = state.0.lock().await;
-        let runtime_images = resolve_runtime_images(&guard, &profile)
+        let _removal = RUNTIME_REMOVAL.lock().await;
+        let mut guard = state.0.lock().await;
+        let runtime_images = guard
+            .runtimes
+            .candidates_for_profile(&profile, guard.variant)
             .into_iter()
-            .map(str::to_string)
+            .map(|candidate| candidate.image_ref)
             .collect::<Vec<_>>();
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
         }
+        guard
+            .installing_profiles
+            .get_mut(&profile.profile_id)
+            .context("no active profile install")?
+            .runtime_refs
+            .clone_from(&runtime_images);
         runtime_images
     };
 
@@ -1988,6 +2087,7 @@ async fn begin_install(
     guard.installing_profiles.insert(
         profile_id.to_string(),
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes,
             status: "Starting...".to_string(),
@@ -2075,6 +2175,7 @@ async fn begin_runtime_download(
     guard.runtime_downloads.insert(
         key.clone(),
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,
             status: "Preparing runtime image...".to_string(),
@@ -2286,6 +2387,8 @@ fn pull_runtime_image_blocking(
     std::fs::create_dir_all(store.join("rootfs"))?;
     std::fs::create_dir_all(store.join("metadata"))?;
     std::fs::create_dir_all(store.join("tmp"))?;
+    let pull_lock = activation::pull_lock(store)?;
+    pull_lock.lock_shared()?;
 
     let key = crate::container::store_key(image_ref);
     let oci_layout = store
@@ -2296,6 +2399,11 @@ fn pull_runtime_image_blocking(
     let result = (|| {
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let inspected = remote_runtime_manifest(image_ref).ok();
+        blob_cache::seed(
+            store,
+            &oci_layout,
+            inspected.as_ref().map(|(_, manifest)| manifest),
+        )?;
         let cancel_check =
             runtime_pull_cancel_check(state.clone(), image_ref, owner_profile_id.clone());
         copy_image_to_oci_layout(
@@ -2326,10 +2434,15 @@ fn pull_runtime_image_blocking(
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let labels = read_image_config_labels(&oci_layout, &manifest).unwrap_or_default();
 
-        replace_runtime_rootfs(store, &key, &rootfs_tmp, || {
+        let _guard = blob_cache::lock();
+        blob_cache::retain(store, &oci_layout, &manifest)?;
+        let installed = replace_runtime_rootfs(store, &key, &rootfs_tmp, || {
             write_runtime_metadata(image_ref, &manifest, &labels, store, &key)
-        })?;
-        Ok(())
+        });
+        if let Err(error) = blob_cache::prune_locked(store) {
+            tracing::warn!(%error, "could not prune runtime blob cache");
+        }
+        installed
     })();
 
     finish_runtime_pull_cleanup(result, &[&oci_layout, &rootfs_tmp])
@@ -2404,81 +2517,6 @@ fn runtime_pull_is_cancelled(
     runtime_cancelled || profile_cancelled
 }
 
-fn replace_runtime_rootfs(
-    store: &Path,
-    key: &str,
-    rootfs_tmp: &Path,
-    write_metadata: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    let rootfs_final = store.join("rootfs").join(key);
-    let old_rootfs = store
-        .join("tmp")
-        .join(format!("old-rootfs-{}", Uuid::new_v4()));
-    let had_old = rootfs_final.exists();
-
-    if had_old {
-        std::fs::rename(&rootfs_final, &old_rootfs).with_context(|| {
-            format!(
-                "failed to move existing runtime rootfs {}",
-                rootfs_final.display()
-            )
-        })?;
-    }
-
-    if let Err(error) = std::fs::rename(rootfs_tmp, &rootfs_final).with_context(|| {
-        format!(
-            "failed to install runtime rootfs at {}",
-            rootfs_final.display()
-        )
-    }) {
-        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
-            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
-        }
-        return Err(error);
-    }
-
-    if let Err(error) = write_metadata() {
-        if let Err(rollback) = rollback_runtime_rootfs(&rootfs_final, &old_rootfs, had_old) {
-            return Err(error.context(format!("runtime rollback failed: {rollback:#}")));
-        }
-        return Err(error);
-    }
-
-    if had_old {
-        // Metadata is committed: a cleanup failure must not roll back the new image.
-        remove_runtime_tree(&old_rootfs).with_context(|| {
-            format!(
-                "runtime installed, but failed to remove previous image at {}",
-                old_rootfs.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn rollback_runtime_rootfs(
-    rootfs_final: &Path,
-    old_rootfs: &Path,
-    had_old: bool,
-) -> anyhow::Result<()> {
-    remove_runtime_tree(rootfs_final).with_context(|| {
-        format!(
-            "failed to remove rejected runtime {}; previous image retained at {}",
-            rootfs_final.display(),
-            old_rootfs.display()
-        )
-    })?;
-    if had_old {
-        std::fs::rename(old_rootfs, rootfs_final).with_context(|| {
-            format!(
-                "failed to restore previous runtime from {}",
-                old_rootfs.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
 enum RuntimePullProgress {
     Status(String),
     Bytes { pulled: u64, total: u64 },
@@ -2542,7 +2580,18 @@ fn copy_image_to_oci_layout(
         format!("docker://{image_ref}")
     };
     let destination = format!("oci:{}:image", oci_layout.display());
+    let cached = sample_runtime_blob_bytes(oci_layout, manifest)?;
+    std::fs::create_dir_all(oci_layout)?;
+    let lease = std::fs::OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(oci_layout.join("copy.lock"))?;
+    lease.lock_shared()?;
+    // Keep this private layout alive if Skopeo outlives the daemon. Other images
+    // can be recovered and served without waiting for its registry connection.
     let mut child = std::process::Command::new("skopeo")
+        .stdin(Stdio::from(lease))
         .args([
             "copy",
             "--override-os",
@@ -2567,7 +2616,10 @@ fn copy_image_to_oci_layout(
     let stderr_reader = thread::spawn(move || read_stream_to_string(stderr));
     let stdout_reader = thread::spawn(move || read_stream_to_string(stdout));
     let mut pulled = 0;
-    let mut total = manifest.and_then(runtime_blob_total).unwrap_or(0);
+    let mut total = manifest
+        .and_then(runtime_blob_total)
+        .unwrap_or(0)
+        .saturating_sub(cached);
     let mut cancelled = false;
     let result = loop {
         if cancel_check.as_ref().is_some_and(|check| check()) {
@@ -2576,7 +2628,7 @@ fn copy_image_to_oci_layout(
             break child.wait();
         }
         match sample_runtime_blob_bytes(oci_layout, manifest) {
-            Ok(bytes) => pulled = pulled.max(bytes),
+            Ok(bytes) => pulled = pulled.max(bytes.saturating_sub(cached)),
             Err(_) => total = 0,
         }
         if pulled > total {
@@ -2612,7 +2664,7 @@ fn copy_image_to_oci_layout(
         );
     }
     if let Ok(bytes) = sample_runtime_blob_bytes(oci_layout, manifest) {
-        pulled = pulled.max(bytes);
+        pulled = pulled.max(bytes.saturating_sub(cached));
         if pulled > total {
             total = 0;
         }
@@ -2699,7 +2751,7 @@ fn runtime_blob_total(manifest: &OciManifest) -> Option<u64> {
     }
     let mut sizes = HashMap::new();
     let mut total = 0u64;
-    for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+    for descriptor in manifest.blobs() {
         let hash = descriptor.digest.strip_prefix("sha256:")?;
         if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return None;
@@ -2741,7 +2793,7 @@ fn sample_runtime_blob_bytes(layout: &Path, manifest: Option<&OciManifest>) -> a
     // the manifest or index themselves as transfer payload.
     let destination = read_selected_manifest(layout).ok();
     for manifest in manifest.into_iter().chain(destination.as_ref()) {
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        for descriptor in manifest.blobs() {
             paths.push(blob_path(layout, &descriptor.digest)?);
         }
     }
@@ -2947,11 +2999,14 @@ fn write_runtime_metadata(
             .cloned()
             .or_else(|| image_ref_variant(image_ref)),
         digest: manifest.digest.clone(),
+        cached_blobs: manifest.blobs().map(|blob| blob.digest.clone()).collect(),
     };
     let metadata_dir = store.join("metadata");
     std::fs::create_dir_all(&metadata_dir)?;
     let path = metadata_dir.join(format!("{key}.json"));
-    std::fs::write(path, serde_json::to_vec_pretty(&metadata)?)?;
+    let mut staged = tempfile::NamedTempFile::new_in(&metadata_dir)?;
+    serde_json::to_writer_pretty(&mut staged, &metadata)?;
+    staged.persist(path)?;
     Ok(())
 }
 
@@ -3864,14 +3919,18 @@ mod tests {
     }
 
     #[test]
-    fn vision_foundation_url_artifacts_use_runtime_layout() {
+    fn url_artifacts_use_the_selected_runtime_layout() {
         assert_eq!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.pt".to_string()).unwrap(),
             "model.pt"
         );
         assert_eq!(
-            installed_artifact_filename("llama-cpp", "model.gguf".to_string()).unwrap(),
-            "model.gguf"
+            installed_artifact_filename("llama-cpp", "stories.gguf".to_string()).unwrap(),
+            "stories.gguf"
+        );
+        assert_eq!(
+            installed_artifact_filename("whisper-cpp", "ggml-medium.bin".to_string()).unwrap(),
+            "ggml-medium.bin"
         );
         assert!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.bin".to_string()).is_err()
@@ -3966,6 +4025,24 @@ mod tests {
             catalog_fit_level_for_profile(true, Some(&fit), true, true, true, true),
             "recommended"
         );
+    }
+
+    #[test]
+    fn native_profiles_cannot_assign_another_engines_use_cases() {
+        let use_cases = ["speech.transcribe", "language.summarize"];
+        for (runtime, supported, unsupported) in [
+            (LLAMA_RUNTIME_ID, "language.summarize", "speech.transcribe"),
+            (
+                WHISPER_RUNTIME_ID,
+                "speech.transcribe",
+                "language.summarize",
+            ),
+        ] {
+            let profile = profile_with_runtime_and_use_cases(runtime, &use_cases);
+            assert!(profile_supports_use_case(&profile, supported));
+            assert!(!profile_supports_use_case(&profile, unsupported));
+            assert!(validate_profile_use_case_compatibility(&profile).is_err());
+        }
     }
 
     #[test]
@@ -4266,8 +4343,8 @@ mod tests {
             source: "user".to_string(),
         };
 
-        assert!(usage.used_by(&cpu).is_empty());
-        assert_eq!(usage.used_by(&vulkan), vec!["whisper".to_string()]);
+        assert_eq!(usage.used_by(&cpu), (false, vec![]));
+        assert_eq!(usage.used_by(&vulkan), (true, vec!["whisper".to_string()]));
     }
 
     #[test]
@@ -4771,7 +4848,7 @@ mod tests {
         let mut manifest = progress_manifest();
         manifest.layers.push(manifest.layers[0].clone());
         std::fs::create_dir_all(temp.path().join("blobs/sha256")).unwrap();
-        for descriptor in std::iter::once(&manifest.config).chain(&manifest.layers) {
+        for descriptor in manifest.blobs() {
             std::fs::File::create(blob_path(temp.path(), &descriptor.digest).unwrap())
                 .unwrap()
                 .set_len(descriptor.size.unwrap())
@@ -5339,6 +5416,7 @@ mod tests {
 
     fn install_record() -> InstallRecord {
         InstallRecord {
+            runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,
             status: "Pulling runtime image...".to_string(),

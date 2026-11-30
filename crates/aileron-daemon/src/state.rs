@@ -37,6 +37,7 @@ pub type SharedProfileExecutionStates = Arc<StdMutex<ProfileExecutionStates>>;
 
 #[derive(Debug, Clone)]
 pub struct InstallRecord {
+    pub runtime_refs: Vec<String>,
     pub bytes_pulled: u64,
     pub total_bytes: u64,
     pub status: String,

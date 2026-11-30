@@ -9,7 +9,12 @@ use serde::Deserialize;
 use crate::hardware::Variant;
 use crate::profiles::{RuntimeCandidate, RuntimeImage};
 
-const ML_RUNTIME_ID: &str = "llm-vision-whisper";
+pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
+pub(crate) const WHISPER_RUNTIME_ID: &str = "whisper-cpp";
+pub(crate) const COMBINED_RUNTIME_ID: &str = "llm-vision-whisper";
+pub(crate) const WHISPER_USE_CASES: [&str; 2] = ["speech.transcribe", "speech.translate"];
+pub(crate) const LLAMA_VISION_USE_CASES: [&str; 3] =
+    ["vision.describe", "vision.detect", "vision.ocr"];
 pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
 
 #[derive(Debug, Clone, Default)]
@@ -229,6 +234,34 @@ impl RuntimeManifestStore {
             .collect();
         images.sort_by(|a, b| a.variant.cmp(&b.variant));
         images
+    }
+
+    pub fn candidates_for_profile(
+        &self,
+        profile: &crate::profiles::Profile,
+        detected: Variant,
+    ) -> Vec<RuntimeCandidate> {
+        let mut candidates = self.resolve_runtime_candidates(&profile.runtime_id, detected);
+        if candidates.is_empty() {
+            candidates = profile.runtime_candidates(detected);
+        }
+        // Packaged profiles are reconstructed from the catalog. A catalog upgrade may
+        // precede the corresponding split rootfs packages on an offline system.
+        if profile.source == "system"
+            && matches!(
+                profile.runtime_id.as_str(),
+                LLAMA_RUNTIME_ID | WHISPER_RUNTIME_ID
+            )
+        {
+            candidates.extend(self.resolve_runtime_candidates(COMBINED_RUNTIME_ID, detected));
+            let order = detected.fallback_tags();
+            candidates.sort_by_key(|candidate| {
+                order
+                    .iter()
+                    .position(|tag| *tag == candidate.variant.as_tag())
+            });
+        }
+        candidates
     }
 
     pub fn all(&self) -> Vec<RuntimeManifestInfo> {
@@ -460,7 +493,7 @@ fn generated_profile_runtime_id(model: &LlmModel) -> Option<&'static str> {
     } else if Capability::infer(model).contains(&Capability::Tts) {
         None
     } else if model.format == ModelFormat::Gguf && !model.gguf_sources.is_empty() {
-        Some(ML_RUNTIME_ID)
+        Some(LLAMA_RUNTIME_ID)
     } else {
         None
     }
@@ -686,14 +719,14 @@ fn derive_runtime_id(
     }
     if use_cases
         .iter()
-        .all(|use_case| matches!(use_case.as_str(), "speech.transcribe" | "speech.translate"))
+        .all(|use_case| WHISPER_USE_CASES.contains(&use_case.as_str()))
         && !use_cases.is_empty()
     {
-        return Ok(ML_RUNTIME_ID.to_string());
+        return Ok(WHISPER_RUNTIME_ID.to_string());
     }
     if let Some(model) = metadata {
         match model.format {
-            ModelFormat::Gguf => return Ok(ML_RUNTIME_ID.to_string()),
+            ModelFormat::Gguf => return Ok(LLAMA_RUNTIME_ID.to_string()),
             _ => bail!(
                 "runtime_id is required for {} model format",
                 model_format_label(model.format)
@@ -701,7 +734,7 @@ fn derive_runtime_id(
         }
     }
     if artifacts.iter().any(|artifact| artifact.role == "mmproj") {
-        return Ok(ML_RUNTIME_ID.to_string());
+        return Ok(LLAMA_RUNTIME_ID.to_string());
     }
     if artifacts.len() > 1 {
         bail!("runtime_id is required for multi-artifact manifests");
@@ -710,7 +743,7 @@ fn derive_runtime_id(
         .iter()
         .any(|artifact| artifact_filename_extension_is(artifact, "gguf"))
     {
-        return Ok(ML_RUNTIME_ID.to_string());
+        return Ok(LLAMA_RUNTIME_ID.to_string());
     }
     bail!("runtime_id is required when it cannot be inferred")
 }
@@ -720,10 +753,11 @@ fn derive_use_cases(
     artifacts: &[ManifestArtifact],
     metadata: Option<&llmfit_core::LlmModel>,
 ) -> Result<Vec<String>> {
-    if runtime_id == ML_RUNTIME_ID
-        && artifacts
-            .iter()
-            .any(|artifact| artifact_filename_extension_is(artifact, "bin"))
+    if runtime_id == WHISPER_RUNTIME_ID
+        || runtime_id == COMBINED_RUNTIME_ID
+            && artifacts
+                .iter()
+                .any(|artifact| artifact_filename_extension_is(artifact, "bin"))
     {
         return Ok(vec!["speech.transcribe".to_string()]);
     }
@@ -743,14 +777,14 @@ fn derive_use_cases(
             || artifacts.iter().any(|artifact| artifact.role == "mmproj")
             || model_capabilities(model).contains(&Capability::Vision)
         {
-            use_cases.extend(["vision.describe", "vision.detect", "vision.ocr"]);
+            use_cases.extend(LLAMA_VISION_USE_CASES);
         }
         return Ok(dedup_use_cases(use_cases));
     }
-    if runtime_id == ML_RUNTIME_ID {
+    if matches!(runtime_id, LLAMA_RUNTIME_ID | COMBINED_RUNTIME_ID) {
         let mut use_cases = default_language_use_cases();
         if artifacts.iter().any(|artifact| artifact.role == "mmproj") {
-            use_cases.extend(["vision.describe", "vision.detect", "vision.ocr"]);
+            use_cases.extend(LLAMA_VISION_USE_CASES);
         }
         return Ok(dedup_use_cases(use_cases));
     }
@@ -992,22 +1026,22 @@ mod tests {
     #[test]
     fn resolves_detected_variant_with_cpu_fallback() {
         let runtime = RuntimeManifest {
-            runtime_id: ML_RUNTIME_ID.to_string(),
+            runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([
                 ("cpu".to_string(), "example/llm:cpu".to_string()),
                 ("cuda".to_string(), "example/llm:cuda".to_string()),
             ]),
         };
         let manifests = RuntimeManifestStore {
-            runtimes: HashMap::from([(ML_RUNTIME_ID.to_string(), runtime)]),
+            runtimes: HashMap::from([(LLAMA_RUNTIME_ID.to_string(), runtime)]),
         };
 
         assert_eq!(
-            manifests.resolve(ML_RUNTIME_ID, Variant::Cuda),
+            manifests.resolve(LLAMA_RUNTIME_ID, Variant::Cuda),
             Some("example/llm:cuda")
         );
         assert_eq!(
-            manifests.resolve(ML_RUNTIME_ID, Variant::Vulkan),
+            manifests.resolve(LLAMA_RUNTIME_ID, Variant::Vulkan),
             Some("example/llm:cpu")
         );
     }
@@ -1015,22 +1049,22 @@ mod tests {
     #[test]
     fn resolves_accelerator_variant_with_vulkan_fallback() {
         let runtime = RuntimeManifest {
-            runtime_id: ML_RUNTIME_ID.to_string(),
+            runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([
                 ("cpu".to_string(), "example/asr:cpu".to_string()),
                 ("vulkan".to_string(), "example/asr:vulkan".to_string()),
             ]),
         };
         let manifests = RuntimeManifestStore {
-            runtimes: HashMap::from([(ML_RUNTIME_ID.to_string(), runtime)]),
+            runtimes: HashMap::from([(LLAMA_RUNTIME_ID.to_string(), runtime)]),
         };
 
         assert_eq!(
-            manifests.resolve(ML_RUNTIME_ID, Variant::Rocm),
+            manifests.resolve(LLAMA_RUNTIME_ID, Variant::Rocm),
             Some("example/asr:vulkan")
         );
         assert_eq!(
-            manifests.resolve(ML_RUNTIME_ID, Variant::Cuda),
+            manifests.resolve(LLAMA_RUNTIME_ID, Variant::Cuda),
             Some("example/asr:vulkan")
         );
     }
@@ -1038,19 +1072,19 @@ mod tests {
     #[test]
     fn resolves_accelerator_variant_with_cpu_fallback() {
         let runtime = RuntimeManifest {
-            runtime_id: ML_RUNTIME_ID.to_string(),
+            runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([("cpu".to_string(), "example/asr:cpu".to_string())]),
         };
         let manifests = RuntimeManifestStore {
-            runtimes: HashMap::from([(ML_RUNTIME_ID.to_string(), runtime)]),
+            runtimes: HashMap::from([(LLAMA_RUNTIME_ID.to_string(), runtime)]),
         };
 
         assert_eq!(
-            manifests.resolve(ML_RUNTIME_ID, Variant::Rocm),
+            manifests.resolve(LLAMA_RUNTIME_ID, Variant::Rocm),
             Some("example/asr:cpu")
         );
         assert_eq!(
-            manifests.resolve_candidates(ML_RUNTIME_ID, Variant::Rocm),
+            manifests.resolve_candidates(LLAMA_RUNTIME_ID, Variant::Rocm),
             vec!["example/asr:cpu"]
         );
     }
@@ -1267,14 +1301,14 @@ mod tests {
     #[test]
     fn does_not_fallback_from_cpu() {
         let runtime = RuntimeManifest {
-            runtime_id: ML_RUNTIME_ID.to_string(),
+            runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([("cuda".to_string(), "example/llm:cuda".to_string())]),
         };
         let manifests = RuntimeManifestStore {
-            runtimes: HashMap::from([(ML_RUNTIME_ID.to_string(), runtime)]),
+            runtimes: HashMap::from([(LLAMA_RUNTIME_ID.to_string(), runtime)]),
         };
 
-        assert_eq!(manifests.resolve(ML_RUNTIME_ID, Variant::Cpu), None);
+        assert_eq!(manifests.resolve(LLAMA_RUNTIME_ID, Variant::Cpu), None);
     }
 
     #[test]
@@ -1327,7 +1361,7 @@ mod tests {
 
         assert_eq!(manifest.profile_id, "meta-llama_llama-3.2-3b-instruct");
         assert_eq!(manifest.model_id, manifest.profile_id);
-        assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
         assert_eq!(manifest.artifacts.len(), 1);
         assert_eq!(manifest.artifacts[0].role, "model");
         assert_eq!(manifest.artifacts[0].filename, "model.gguf");
@@ -1367,7 +1401,7 @@ mod tests {
 
         assert_eq!(manifest.profile_id, "stories260k_270cba1bd510");
         assert_eq!(manifest.model_id, manifest.profile_id);
-        assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
         assert_eq!(manifest.artifacts[0].filename, "model.gguf");
     }
 
@@ -1417,7 +1451,7 @@ mod tests {
 
         let manifest = parse_model_manifest_json(data).expect("mmproj should select ML runtime");
 
-        assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
         assert_eq!(manifest.artifacts[0].filename, "model.gguf");
         assert_eq!(manifest.artifacts[1].filename, "mmproj.gguf");
     }
@@ -1463,9 +1497,56 @@ mod tests {
 
         let manifest = parse_model_manifest_json(data).expect("whisper manifest should parse");
 
-        assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(manifest.runtime_id, COMBINED_RUNTIME_ID);
         assert_eq!(manifest.artifacts[0].filename, "model.bin");
         assert_eq!(manifest.use_cases, ["speech.transcribe"]);
+    }
+
+    #[test]
+    fn speech_only_profiles_select_whisper_and_keep_the_combined_image_as_an_offline_fallback() {
+        let manifest = parse_model_manifest_json(
+            r#"{
+            "profile_id":"speech", "model_id":"speech", "use_cases":["speech.transcribe"],
+            "artifact":{"url":"https://example.invalid/model.bin",
+                "sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.runtime_id, WHISPER_RUNTIME_ID);
+        let mut profile = manifest.into_profile(PathBuf::from("/model"));
+        let manifests = RuntimeManifestStore {
+            runtimes: [WHISPER_RUNTIME_ID, COMBINED_RUNTIME_ID]
+                .into_iter()
+                .map(|id| {
+                    (
+                        id.to_string(),
+                        RuntimeManifest {
+                            runtime_id: id.to_string(),
+                            images: ["cpu", "cuda"]
+                                .map(|tag| (tag.to_string(), format!("local/{id}:{tag}")))
+                                .into(),
+                        },
+                    )
+                })
+                .collect(),
+        };
+        let candidates = manifests.candidates_for_profile(&profile, Variant::Cpu);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].image_ref, "local/whisper-cpp:cpu");
+        profile.source = "system".to_string();
+        let candidates = manifests.candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.image_ref.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "local/whisper-cpp:cuda",
+                "local/llm-vision-whisper:cuda",
+                "local/whisper-cpp:cpu",
+                "local/llm-vision-whisper:cpu",
+            ]
+        );
     }
 
     #[test]
@@ -1546,7 +1627,7 @@ mod tests {
         assert_eq!(profile.profile_id, "qwen_qwen2.5-7b-instruct-q4_k_m");
         assert_eq!(profile.model_id, profile.profile_id);
         assert_eq!(profile.llmfit_model_id, model.name);
-        assert_eq!(profile.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(profile.runtime_id, LLAMA_RUNTIME_ID);
         assert!(
             profile
                 .use_cases
@@ -1575,7 +1656,7 @@ mod tests {
         assert_eq!(manifest.profile_id, "qwen_qwen2.5-7b-instruct-q4_k_m");
         assert_eq!(manifest.model_id, manifest.profile_id);
         assert_eq!(manifest.llmfit_model_id, "Qwen/Qwen2.5-7B-Instruct");
-        assert_eq!(manifest.runtime_id, ML_RUNTIME_ID);
+        assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
         assert_eq!(manifest.disk_size_gb, 1.0);
         assert_eq!(manifest.artifacts[0].filename, "model.gguf");
     }

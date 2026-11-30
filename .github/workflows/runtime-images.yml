@@ -5,6 +5,10 @@ on:
     branches: ["main"]
     paths:
       - ".github/workflows/runtime-images.yml"
+      - ".github/workflows/publish-tts.yml"
+      - ".github/actions/runtime-base/**"
+      - ".github/actions/native-build-args/**"
+      - "runtimes/torch-cpu/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "runtimes/llm-vision-whisper/**"
@@ -14,6 +18,11 @@ on:
       - "runtimes/stub/**"
       - "crates/aileron-runtime/**"
   workflow_dispatch:
+    inputs:
+      refresh_bases:
+        description: Rebuild dependency bases for package and security updates
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,53 +30,20 @@ permissions:
 
 jobs:
   ml-runtime:
-    name: llm-vision-whisper ${{ matrix.variant }}
+    name: Native engines ${{ matrix.variant }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - variant: cpu
-            build_args: |
-              RUNTIME_ID=llm-vision-whisper
-              RUNTIME_VARIANT=cpu
-              RUNTIME_DESCRIPTION=Aileron combined LLM, vision, and Whisper runtime.
-          - variant: cuda
-            build_args: |
-              BUILDER_IMAGE=nvidia/cuda:13.3.0-devel-ubuntu24.04
-              FINAL_IMAGE=nvidia/cuda:13.3.0-runtime-ubuntu24.04
-              RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates
-              APT_PACKAGES=build-essential cmake git ninja-build
-              CMAKE_ARGS=-DGGML_CUDA=on
-              CUDA_DOCKER_ARCH=all
-              LDFLAGS=-L/usr/local/cuda/lib64/stubs -Wl,-rpath-link,/usr/local/cuda/lib64/stubs
-              RUNTIME_ID=llm-vision-whisper
-              RUNTIME_VARIANT=cuda
-              RUNTIME_DESCRIPTION=Aileron combined LLM, vision, and Whisper runtime.
-          - variant: rocm
-            build_args: |
-              BUILDER_IMAGE=rocm/dev-ubuntu-22.04:7.2.4
-              FINAL_IMAGE=rocm/dev-ubuntu-22.04:7.2.4
-              RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates hipblas-dev rocblas-dev
-              APT_PACKAGES=build-essential cmake git ninja-build hipblas-dev rocblas-dev
-              CMAKE_ARGS=-DGGML_HIP=on -DAMDGPU_TARGETS=gfx900;gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201
-              FORCE_CMAKE=1
-              RUNTIME_ID=llm-vision-whisper
-              RUNTIME_VARIANT=rocm
-              RUNTIME_DESCRIPTION=Aileron combined LLM, vision, and Whisper runtime.
-          - variant: vulkan
-            build_args: |
-              BUILDER_IMAGE=fedora:latest
-              FINAL_IMAGE=fedora:latest
-              APT_PACKAGES=vulkan-loader-devel glslc glslang spirv-headers-devel
-              RUNTIME_APT_PACKAGES=libgomp libstdc++ libgcc ca-certificates vulkan-loader mesa-vulkan-drivers
-              CMAKE_ARGS=-DGGML_VULKAN=on
-              RUNTIME_ID=llm-vision-whisper
-              RUNTIME_VARIANT=vulkan
-              RUNTIME_DESCRIPTION=Aileron combined LLM, vision, and Whisper runtime.
-
+        variant: [cpu, cuda, rocm, vulkan]
     steps:
       - uses: actions/checkout@v7
+
+      - name: Read native engine build arguments
+        id: native
+        uses: ./.github/actions/native-build-args
+        with:
+          variant: ${{ matrix.variant }}
 
       - name: Compute image namespace
         run: echo "IMAGE_NAMESPACE=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
@@ -82,13 +58,25 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push image
+      - name: Resolve shared runtime base
+        id: base
+        uses: ./.github/actions/runtime-base
+        with:
+          file: runtimes/llm-vision-whisper/Dockerfile
+          variant: native-${{ matrix.variant }}
+          refresh: ${{ inputs.refresh_bases || 'false' }}
+          platforms: linux/amd64
+          build-args: ${{ steps.native.outputs.args }}
+
+      - name: Build and push combined compatibility image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
           file: runtimes/llm-vision-whisper/Dockerfile
           push: true
-          build-args: ${{ matrix.build_args }}
+          build-args: |
+            ${{ steps.native.outputs.args }}
+            PREPARED_BASE=${{ steps.base.outputs.image }}
           tags: |
             ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-llm-vision-whisper:${{ matrix.variant }}
             ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-llm-vision-whisper:${{ github.sha }}-${{ matrix.variant }}
@@ -106,6 +94,25 @@ jobs:
             index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/llm-vision-whisper/README.md
           cache-from: type=gha,scope=aileron-runtime-llm-vision-whisper-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=aileron-runtime-llm-vision-whisper-${{ matrix.variant }}
+
+      - name: Publish llama.cpp and Whisper from the same build
+        env:
+          ARGS: ${{ steps.native.outputs.args }}
+          VARIANT: ${{ matrix.variant }}
+          BASE: ${{ steps.base.outputs.image }}
+        run: |
+          args=(--build-arg "PREPARED_BASE=$BASE")
+          while IFS= read -r arg; do
+            if [[ -n "$arg" ]]; then args+=(--build-arg "$arg"); fi
+          done <<< "$ARGS"
+          for engine in llama-cpp whisper-cpp; do
+            repo="ghcr.io/$IMAGE_NAMESPACE/aileron-runtime-$engine"
+            docker buildx build -f runtimes/llm-vision-whisper/Dockerfile \
+              --target "$engine" "${args[@]}" --push \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -t "$repo:$VARIANT" -t "$repo:$GITHUB_SHA-$VARIANT" .
+          done
 
   stub:
     name: stub cpu
@@ -150,7 +157,29 @@ jobs:
           cache-from: type=gha,scope=aileron-runtime-stub-cpu
           cache-to: type=gha,mode=max,scope=aileron-runtime-stub-cpu
 
+  torch-base:
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.base.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4.4.1
+      - uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: base
+        uses: ./.github/actions/runtime-base
+        with:
+          file: runtimes/torch-cpu/Dockerfile
+          variant: torch-cpu
+          refresh: ${{ inputs.refresh_bases || 'false' }}
+          platforms: linux/amd64,linux/arm64
+
   vision-foundation:
+    needs: torch-base
     name: vision-foundation cpu
     runs-on: ubuntu-24.04
     steps:
@@ -169,11 +198,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve vision dependencies
+        id: deps
+        uses: ./.github/actions/runtime-base
+        with:
+          file: runtimes/vision-foundation/Dockerfile
+          variant: vision-cpu
+          platforms: linux/amd64
+          refresh: ${{ inputs.refresh_bases || 'false' }}
+          build-args: TORCH_IMAGE=${{ needs.torch-base.outputs.image }}
+
       - name: Build and push image
         uses: docker/build-push-action@v7.4.0
         with:
           context: .
           file: runtimes/vision-foundation/Dockerfile
+          build-args: PREPARED_BASE=${{ steps.deps.outputs.image }}
           push: true
           tags: |
             ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-vision-foundation:cpu
@@ -193,57 +233,17 @@ jobs:
           cache-from: type=gha,scope=aileron-runtime-vision-foundation-cpu
           cache-to: type=gha,mode=max,scope=aileron-runtime-vision-foundation-cpu
 
-  tts:
-    name: ${{ matrix.runtime }} cpu
-    runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runtime: tts-vits
-            engine: VITS
-          - runtime: tts-phonon
-            engine: Phonon
-    steps:
-      - uses: actions/checkout@v7
+  tts-vits:
+    needs: torch-base
+    uses: ./.github/workflows/publish-tts.yml
+    with:
+      runtime: tts-vits
+      engine: VITS
+      torch_image: ${{ needs.torch-base.outputs.image }}
+      refresh_bases: ${{ inputs.refresh_bases || false }}
 
-      - name: Compute image namespace
-        run: echo "IMAGE_NAMESPACE=${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4.4.1
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push image
-        uses: docker/build-push-action@v7.4.0
-        with:
-          context: .
-          file: runtimes/${{ matrix.runtime }}/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:cpu
-            ghcr.io/${{ env.IMAGE_NAMESPACE }}/aileron-runtime-${{ matrix.runtime }}:${{ github.sha }}-cpu
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.title=aileron-runtime-${{ matrix.runtime }}
-            org.opencontainers.image.version=cpu
-            org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
-            org.opencontainers.image.licenses=GPL-3.0-or-later
-            org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
-          annotations: |
-            index,manifest:org.opencontainers.image.description=Aileron offline CPU ${{ matrix.engine }} text-to-speech runtime.
-            index,manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
-            index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ matrix.runtime }}/README.md
-          cache-from: type=gha,scope=aileron-runtime-${{ matrix.runtime }}-cpu
-          cache-to: type=gha,mode=max,scope=aileron-runtime-${{ matrix.runtime }}-cpu
+  tts-phonon:
+    uses: ./.github/workflows/publish-tts.yml
+    with:
+      runtime: tts-phonon
+      engine: Phonon

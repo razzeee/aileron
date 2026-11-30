@@ -34,7 +34,9 @@ configurable through `--idle-timeout-secs`.
 Run from the repository root:
 
 ```sh
-podman build -f runtimes/vision-foundation/Dockerfile -t docker.io/example/aileron-runtime-vision-foundation:cpu .
+podman build -f runtimes/torch-cpu/Dockerfile -t localhost/aileron-torch:cpu .
+podman build --build-arg TORCH_IMAGE=localhost/aileron-torch:cpu \
+  -f runtimes/vision-foundation/Dockerfile -t docker.io/example/aileron-runtime-vision-foundation:cpu .
 ```
 
 The first image is CPU-only. The Dockerfile keeps the runtime isolated so future CUDA/ROCm/Vulkan variants can use a different base image without changing the portal API.

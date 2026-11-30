@@ -1,6 +1,6 @@
 {
   "llmfit_model_id": "openai/whisper-large-v3-turbo",
-  "runtime_id": "llm-vision-whisper",
+  "runtime_id": "whisper-cpp",
   "tier": "balanced",
   "use_cases": [
     "speech.transcribe"

@@ -1,6 +1,6 @@
 {
   "llmfit_model_id": "openai/whisper-large-v3-turbo",
-  "runtime_id": "llm-vision-whisper",
+  "runtime_id": "whisper-cpp",
   "tier": "small",
   "min_ram_gb": 2.0,
   "artifact": {

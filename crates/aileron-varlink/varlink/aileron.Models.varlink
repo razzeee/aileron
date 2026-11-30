@@ -100,7 +100,7 @@ method List() -> (profiles: []ProfileInfo)
 
 method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
-method ListRuntimeImages() -> (images: []OciRuntimeImage)
+method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 
 method RemoveRuntimeImage(image_id: string) -> ()
 
