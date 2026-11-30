@@ -177,6 +177,19 @@ pub fn send(value: Value) -> Result<()> {
     Ok(())
 }
 
+pub fn terminal_error(id: &str, code: &str, reason: &str) -> Value {
+    json!({"id": id, "error": code, "reason": reason, "done": true})
+}
+
+fn parse_request(line: &str) -> std::result::Result<Request, Value> {
+    serde_json::from_str(line).map_err(|error: serde_json::Error| {
+        // Recover the ID even if another field has the wrong JSON type.
+        let value = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
+        let id = value["id"].as_str().unwrap_or("unknown");
+        terminal_error(id, "invalid_input", &error.to_string())
+    })
+}
+
 pub fn serve_requests(
     log_prefix: &str,
     mut handler: impl FnMut(Request) -> Result<()>,
@@ -196,10 +209,10 @@ pub fn serve_requests(
             continue;
         }
 
-        let req: Request = match serde_json::from_str(trimmed) {
+        let req = match parse_request(trimmed) {
             Ok(req) => req,
-            Err(err) => {
-                eprintln!("[{log_prefix}] bad request JSON: {err}");
+            Err(response) => {
+                send(response)?;
                 continue;
             }
         };
@@ -213,12 +226,7 @@ pub fn serve_requests(
                 continue;
             }
             eprintln!("[{log_prefix}] error handling {req_type}: {err:?}");
-            send(json!({
-                "id": req_id,
-                "error": "internal_error",
-                "reason": err.to_string(),
-                "done": true,
-            }))?;
+            send(terminal_error(&req_id, "internal_error", &err.to_string()))?;
         }
     }
 
@@ -384,6 +392,15 @@ pub fn default_threads_for_device(device: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_request_receives_a_correlated_terminal_error() {
+        let response = parse_request(r#"{"id":"phrase","type":"synthesize","text":42}"#)
+            .expect_err("text must be a string");
+        assert_eq!(response["id"], "phrase");
+        assert_eq!(response["error"], "invalid_input");
+        assert_eq!(response["done"], true);
+    }
 
     #[test]
     fn synthesis_request_fields_deserialize() {

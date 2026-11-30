@@ -78,6 +78,9 @@ jobs:
           python3 -m pip install --user numpy==2.3.1 pycountry==26.2.16
           PYTHONPATH=runtimes/tts-vits python3 -m unittest discover -s runtimes/tts-vits/tests
 
+      - name: Phonon runtime unit tests
+        run: cargo test --locked -p aileron-runtime --features phonon --bin aileron-runtime-tts-phonon
+
       - name: Vision foundation runtime unit tests
         run: |
           python3 -m pip install --user numpy==2.3.1 pillow==11.3.0

@@ -10,6 +10,7 @@ use crate::hardware::Variant;
 use crate::profiles::{RuntimeCandidate, RuntimeImage};
 
 const ML_RUNTIME_ID: &str = "llm-vision-whisper";
+pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeManifestStore {

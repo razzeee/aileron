@@ -2788,6 +2788,33 @@ fn profile_runtime_options(
     use_case: &str,
 ) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
+    if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
+        // xn and Rayon both size their pools from this setting. Leave room
+        // for the decoder and other threads under the container's PID limit.
+        let max_threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8);
+        let threads = runtime_options
+            .get("RAYON_NUM_THREADS")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(max_threads)
+            .clamp(1, max_threads);
+        runtime_options.insert("RAYON_NUM_THREADS".into(), threads.to_string());
+        let voice_ids: Vec<_> = profile
+            .artifact_hashes
+            .iter()
+            .filter_map(|artifact| {
+                artifact
+                    .filename
+                    .strip_prefix("voice-")?
+                    .strip_suffix(".safetensors")
+            })
+            .collect();
+        runtime_options.insert(
+            "AILERON_PHONON_VOICES".into(),
+            serde_json::json!(voice_ids).to_string(),
+        );
+    }
     if !crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
         return runtime_options;
     }
@@ -3357,6 +3384,41 @@ mod tests {
     fn vision_ocr_allows_empty_output() {
         assert!(vision_text_allows_empty_output("vision.ocr"));
         assert!(!vision_text_allows_empty_output("vision.describe"));
+    }
+
+    #[test]
+    fn phonon_worker_pools_stay_within_the_container_task_limit() {
+        let mut profile = test_vision_profile("phonon", "phonon");
+        profile.runtime_id = crate::manifests::PHONON_RUNTIME_ID.into();
+        profile
+            .runtime_options
+            .insert("RAYON_NUM_THREADS".into(), "256".into());
+        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let threads: usize = options["RAYON_NUM_THREADS"].parse().unwrap();
+        assert!((1..=8).contains(&threads));
+    }
+
+    #[test]
+    fn phonon_profile_advertises_only_installed_named_voices() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../manifests/models/phonon-31m-en-q8.json");
+        let manifest = crate::manifests::read_model_manifest_path(&path).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut advertised: Vec<_> = data["voices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|voice| voice["id"].as_str().unwrap())
+            .collect();
+        assert!(!advertised.is_empty());
+        let profile = manifest.into_profile(PathBuf::from("/model"));
+        let options = profile_runtime_options(&profile, "speech.synthesize");
+        let mut installed =
+            serde_json::from_str::<Vec<String>>(&options["AILERON_PHONON_VOICES"]).unwrap();
+        installed.sort();
+        advertised.sort_unstable();
+        assert_eq!(installed, advertised);
     }
 
     #[test]

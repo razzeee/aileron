@@ -1,0 +1,55 @@
+{
+  "llmfit_model_id": "gradium/phonon-31m-en",
+  "runtime_id": "tts-phonon",
+  "tier": "small",
+  "min_ram_gb": 1.0,
+  "use_cases": ["speech.synthesize"],
+  "voices": [
+    {"id": "Easton", "name": "Easton"},
+    {"id": "Zoey", "name": "Zoey"}
+  ],
+  "artifacts": [
+    {
+      "role": "model",
+      "filename": "model.q8.gguf",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/model.q8.gguf",
+      "sha256": "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae",
+      "size_bytes": 64512352
+    },
+    {
+      "role": "config",
+      "filename": "config.json",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/config.json",
+      "sha256": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85",
+      "size_bytes": 4634
+    },
+    {
+      "role": "tokenizer",
+      "filename": "tokenizer.json",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/tokenizer.json",
+      "sha256": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936",
+      "size_bytes": 277967
+    },
+    {
+      "role": "default_voice",
+      "filename": "default-voice.safetensors",
+      "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/default-voice.safetensors",
+      "sha256": "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a",
+      "size_bytes": 256136
+    },
+    {
+      "role": "voice_easton",
+      "filename": "voice-Easton.safetensors",
+      "url": "https://huggingface.co/gradium/phonon-voices/resolve/0ee17205f254b5abc43b266c8a0f215565c352f7/voices/LMDIYE0Oa377Qh6Z.safetensors",
+      "sha256": "45c582673cb20edb04ddcca2b5a8865ddfb0a82599efadb269021e87d20fbdd4",
+      "size_bytes": 256136
+    },
+    {
+      "role": "voice_zoey",
+      "filename": "voice-Zoey.safetensors",
+      "url": "https://huggingface.co/gradium/phonon-voices/resolve/0ee17205f254b5abc43b266c8a0f215565c352f7/voices/NbpkqMVS3CJeq2j8.safetensors",
+      "sha256": "97c7f8c253413574406ab80dd23f49c3ebb2517163b00a9bf86b9c4cf43e7e23",
+      "size_bytes": 256136
+    }
+  ]
+}
