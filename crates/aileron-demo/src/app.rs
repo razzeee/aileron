@@ -156,7 +156,7 @@ fn create_public_session(
     instructions: &str,
 ) -> anyhow::Result<OwnedObjectPath> {
     let conn = portal_connection()?;
-    create_public_session_on_connection(proxy, &conn, use_case, instructions)
+    create_public_session_on_connection(proxy, &conn, use_case, instructions, None)
         .map(|(handle, _)| handle)
 }
 
@@ -165,6 +165,7 @@ fn create_public_session_on_connection(
     conn: &zbus::Connection,
     use_case: &str,
     instructions: &str,
+    cancel: Option<&CancellationToken>,
 ) -> anyhow::Result<(OwnedObjectPath, PortalOptions)> {
     let token_suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -187,18 +188,28 @@ fn create_public_session_on_connection(
 
     let request_handle: OwnedObjectPath =
         proxy.call("CreateSession", &("", use_case, instructions, options))?;
-    let mut results = wait_request_response_from_iter(&mut response_iter)?;
+    anyhow::ensure!(
+        request_handle.as_str() == request_path,
+        "CreateSession returned unexpected request handle: {request_handle}"
+    );
+    let message = match cancel {
+        Some(cancel) => match zbus::block_on(cancel.until_cancelled(response_iter.next_async())) {
+            Some(message) => message,
+            None => {
+                let _ = close_public_request_on_connection(conn, &request_handle);
+                anyhow::bail!("session creation cancelled");
+            }
+        },
+        None => response_iter.next(),
+    };
+    let message =
+        message.ok_or_else(|| anyhow::anyhow!("request closed without a Response signal"))?;
+    let mut results = portal_response_results(&message)?;
     let session_handle = results
         .remove("session_handle")
         .ok_or_else(|| anyhow::anyhow!("CreateSession response omitted session_handle"))?;
     let session_handle = OwnedObjectPath::try_from(session_handle)
         .map_err(|e| anyhow::anyhow!("CreateSession returned invalid session handle: {e}"))?;
-    if request_handle.as_str() != request_path {
-        anyhow::bail!(
-            "CreateSession returned unexpected request handle: {}",
-            request_handle.as_str()
-        );
-    }
     Ok((session_handle, results))
 }
 
@@ -631,10 +642,16 @@ trait Pipe: Sized {
 }
 impl Pipe for String {}
 
+#[derive(Type, Variant)]
+struct SynthesisVoice {
+    id: String,
+    name: String,
+}
+
 enum DemoEvent {
     ChooseVoice {
-        voices: Vec<(String, String)>,
-        selection: std::sync::mpsc::Sender<Option<String>>,
+        voices: Vec<SynthesisVoice>,
+        selection: tokio::sync::oneshot::Sender<String>,
     },
     Phase(DemoPhase),
     Status(String),
@@ -1448,31 +1465,38 @@ impl PortalPhraseSynthesizer {
         cancel: &CancellationToken,
     ) -> anyhow::Result<Option<Self>> {
         let conn = open_portal_connection()?;
+        let mut connection_guard = ConnectionCloseGuard {
+            connection: conn.clone(),
+            armed: true,
+        };
         let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let (session_handle, mut results) = create_public_session_on_connection(
+        let result = create_public_session_on_connection(
             &proxy,
             &conn,
             "speech.synthesize",
             "Speak submitted text clearly.",
-        )?;
+            Some(cancel),
+        );
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let (session_handle, mut results) = result?;
         let mut synthesizer = Self {
             connection: conn,
             session_handle,
             voice_id: String::new(),
             active_request: Arc::new(Mutex::new(None)),
         };
+        connection_guard.disarm();
         let voices = results
             .remove("voices")
-            .map(Vec::<(String, String)>::try_from)
+            .map(Vec::<SynthesisVoice>::try_from)
             .transpose()?
             .unwrap_or_default();
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
         if !voices.is_empty() {
-            let (selection, receiver) = std::sync::mpsc::channel();
+            let (selection, receiver) = tokio::sync::oneshot::channel();
             tx.send(DemoEvent::ChooseVoice { voices, selection })?;
-            let Some(id) = receiver.recv()? else {
+            let Some(Ok(id)) = zbus::block_on(cancel.until_cancelled(receiver)) else {
                 return Ok(None);
             };
             synthesizer.voice_id = id;

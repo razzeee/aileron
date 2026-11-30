@@ -562,13 +562,20 @@ fn parse_model_manifest_json_with_profile_id_hint(
         validate_non_empty("runtime_images[].image_ref", &image.image_ref)?;
     }
     let mut voice_ids = HashSet::new();
+    if manifest.runtime_id == crate::llmfit_metadata::VITS_RUNTIME_ID && !manifest.voices.is_empty()
+    {
+        bail!("tts-vits only supports the default voice");
+    }
     for voice in &manifest.voices {
         validate_non_empty("voices[].id", &voice.id)?;
         validate_non_empty("voices[].name", &voice.name)?;
-        if voice.id.len() > crate::container::MAX_SYNTHESIS_VOICE_ID_BYTES
-            || voice.id.chars().any(char::is_control)
-            || voice.name.chars().any(char::is_control)
-        {
+        crate::container::validate_synthesis_option(
+            "voices[].id",
+            &voice.id,
+            crate::container::MAX_SYNTHESIS_VOICE_ID_BYTES,
+        )
+        .map_err(anyhow::Error::msg)?;
+        if voice.name.chars().any(char::is_control) {
             bail!("invalid synthesis voice: {}", voice.id);
         }
         if !voice_ids.insert(&voice.id) {
@@ -1027,9 +1034,20 @@ mod tests {
             .into_profile(PathBuf::from("/model"));
         let mut saved = serde_json::to_value(profile).unwrap();
         assert_eq!(saved["voices"], manifest["voices"]);
+        let reloaded: crate::profiles::Profile = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(
+            serde_json::to_value(reloaded.voices).unwrap(),
+            manifest["voices"]
+        );
         saved.as_object_mut().unwrap().remove("voices");
         let legacy: crate::profiles::Profile = serde_json::from_value(saved).unwrap();
         assert!(legacy.voices.is_empty());
+
+        let mut vits = manifest.clone();
+        vits["runtime_id"] = crate::llmfit_metadata::VITS_RUNTIME_ID.into();
+        assert!(parse_model_manifest_json(&vits.to_string()).is_err());
+        vits.as_object_mut().unwrap().remove("voices");
+        assert!(parse_model_manifest_json(&vits.to_string()).is_ok());
 
         for id in ["", "bad\nid", "a", &"é".repeat(65)] {
             manifest["voices"][0]["id"] = id.into();

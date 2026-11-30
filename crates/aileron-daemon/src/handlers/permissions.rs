@@ -235,6 +235,7 @@ mod tests {
             guard.sessions.insert(
                 id.into(),
                 crate::state::Session {
+                    voice_profile_epoch: None,
                     numbered_requests: Default::default(),
                     session_id: id.into(),
                     app_id: app.into(),

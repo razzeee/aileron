@@ -18,6 +18,7 @@ use aileron_varlink::aileron_Inference::{Call_GetReasoningCapabilities, Generati
 use crate::container::{
     AudioChunk as RuntimeAudioChunk, Container, ContainerHandle, InputMessage, InputPart,
     MAX_SYNTHESIS_LANGUAGE_HINT_BYTES, MAX_SYNTHESIS_TEXT_BYTES, MAX_SYNTHESIS_VOICE_ID_BYTES,
+    validate_synthesis_option,
 };
 use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
@@ -860,6 +861,13 @@ async fn create_session_record(
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
+        voice_profile_epoch: voices.as_ref().filter(|v| !v.is_empty()).map(|_| {
+            guard
+                .profile_epochs
+                .get(&profile_id)
+                .copied()
+                .unwrap_or_default()
+        }),
         numbered_requests: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
@@ -1109,18 +1117,6 @@ fn validate_synthesis_input(text: &str, options: &SynthesisOptions) -> Result<()
         &options.language_hint,
         MAX_SYNTHESIS_LANGUAGE_HINT_BYTES,
     )
-}
-
-fn validate_synthesis_option(name: &str, value: &str, max_bytes: usize) -> Result<(), String> {
-    if value.len() > max_bytes {
-        return Err(format!(
-            "{name} exceeds maximum size of {max_bytes} UTF-8 bytes"
-        ));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(format!("{name} must not contain control characters"));
-    }
-    Ok(())
 }
 
 async fn stream_vision_text<C: TextStreamCall + ?Sized>(
@@ -1948,6 +1944,15 @@ async fn resolve_request_runtime(
                 runtime_options,
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
+            if session
+                .voice_profile_epoch
+                .is_some_and(|epoch| epoch != profile_epoch)
+            {
+                return Err(ResolveSessionError::ModelUnavailable(
+                    "Synthesis profile was replaced; open a new session to refresh its voices"
+                        .into(),
+                ));
+            }
             ResolvedSessionRuntime {
                 request_id,
                 cancellation: RequestCancellation::new(state, session_id, scoped_cancel),

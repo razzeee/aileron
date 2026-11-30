@@ -135,6 +135,23 @@ const VULKAN_ICD_DIRS: &[&str] = &[
     "/usr/local/share/vulkan/icd.d",
     "/usr/share/vulkan/icd.d",
 ];
+
+pub(crate) fn validate_synthesis_option(
+    name: &str,
+    value: &str,
+    max_bytes: usize,
+) -> Result<(), String> {
+    if value.len() > max_bytes {
+        return Err(format!(
+            "{name} exceeds maximum size of {max_bytes} UTF-8 bytes"
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!("{name} must not contain control characters"));
+    }
+    Ok(())
+}
+
 /// A running container for a single use-case.
 pub struct Container {
     #[cfg(test)]

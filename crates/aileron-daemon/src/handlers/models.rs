@@ -2937,10 +2937,10 @@ async fn register_profile(
     let mut guard = state.0.lock().await;
     let profile_id = profile.profile_id.clone();
     let suggested = profile.use_cases.clone();
+    guard.profiles.insert(profile)?;
     let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
     *epoch = epoch.saturating_add(1);
     state.set_profile_epoch(&profile_id, *epoch);
-    guard.profiles.insert(profile)?;
 
     let mut auto_assigned = Vec::new();
     let mut conflicts = Vec::new();

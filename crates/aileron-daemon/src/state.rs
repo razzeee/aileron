@@ -112,6 +112,8 @@ pub struct Session {
     pub app_id: String,
     pub use_case: String,
     pub profile_id: String,
+    /// A reinstall can reuse voice IDs for different speakers.
+    pub voice_profile_epoch: Option<u64>,
     pub instructions: String,
     pub started_at: chrono::DateTime<chrono::Utc>,
 }

@@ -1,7 +1,7 @@
 use super::super::tts::CancellationToken;
 use super::super::{
-    DemoEvent, DemoMode, SpeechOutput, classify_guided, extract_guided, fetch_article_text,
-    friendly_error, respond_text_task, summarize_streaming,
+    DemoEvent, DemoMode, SpeechOutput, SynthesisVoice, classify_guided, extract_guided,
+    fetch_article_text, friendly_error, respond_text_task, summarize_streaming,
 };
 use super::scrollable_page;
 use gtk4::prelude::*;
@@ -15,11 +15,11 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 fn voice_dialog(
-    voices: Vec<(String, String)>,
-    selection: std::sync::mpsc::Sender<Option<String>>,
+    voices: Vec<SynthesisVoice>,
+    selection: tokio::sync::oneshot::Sender<String>,
 ) -> libadwaita::AlertDialog {
     let names: Vec<_> = std::iter::once("Default voice")
-        .chain(voices.iter().map(|(_, name)| name.as_str()))
+        .chain(voices.iter().map(|voice| voice.name.as_str()))
         .collect();
     let picker = DropDown::from_strings(&names);
     let dialog = libadwaita::AlertDialog::builder()
@@ -30,13 +30,19 @@ fn voice_dialog(
     dialog.add_response("speak", "Speak");
     dialog.set_default_response(Some("speak"));
     dialog.set_close_response("cancel");
+    let selection = RefCell::new(Some(selection));
     dialog.connect_response(None, move |_, response| {
+        let Some(sender) = selection.take() else {
+            return;
+        };
         let id = match (response, picker.selected()) {
             ("speak", 0) => Some(String::new()),
-            ("speak", index) => voices.get(index as usize - 1).map(|(id, _)| id.clone()),
+            ("speak", index) => voices.get(index as usize - 1).map(|voice| voice.id.clone()),
             _ => None,
         };
-        let _ = selection.send(id);
+        if let Some(id) = id {
+            let _ = sender.send(id);
+        }
     });
     dialog
 }
@@ -317,7 +323,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
                                 .as_ref()
                                 .is_none_or(|token| token.is_cancelled())
                             {
-                                let _ = selection.send(None);
                                 continue;
                             }
                             status_spinner.stop();
@@ -448,8 +453,14 @@ mod tests {
             (0, "speak", Some("")),
             (1, "cancel", None),
         ] {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let dialog = voice_dialog(vec![("opaque-id".into(), "Display name".into())], tx);
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let dialog = voice_dialog(
+                vec![SynthesisVoice {
+                    id: "opaque-id".into(),
+                    name: "Display name".into(),
+                }],
+                tx,
+            );
             let picker = dialog
                 .extra_child()
                 .unwrap()
@@ -458,7 +469,13 @@ mod tests {
             assert_eq!(picker.selected(), 0);
             picker.set_selected(index);
             dialog.emit_by_name::<()>("response", &[&response]);
-            assert_eq!(rx.try_recv().unwrap().as_deref(), expected);
+            match expected {
+                Some(id) => assert_eq!(rx.try_recv().unwrap(), id),
+                None => assert_eq!(
+                    rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ),
+            }
         }
     }
 }

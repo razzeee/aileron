@@ -5,18 +5,29 @@ pub(crate) use audio::{AudioFormat, PcmFanout, PcmSink, PwPlayback, WavSink};
 
 use anyhow::{Result, bail};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Default)]
-pub(crate) struct CancellationToken(Arc<AtomicBool>);
+pub(crate) struct CancellationToken(tokio::sync::watch::Sender<bool>);
 
 impl CancellationToken {
     pub(crate) fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.send_replace(true);
     }
 
     pub(crate) fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        *self.0.borrow()
+    }
+
+    pub(crate) async fn until_cancelled<F: std::future::Future>(
+        &self,
+        future: F,
+    ) -> Option<F::Output> {
+        let mut receiver = self.0.subscribe();
+        tokio::select! {
+            biased;
+            _ = receiver.wait_for(|cancelled| *cancelled) => None,
+            value = future => Some(value),
+        }
     }
 }
 
@@ -75,6 +86,26 @@ pub(crate) fn run_ordered_synthesis(
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn cancel_interrupts_a_pending_portal_response() {
+        let token = CancellationToken::default();
+        let waiting = token.until_cancelled(std::future::pending::<()>());
+        tokio::pin!(waiting);
+        assert!(
+            futures_lite::future::poll_once(&mut waiting)
+                .await
+                .is_none()
+        );
+        token.cancel();
+        assert!(waiting.await.is_none());
+        assert!(
+            token
+                .until_cancelled(std::future::ready(()))
+                .await
+                .is_none()
+        );
+    }
 
     struct FakeSynthesizer {
         calls: Arc<Mutex<Vec<String>>>,
