@@ -72,7 +72,22 @@ pub(super) fn recover(store: &Path, key: &str) -> Result<()> {
     )
 }
 
+pub(super) fn pull_lock(store: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(store.join("pull.lock"))?)
+}
+
 pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
+    let staging = store.join("tmp");
+    if !staging.try_exists()? {
+        return Ok(());
+    }
+    let lock = pull_lock(store)?;
+    lock.lock()?;
     let dir = store.join("activations");
     if dir.try_exists()? {
         for entry in fs::read_dir(dir)? {
@@ -81,9 +96,21 @@ pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
                 recover(store, key)?;
             }
         }
-        if let Err(error) = super::blob_cache::prune(store) {
-            tracing::warn!(%error, "could not prune runtime blob cache after recovery");
+    }
+    for entry in fs::read_dir(staging)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name
+            .strip_prefix("oci-layout-")
+            .or_else(|| name.strip_prefix("rootfs-"))
+            .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+        {
+            remove_runtime_tree(&entry.path())?;
         }
+    }
+    if let Err(error) = super::blob_cache::prune(store) {
+        tracing::warn!(%error, "could not prune runtime blob cache after recovery");
     }
     Ok(())
 }
@@ -161,6 +188,14 @@ mod tests {
             fs::write(store.join("tmp/new/version"), "new").unwrap();
             fs::write(store.join("metadata/engine.json"), "old").unwrap();
             fs::write(store.join("next.json"), "new").unwrap();
+            let layout = store.join(format!(
+                "tmp/oci-layout-{}/blobs/sha256",
+                uuid::Uuid::new_v4()
+            ));
+            fs::create_dir_all(&layout).unwrap();
+            let blob = store.join("downloaded-blob");
+            fs::write(&blob, "compressed layer").unwrap();
+            fs::hard_link(&blob, layout.join("digest")).unwrap();
             if commit {
                 fs::write(store.join("commit"), "").unwrap();
             }
@@ -174,6 +209,7 @@ mod tests {
                 .unwrap();
             assert_eq!(status.code(), Some(23));
             recover_runtime_activations(store).unwrap();
+            assert_eq!(fs::metadata(blob).unwrap().nlink(), 1);
             let expected = if commit { "new" } else { "old" };
             assert_eq!(
                 fs::read_to_string(store.join("rootfs/engine/version")).unwrap(),

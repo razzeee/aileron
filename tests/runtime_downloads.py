@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -335,12 +336,21 @@ def check(root, registry, daemon):
             )
         )
         assert entry.read_bytes() == version
+        process.terminate()
+        process.wait(timeout=10)
+        abandoned = store / "tmp" / f"oci-layout-{uuid.uuid4()}"
+        staged_blobs = abandoned / "blobs/sha256"
+        staged_blobs.mkdir(parents=True)
+        (staged_blobs / cached_engine.name).hardlink_to(cached_engine)
+        process = subprocess.Popen([daemon], env=env, cwd=root)
+        wait_for(lambda: not abandoned.exists() and endpoint.exists())
         call("DeleteProfile", profile_id=legacy_id, force=True)
         for repo in ["llama-cpp", "whisper-cpp"]:
             call("DeleteProfile", profile_id=repo, force=True)
             result = call("PruneUnusedRuntimeImages")
             assert result["removed"] == [f"{registry}/{repo}:cpu"], result
         assert call("ListRuntimeImages")["cache_bytes"] == 0
+        assert not any(p.is_file() and p.stat().st_size for p in store.rglob("*"))
     finally:
         process.terminate()
         process.wait(timeout=10)
