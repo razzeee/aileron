@@ -102,6 +102,7 @@ impl Drop for MediaBudget<'_> {
 
 #[derive(Clone)]
 struct ResolvedSessionRuntime {
+    image_input: bool,
     request_id: Uuid,
     cancellation: RequestCancellation,
     app_id: String,
@@ -335,7 +336,10 @@ impl VarlinkInterface for InferenceHandler {
                     });
                 }
                 if !guard.config.allow_all
-                    && matches!(guard.permissions.check(&app_id, &use_case), Some(false))
+                    && guard
+                        .permissions
+                        .check(&app_id, crate::permissions::capability(&use_case))
+                        == Some(false)
                 {
                     return call.reply(ModelAvailability {
                         is_available: false,
@@ -444,16 +448,31 @@ impl VarlinkInterface for InferenceHandler {
                     }
                     result
                 }
-                Err(CreateSessionError::PermissionPromptRequired(app_id, use_case)) => {
-                    call.reply_permission_prompt_required(app_id, use_case)
+                Err(error) => error.reply(call),
+            }
+        })
+    }
+
+    fn enable_image_input(
+        &self,
+        call: &mut dyn aileron_varlink::inference::Call_EnableImageInput,
+        session_id: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            let mut guard = self.state.0.lock().await;
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return call.reply_session_not_found(session_id);
+            };
+            if let Err(reason) = ensure_language_generation_use_case(&session.use_case) {
+                return call.reply_invalid_input(reason);
+            }
+            let app_id = session.app_id.clone();
+            match authorize_capability(&mut guard, &app_id, "vision.image_to_text") {
+                Ok(()) => {
+                    guard.sessions.get_mut(&session_id).unwrap().image_input = true;
+                    call.reply()
                 }
-                Err(CreateSessionError::PermissionDenied(app_id, use_case)) => {
-                    call.reply_permission_denied(app_id, use_case)
-                }
-                Err(CreateSessionError::ModelUnavailable(reason)) => {
-                    call.reply_model_unavailable(reason)
-                }
-                Err(CreateSessionError::InvalidInput(reason)) => call.reply_invalid_input(reason),
+                Err(error) => error.reply(call),
             }
         })
     }
@@ -808,6 +827,21 @@ enum CreateSessionError {
     InvalidInput(String),
 }
 
+impl CreateSessionError {
+    fn reply(self, call: &mut dyn VarlinkCallError) -> varlink::Result<()> {
+        match self {
+            Self::PermissionPromptRequired(app, capability) => {
+                call.reply_permission_prompt_required(app, capability)
+            }
+            Self::PermissionDenied(app, capability) => {
+                call.reply_permission_denied(app, capability)
+            }
+            Self::ModelUnavailable(reason) => call.reply_model_unavailable(reason),
+            Self::InvalidInput(reason) => call.reply_invalid_input(reason),
+        }
+    }
+}
+
 async fn create_session_record(
     state: &SharedState,
     app_id: String,
@@ -831,36 +865,23 @@ async fn create_session_record(
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
         CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
-    if guard.profiles.get(&profile_id).is_none() {
-        return Err(CreateSessionError::ModelUnavailable(format!(
+    let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
+        CreateSessionError::ModelUnavailable(format!(
             "assigned profile {profile_id} is not installed"
-        )));
-    }
+        ))
+    })?;
+    validate_runtime_profile_compatibility(&use_case, profile)
+        .map_err(CreateSessionError::ModelUnavailable)?;
 
-    if !guard.config.allow_all {
-        match guard.permissions.check(&app_id, &use_case) {
-            Some(true) => {}
-            Some(false) => return Err(CreateSessionError::PermissionDenied(app_id, use_case)),
-            None => {
-                if guard.config.auto_grant {
-                    tracing::info!("auto-granting {app_id} / {use_case} (AILERON_AUTO_GRANT)");
-                    if let Err(e) = guard
-                        .permissions
-                        .set(app_id.clone(), use_case.clone(), true)
-                    {
-                        tracing::warn!("failed to persist auto-grant: {e}");
-                    }
-                } else {
-                    return Err(CreateSessionError::PermissionPromptRequired(
-                        app_id, use_case,
-                    ));
-                }
-            }
-        }
-    }
+    authorize_capability(
+        &mut guard,
+        &app_id,
+        crate::permissions::capability(&use_case),
+    )?;
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
+        image_input: false,
         numbered_requests: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
@@ -883,6 +904,34 @@ async fn create_session_record(
 
 fn is_supported_use_case(use_case: &str) -> bool {
     crate::manifests::SUPPORTED_USE_CASES.contains(&use_case)
+}
+
+fn authorize_capability(
+    guard: &mut crate::state::Inner,
+    app: &str,
+    capability: &str,
+) -> Result<(), CreateSessionError> {
+    if guard.config.allow_all {
+        return Ok(());
+    }
+    match guard.permissions.check(app, capability) {
+        Some(true) => Ok(()),
+        Some(false) => Err(CreateSessionError::PermissionDenied(
+            app.into(),
+            capability.into(),
+        )),
+        None if guard.config.auto_grant => {
+            tracing::info!("auto-granting {app} / {capability} (AILERON_AUTO_GRANT)");
+            guard
+                .permissions
+                .set(app.into(), capability.into(), true)
+                .map_err(|e| CreateSessionError::ModelUnavailable(e.to_string()))
+        }
+        None => Err(CreateSessionError::PermissionPromptRequired(
+            app.into(),
+            capability.into(),
+        )),
+    }
 }
 
 fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str) -> Option<String> {
@@ -1615,17 +1664,7 @@ fn normalize_part(
                 mime_type,
             },
         ),
-        "input_audio" => media_part(
-            object,
-            media_paths,
-            index,
-            budget,
-            "audio/",
-            |data, mime_type| InputPart::InputAudio {
-                audio: data,
-                mime_type,
-            },
-        ),
+        "input_audio" => Err("audio input is not supported for language generation".into()),
         other => Err(format!("content part {index} has unsupported type {other}")),
     }
 }
@@ -1950,6 +1989,7 @@ async fn resolve_request_runtime(
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
+                image_input: session.image_input,
                 request_id,
                 cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
                 app_id: session.app_id.clone(),
@@ -1968,9 +2008,10 @@ async fn resolve_request_runtime(
         }
         None => return Err(ResolveSessionError::SessionNotFound(session_id.to_string())),
     };
-    let _ = guard
-        .permissions
-        .touch(&resolved.app_id, &resolved.use_case);
+    let _ = guard.permissions.touch(
+        &resolved.app_id,
+        crate::permissions::capability(&resolved.use_case),
+    );
     drop(guard);
     tracing::info!(event = "inference_resolved", session_id, request_id = %resolved.request_id, profile_id = %resolved.profile_id,
         resolve_ms = observability::elapsed_ms(started_at), "resolved inference session");
@@ -2709,6 +2750,9 @@ fn validate_runtime_profile_compatibility(
             profile.profile_id
         ));
     }
+    if !super::models::runtime_can_handle_use_case(&profile.runtime_id, use_case) {
+        return Err(format!("{use_case} requires a dedicated vision backend"));
+    }
     if profile.runtime_id != "vision-foundation" {
         return Ok(());
     }
@@ -2946,15 +2990,8 @@ fn parse_execution_mode(value: &str) -> Result<RequestExecutionMode, String> {
 }
 
 fn is_language_generation_use_case(use_case: &str) -> bool {
-    matches!(
-        use_case,
-        "language.summarize"
-            | "language.translate"
-            | "language.rephrase"
-            | "language.classify"
-            | "language.extract"
-            | "language.analyze"
-    )
+    is_supported_use_case(use_case)
+        && crate::permissions::capability(use_case) == "language.generate"
 }
 
 fn ensure_language_generation_use_case(use_case: &str) -> Result<(), String> {
@@ -3174,7 +3211,7 @@ mod tests {
     #[test]
     fn stream_input_rejects_out_of_range_fd_index() {
         let error = normalize_stream_input(
-            r#"[{"type":"input_audio","fd_index":1,"mime_type":"audio/wav"}]"#,
+            r#"[{"type":"input_image","fd_index":1,"mime_type":"image/png"}]"#,
             &[],
             &mut MediaBudget::default(),
         )

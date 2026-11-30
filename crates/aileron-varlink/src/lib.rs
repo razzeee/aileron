@@ -3,7 +3,7 @@
 /// The four interfaces are:
 /// - `aileron.Inference`   – create sessions, generate text, transcribe audio, describe images
 /// - `aileron.Models`      – list, pull, delete, and assign OCI images
-/// - `aileron.Permissions` – per-app, per-use-case permission records
+/// - `aileron.Permissions` – per-app, per-capability permission records
 /// - `aileron.Sessions`    – inspect and kill active inference sessions
 ///
 /// Generated source files are produced by `varlink_generator::cargo_build` and

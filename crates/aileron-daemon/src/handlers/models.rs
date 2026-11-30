@@ -1030,15 +1030,18 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
     Ok(())
 }
 
-fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> bool {
+pub(super) fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> bool {
     match runtime_id {
         WHISPER_RUNTIME_ID => manifests::WHISPER_USE_CASES.contains(&use_case),
         LLAMA_RUNTIME_ID => {
             use_case.starts_with("language.")
                 || manifests::LLAMA_VISION_USE_CASES.contains(&use_case)
         }
-        "vision-foundation" => true,
-        _ => use_case != "vision.segment",
+        "vision-foundation" | "stub" => true,
+        _ => !matches!(
+            use_case,
+            "vision.detect" | "vision.segment" | "vision.depth"
+        ),
     }
 }
 
@@ -4654,7 +4657,7 @@ mod tests {
     }
 
     #[test]
-    fn multimodal_profile_can_use_detect_but_not_segment() {
+    fn generative_vision_profile_cannot_use_narrow_detection_or_segmentation_grants() {
         let profile = profile_with_runtime_and_use_cases(
             "llm-vision-whisper",
             &[
@@ -4665,7 +4668,7 @@ mod tests {
             ],
         );
 
-        assert!(profile_supports_use_case(&profile, "vision.detect"));
+        assert!(!profile_supports_use_case(&profile, "vision.detect"));
         assert!(!profile_supports_use_case(&profile, "vision.segment"));
         assert!(validate_profile_use_case_compatibility(&profile).is_err());
     }

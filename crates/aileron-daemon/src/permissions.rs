@@ -1,4 +1,4 @@
-/// Per-app, per-use-case permission records.
+/// Per-app, per-capability permission records.
 ///
 /// Persisted at `$XDG_DATA_HOME/aileron/permissions.json`.
 use std::collections::HashMap;
@@ -21,7 +21,16 @@ pub struct PermissionEntry {
     pub last_used: Option<String>,
 }
 
-/// Key = "<app_id>/<use_case>"
+pub(crate) fn capability(use_case: &str) -> &str {
+    match use_case {
+        "language.summarize" | "language.translate" | "language.rephrase" | "language.classify"
+        | "language.extract" | "language.analyze" => "language.generate",
+        "vision.describe" | "vision.ocr" => "vision.image_to_text",
+        other => other,
+    }
+}
+
+/// Key = "<app_id>/<capability>"
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PermissionStore(pub HashMap<String, PermissionEntry>);
 
@@ -98,37 +107,39 @@ impl PermissionStore {
         result
     }
 
-    fn key(app_id: &str, use_case: &str) -> String {
-        format!("{}/{}", app_id, use_case)
+    fn key(app_id: &str, capability: &str) -> String {
+        format!("{}/{}", app_id, capability)
     }
 
     /// Check if permission is explicitly granted.
     /// Returns `None` if no entry exists (i.e., permission prompt needed).
-    pub fn check(&self, app_id: &str, use_case: &str) -> Option<bool> {
-        self.0.get(&Self::key(app_id, use_case)).map(|e| e.allowed)
+    pub fn check(&self, app_id: &str, capability: &str) -> Option<bool> {
+        self.0
+            .get(&Self::key(app_id, capability))
+            .map(|e| e.allowed)
     }
 
-    /// Record a denied permission entry when an app asks for a new use-case.
+    /// Record a denied permission entry when an app asks for a new capability.
     /// This lets management UIs show first-use denials without granting access.
-    pub fn deny_if_missing(&mut self, app_id: &str, use_case: &str) -> Result<()> {
-        self.deny_if_missing_with_save(app_id, use_case, Self::save)
+    pub fn deny_if_missing(&mut self, app_id: &str, capability: &str) -> Result<()> {
+        self.deny_if_missing_with_save(app_id, capability, Self::save)
     }
 
     fn deny_if_missing_with_save(
         &mut self,
         app_id: &str,
-        use_case: &str,
+        capability: &str,
         save: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
         let mut next = self.clone();
-        if next.insert_denied_if_missing(app_id, use_case) {
+        if next.insert_denied_if_missing(app_id, capability) {
             return self.commit_next(next, save);
         }
         Ok(())
     }
 
-    fn insert_denied_if_missing(&mut self, app_id: &str, use_case: &str) -> bool {
-        let key = Self::key(app_id, use_case);
+    fn insert_denied_if_missing(&mut self, app_id: &str, capability: &str) -> bool {
+        let key = Self::key(app_id, capability);
         if self.0.contains_key(&key) {
             return false;
         }
@@ -143,30 +154,30 @@ impl PermissionStore {
     }
 
     /// Set a permission entry and persist.
-    pub fn set(&mut self, app_id: String, use_case: String, allowed: bool) -> Result<()> {
-        self.set_to_path(&app_id, &use_case, allowed, &Self::path())
+    pub fn set(&mut self, app_id: String, capability: String, allowed: bool) -> Result<()> {
+        self.set_to_path(&app_id, &capability, allowed, &Self::path())
     }
 
     pub(crate) fn set_to_path(
         &mut self,
         app_id: &str,
-        use_case: &str,
+        capability: &str,
         allowed: bool,
         path: &Path,
     ) -> Result<()> {
-        self.set_to_path_with_sync(app_id, use_case, allowed, path, std::fs::File::sync_all)
+        self.set_to_path_with_sync(app_id, capability, allowed, path, std::fs::File::sync_all)
     }
 
     pub(crate) fn set_to_path_with_sync(
         &mut self,
         app_id: &str,
-        use_case: &str,
+        capability: &str,
         allowed: bool,
         path: &Path,
         sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> Result<()> {
         let mut next = self.clone();
-        let key = Self::key(app_id, use_case);
+        let key = Self::key(app_id, capability);
         let entry = next.0.entry(key).or_insert(PermissionEntry {
             allowed,
             last_used: None,
@@ -190,17 +201,17 @@ impl PermissionStore {
     }
 
     /// Touch last-used timestamp for an entry.
-    pub fn touch(&mut self, app_id: &str, use_case: &str) -> Result<()> {
-        self.touch_with_save(app_id, use_case, Self::save)
+    pub fn touch(&mut self, app_id: &str, capability: &str) -> Result<()> {
+        self.touch_with_save(app_id, capability, Self::save)
     }
 
     fn touch_with_save(
         &mut self,
         app_id: &str,
-        use_case: &str,
+        capability: &str,
         save: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<()> {
-        let key = Self::key(app_id, use_case);
+        let key = Self::key(app_id, capability);
         let mut next = self.clone();
         if let Some(entry) = next.0.get_mut(&key) {
             entry.last_used = Some(chrono::Utc::now().to_rfc3339());
@@ -209,15 +220,15 @@ impl PermissionStore {
         Ok(())
     }
 
-    /// List all entries as a flat vec of (app_id, use_case, entry) tuples.
+    /// List all entries as a flat vec of (app_id, capability, entry) tuples.
     pub fn list(&self) -> Vec<(String, String, &PermissionEntry)> {
         self.0
             .iter()
             .filter_map(|(k, v)| {
                 let mut parts = k.splitn(2, '/');
                 let app_id = parts.next()?.to_string();
-                let use_case = parts.next()?.to_string();
-                Some((app_id, use_case, v))
+                let capability = parts.next()?.to_string();
+                Some((app_id, capability, v))
             })
             .collect()
     }
@@ -398,10 +409,10 @@ mod tests {
     fn denied_first_use_is_listed_for_later_approval() {
         let mut store = PermissionStore::default();
 
-        assert!(store.insert_denied_if_missing("org.aileron.Demo", "language.extract"));
+        assert!(store.insert_denied_if_missing("org.aileron.Demo", "language.generate"));
 
         assert_eq!(
-            store.check("org.aileron.Demo", "language.extract"),
+            store.check("org.aileron.Demo", "language.generate"),
             Some(false)
         );
     }
@@ -413,36 +424,36 @@ mod tests {
             "org.example.App".to_string(),
             "dev.test.Client".to_string(),
         ]));
-        let use_case = tc.draw(gs::sampled_from(vec![
-            "language.extract".to_string(),
+        let capability = tc.draw(gs::sampled_from(vec![
+            "language.generate".to_string(),
             "speech.transcribe".to_string(),
-            "vision.describe".to_string(),
+            "vision.image_to_text".to_string(),
         ]));
         let mut store = PermissionStore::default();
 
-        assert!(store.insert_denied_if_missing(&app_id, &use_case));
+        assert!(store.insert_denied_if_missing(&app_id, &capability));
 
-        assert_eq!(store.check(&app_id, &use_case), Some(false));
+        assert_eq!(store.check(&app_id, &capability), Some(false));
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.list()[0].0, app_id);
-        assert_eq!(store.list()[0].1, use_case);
+        assert_eq!(store.list()[0].1, capability);
     }
 
     #[test]
     fn denied_first_use_does_not_override_existing_grant() {
         let mut store = PermissionStore::default();
         store.0.insert(
-            PermissionStore::key("org.aileron.Demo", "language.extract"),
+            PermissionStore::key("org.aileron.Demo", "language.generate"),
             PermissionEntry {
                 allowed: true,
                 last_used: None,
             },
         );
 
-        assert!(!store.insert_denied_if_missing("org.aileron.Demo", "language.extract"));
+        assert!(!store.insert_denied_if_missing("org.aileron.Demo", "language.generate"));
 
         assert_eq!(
-            store.check("org.aileron.Demo", "language.extract"),
+            store.check("org.aileron.Demo", "language.generate"),
             Some(true)
         );
     }
@@ -452,17 +463,17 @@ mod tests {
         let allowed = tc.draw(gs::booleans());
         let mut store = PermissionStore::default();
         store.0.insert(
-            PermissionStore::key("org.aileron.Demo", "language.extract"),
+            PermissionStore::key("org.aileron.Demo", "language.generate"),
             PermissionEntry {
                 allowed,
                 last_used: None,
             },
         );
 
-        assert!(!store.insert_denied_if_missing("org.aileron.Demo", "language.extract"));
+        assert!(!store.insert_denied_if_missing("org.aileron.Demo", "language.generate"));
 
         assert_eq!(
-            store.check("org.aileron.Demo", "language.extract"),
+            store.check("org.aileron.Demo", "language.generate"),
             Some(allowed)
         );
     }

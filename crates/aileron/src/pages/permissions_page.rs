@@ -1,4 +1,4 @@
-/// Permissions page — per-app, per-use-case toggles with last-used timestamps.
+/// Permissions page: per-app capability toggles with last-used timestamps.
 use chrono::{DateTime, Local, TimeZone};
 use gtk4::prelude::*;
 use gtk4::{ListBox, ScrolledWindow};
@@ -96,7 +96,18 @@ fn refresh_permissions(list_box: &ListBox) {
             }
             for perm in &reply.permissions {
                 let row = SwitchRow::builder()
-                    .title(&perm.use_case)
+                    .title(match perm.capability.as_str() {
+                        "language.generate" => "Generate text",
+                        "language.embed" => "Compute text embeddings",
+                        "speech.transcribe" => "Transcribe speech",
+                        "speech.translate" => "Translate speech into English",
+                        "speech.synthesize" => "Synthesize speech",
+                        "vision.image_to_text" => "Generate text from images",
+                        "vision.detect" => "Detect objects in images",
+                        "vision.segment" => "Segment objects in images",
+                        "vision.depth" => "Estimate depth in images",
+                        other => other,
+                    })
                     .active(perm.allowed)
                     .build();
                 let subtitle = match &perm.last_used {
@@ -110,7 +121,7 @@ fn refresh_permissions(list_box: &ListBox) {
                 row.set_subtitle(&subtitle);
 
                 let app_id = perm.app_id.clone();
-                let use_case = perm.use_case.clone();
+                let capability = perm.capability.clone();
                 let permissions_list = list_box.clone();
                 row.connect_active_notify(move |switch| {
                     use aileron_varlink::aileron_Permissions::VarlinkClientInterface;
@@ -120,7 +131,7 @@ fn refresh_permissions(list_box: &ListBox) {
                         .and_then(|conn| {
                             let mut c =
                                 aileron_varlink::aileron_Permissions::VarlinkClient::new(conn);
-                            c.set_app_permission(app_id.clone(), use_case.clone(), allowed)
+                            c.set_app_permission(app_id.clone(), capability.clone(), allowed, None)
                                 .call()
                                 .map_err(|error| error.to_string())
                         });

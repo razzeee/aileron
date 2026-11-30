@@ -107,6 +107,7 @@ impl NumberedRequests {
 
 #[derive(Debug, Clone)]
 pub struct Session {
+    pub image_input: bool,
     pub numbered_requests: NumberedRequests,
     pub tools: Arc<StdMutex<crate::tool_conversations::ToolConversation>>,
     pub session_id: String,

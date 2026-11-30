@@ -170,7 +170,7 @@ def main():
                 result = json.loads(response.split(b"\0", 1)[0])
                 if expected_error:
                     assert result.get("error") == expected_error, result
-                    return
+                    return result.get("parameters", {})
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
@@ -198,7 +198,7 @@ def main():
             runtime_id="llm-vision-whisper",
             artifact_path=str(artifacts),
             runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
-            use_cases=[use_case, "speech.transcribe", "vision.describe"],
+            use_cases=[use_case, "language.translate", "speech.transcribe", "vision.describe"],
             installed_at="2026-01-01T00:00:00Z",
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
@@ -208,7 +208,7 @@ def main():
         (data / "permissions.json").write_text(
             json.dumps(
                 {
-                    f"{app_id}/{use_case}": {"allowed": False, "last_used": None},
+                    f"{app_id}/language.generate": {"allowed": False, "last_used": None},
                 }
             )
         )
@@ -256,6 +256,9 @@ def main():
             denied = create_session(bus, "denied")
             assert denied is not None and denied.response == 2, denied
             assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
+            denied = create_session(bus, "translation_denied", task="language.translate")
+            assert denied.response == 2
+            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied"
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             print(
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
@@ -264,7 +267,7 @@ def main():
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,
-                use_case=use_case,
+                capability="language.generate",
                 allowed=True,
             )
             direct = management(
@@ -275,6 +278,34 @@ def main():
             )
             assert direct["request_scoped_cancellation"]
             direct_id = direct["session_id"]
+            management(
+                "aileron.Inference.EnableImageInput",
+                session_id=direct_id,
+                expected_error="aileron.Inference.PermissionPromptRequired",
+            )
+            management(
+                "aileron.Permissions.SetAppPermission",
+                app_id=app_id,
+                capability="vision.image_to_text",
+                allowed=False,
+            )
+            management(
+                "aileron.Inference.EnableImageInput",
+                session_id=direct_id,
+                expected_error="aileron.Inference.PermissionDenied",
+            )
+            rejected = management(
+                "aileron.Inference.MeasureRequest",
+                session_id=direct_id,
+                input_json='[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]',
+                media_paths=[str(root / "unread-image")],
+                guided=False,
+                fields=[],
+                tools=[],
+                options={},
+                expected_error="aileron.Inference.InvalidInput",
+            )
+            assert "image-to-text" in rejected["reason"], rejected
             management(
                 "aileron.Inference.CancelRequest",
                 session_id=direct_id,
@@ -394,7 +425,7 @@ def main():
                  "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
             ):
                 management("aileron.Permissions.SetAppPermission",
-                           app_id=app_id, use_case=task, allowed=True)
+                           app_id=app_id, capability="vision.image_to_text" if portal == "Vision" else task, allowed=True)
                 created = create_session(bus, method, portal, task)
                 assert created.response == 0, created
                 media_session = xdp.Session.from_response(bus, created)
@@ -568,20 +599,20 @@ def main():
             print("PASS: public client disconnect removes real daemon session")
 
             revoked_sessions = []
-            for token in ("revoke_first", "revoke_second"):
-                response = create_session(bus, token)
+            for token, task in (("revoke_first", use_case), ("revoke_second", "language.translate")):
+                response = create_session(bus, token, task=task)
                 assert response is not None and response.response == 0, response
                 revoked_sessions.append(xdp.Session.from_response(bus, response))
             assert len(management("aileron.Sessions.ListActive")["sessions"]) == 2
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,
-                use_case=use_case,
+                capability="language.generate",
                 allowed=False,
             )
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             persisted = json.loads((data / "permissions.json").read_text())
-            assert persisted[f"{app_id}/{use_case}"]["allowed"] is False
+            assert persisted[f"{app_id}/language.generate"]["allowed"] is False
             denied = create_session(bus, "revoked_permission")
             assert denied is not None and denied.response == 2, denied
             assert (
@@ -593,7 +624,7 @@ def main():
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,
-                use_case=use_case,
+                capability="language.generate",
                 allowed=True,
             )
             for revoked in revoked_sessions:

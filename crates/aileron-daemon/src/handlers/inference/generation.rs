@@ -205,6 +205,11 @@ async fn generate(
     .await
     .map_err(GenerationError::from)?;
     let guided = request.fields.is_some();
+    if !request.media_paths.is_empty() && !resolved.image_input {
+        return Err(GenerationError::InvalidInput(
+            "image input requires an authorized image-to-text session capability".into(),
+        ));
+    }
     let mut media_budget = MediaBudget::default();
     let input = if guided {
         normalize_guided_input(&request.input, &request.media_paths, &mut media_budget)

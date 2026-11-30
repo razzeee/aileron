@@ -161,6 +161,9 @@ method CreateSession(app_id: string, use_case: string, instructions: string) -> 
 # only moves that latency earlier and does not warm a specific method or payload.
 method Prewarm(session_id: string) -> ()
 
+# Enable image-bearing generation on this session after checking image-to-text consent.
+method EnableImageInput(session_id: string) -> ()
+
 # Stream generation events. Session must have been created with a language generation use_case.
 # input_json is either content-part shorthand or a role-message array. A role-message
 # array is [{"role":"user|assistant|system|tool","content":[parts...]}].
@@ -242,8 +245,8 @@ method CancelRequest(session_id: string, request_number: int) -> ()
 # End a session. The per-profile container remains pooled until idle timeout.
 method EndSession(session_id: string) -> ()
 
-error PermissionPromptRequired(app_id: string, use_case: string)
-error PermissionDenied(app_id: string, use_case: string)
+error PermissionPromptRequired(app_id: string, capability: string)
+error PermissionDenied(app_id: string, capability: string)
 error SessionNotFound(session_id: string)
 error ModelUnavailable(reason: string)
 error InvalidGenerationOptions(reason: string)
