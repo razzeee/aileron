@@ -27,7 +27,7 @@ reqwest         = { workspace = true }
 sha2            = { workspace = true }
 tar             = { workspace = true }
 ocirender       = { workspace = true }
-rustix          = { version = "1", features = ["event"] }
+rustix          = { version = "1", features = ["event", "fs"] }
 base64          = { workspace = true }
 
 [dev-dependencies]

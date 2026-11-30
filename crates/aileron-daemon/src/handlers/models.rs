@@ -2126,7 +2126,12 @@ async fn set_install_bytes(
     if install.cancel_requested {
         anyhow::bail!("install cancelled for {profile_id}");
     }
+    if install.bytes_pulled == bytes {
+        return Ok(());
+    }
+    // A reused prefix or a restart is not a network transfer rate sample.
     install.bytes_pulled = bytes;
+    install.samples.clear();
     install.samples.push_back(InstallSample {
         at: chrono::Utc::now(),
         bytes_pulled: bytes,
@@ -3043,13 +3048,15 @@ async fn install_artifacts(
     }
 
     let temp_dir = ArtifactStagingDir::new(target_dir)?;
-    download_artifacts_to_temp(state, profile_id, &temp_dir.0, artifacts).await?;
+    download_artifacts_to_temp(state, profile_id, target_dir, &temp_dir.0, artifacts).await?;
     ensure_install_not_cancelled(state, profile_id).await?;
 
     if target_dir.exists() {
-        std::fs::remove_dir_all(target_dir)?;
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, &temp_dir.0, CWD, target_dir, RenameFlags::EXCHANGE)?;
+    } else {
+        std::fs::rename(&temp_dir.0, target_dir)?;
     }
-    std::fs::rename(&temp_dir.0, target_dir)?;
     Ok(())
 }
 
@@ -3095,12 +3102,18 @@ async fn artifacts_match(
 async fn download_artifacts_to_temp(
     state: &SharedState,
     profile_id: &str,
+    target_dir: &Path,
     temp_dir: &std::path::Path,
     artifacts: &[ManifestArtifact],
 ) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
-    use tokio::io::AsyncWriteExt;
 
+    let client = reqwest::Client::builder().build()?;
+    let target_name = target_dir
+        .file_name()
+        .context("missing model target name")?;
+    let target_key = hex_digest(&Sha256::digest(target_name.as_encoded_bytes()));
+    let mut completed = 0;
     for artifact in artifacts {
         ensure_install_not_cancelled(state, profile_id).await?;
         update_install_status(
@@ -3114,51 +3127,195 @@ async fn download_artifacts_to_temp(
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let mut response = reqwest::get(&artifact.url).await?.error_for_status()?;
-        let mut file = tokio::fs::File::create(&dest).await?;
-        let mut hasher = Sha256::new();
-        let mut downloaded = 0_u64;
-
-        while let Some(chunk) = response.chunk().await? {
-            ensure_install_not_cancelled(state, profile_id).await?;
-            downloaded = downloaded.saturating_add(chunk.len() as u64);
-            if artifact.size_bytes > 0 && downloaded > artifact.size_bytes {
-                anyhow::bail!(
-                    "size mismatch for {}: expected {} bytes, received more",
-                    artifact.filename,
-                    artifact.size_bytes
-                );
+        let digest = artifact.sha256.to_ascii_lowercase();
+        anyhow::ensure!(
+            digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid artifact SHA-256"
+        );
+        let partial = target_dir.with_file_name(format!(".aileron-{target_key}-{digest}.part"));
+        // Work in private staging. Only a retryable interruption moves the file
+        // back out; cancellation and integrity failures use normal staging cleanup.
+        match std::fs::rename(&partial, &dest) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let transfer = download_weight(&client, state, profile_id, artifact, &dest, completed);
+        tokio::pin!(transfer);
+        let result = loop {
+            tokio::select! {
+                result = &mut transfer => break result,
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                    ensure_install_not_cancelled(state, profile_id).await?;
+                }
             }
+        };
+        ensure_install_not_cancelled(state, profile_id).await?;
+        match result {
+            Ok(bytes) => completed += bytes,
+            Err(error) => {
+                if (error.is::<reqwest::Error>() || error.is::<IncompleteWeight>())
+                    && dest.metadata().is_ok_and(|meta| meta.len() > 0)
+                {
+                    std::fs::rename(&dest, &partial)?;
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("incomplete weight: expected {expected} bytes, received {received}")]
+struct IncompleteWeight {
+    expected: u64,
+    received: u64,
+}
+
+// An open-ended request must cover the entire remaining suffix.
+fn resumed_weight_size(response: &reqwest::Response, offset: u64, size: u64) -> Option<u64> {
+    use reqwest::header::CONTENT_RANGE;
+    let mut headers = response.headers().get_all(CONTENT_RANGE).iter();
+    let header = headers.next()?.to_str().ok()?;
+    if headers.next().is_some() {
+        return None;
+    }
+    let (range, total) = header.strip_prefix("bytes ")?.split_once('/')?;
+    if !total.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let total: u64 = total.parse().ok()?;
+    if offset >= total
+        || (size != 0 && total != size)
+        || range != format!("{offset}-{}", total - 1)
+        || response
+            .content_length()
+            .is_some_and(|len| len != total - offset)
+    {
+        return None;
+    }
+    Some(total)
+}
+
+async fn download_weight(
+    client: &reqwest::Client,
+    state: &SharedState,
+    profile_id: &str,
+    artifact: &ManifestArtifact,
+    dest: &Path,
+    completed: u64,
+) -> anyhow::Result<u64> {
+    use reqwest::{StatusCode, header};
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dest)
+        .await?;
+    let size = artifact.size_bytes;
+    let mut offset = file.metadata().await?.len();
+    let mut hasher = Sha256::new();
+    if offset > 0 && (size == 0 || offset <= size) {
+        let mut buffer = vec![0; 1024 * 1024];
+        loop {
+            let count = file.read(&mut buffer).await?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        if (size == 0 || size == offset)
+            && hex_digest(&hasher.clone().finalize()).eq_ignore_ascii_case(&artifact.sha256)
+        {
+            set_install_bytes(state, profile_id, completed + offset).await?;
+            return Ok(offset);
+        }
+    }
+    if size != 0 && offset >= size {
+        offset = 0;
+    }
+
+    loop {
+        let mut request = client
+            .get(&artifact.url)
+            .header(header::ACCEPT_ENCODING, "identity");
+        if offset > 0 {
+            request = request.header(header::RANGE, format!("bytes={offset}-"));
+        }
+        let mut response = request.send().await?;
+        let expected = match response.status() {
+            StatusCode::OK => {
+                offset = 0;
+                size
+            }
+            StatusCode::PARTIAL_CONTENT if offset > 0 => {
+                if let Some(total) = resumed_weight_size(&response, offset, size) {
+                    total
+                } else {
+                    offset = 0;
+                    continue;
+                }
+            }
+            StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 => {
+                offset = 0;
+                continue;
+            }
+            status => {
+                response.error_for_status()?;
+                anyhow::bail!("unexpected weight download status: {status}");
+            }
+        };
+        if offset == 0 {
+            file.set_len(0).await?;
+            file.rewind().await?;
+            hasher = Sha256::new();
+        }
+        set_install_bytes(state, profile_id, completed + offset).await?;
+        let mut downloaded = offset;
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(error) => {
+                    file.flush().await?;
+                    return Err(error.into());
+                }
+            };
+            downloaded += chunk.len() as u64;
+            anyhow::ensure!(
+                expected == 0 || downloaded <= expected,
+                "size mismatch for {}",
+                artifact.filename
+            );
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
             add_install_bytes(state, profile_id, chunk.len() as u64).await?;
         }
-
-        if artifact.size_bytes > 0 && downloaded != artifact.size_bytes {
-            anyhow::bail!(
-                "size mismatch for {}: expected {} bytes, got {}",
-                artifact.filename,
-                artifact.size_bytes,
-                downloaded
-            );
-        }
-
         file.flush().await?;
-        let actual = hasher
-            .finalize()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
-        if actual != artifact.sha256.to_lowercase() {
-            anyhow::bail!(
-                "checksum mismatch for {}: expected {}, got {}",
-                artifact.filename,
-                artifact.sha256,
-                actual
-            );
+        if expected != 0 && downloaded < expected {
+            return Err(IncompleteWeight {
+                expected,
+                received: downloaded,
+            }
+            .into());
         }
+        let actual = hex_digest(&hasher.finalize_reset());
+        if actual.eq_ignore_ascii_case(&artifact.sha256) {
+            return Ok(downloaded);
+        }
+        anyhow::ensure!(
+            offset > 0,
+            "checksum mismatch for {}: expected {}, got {actual}",
+            artifact.filename,
+            artifact.sha256
+        );
+        offset = 0;
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3246,12 +3403,8 @@ mod tests {
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
 
-    #[tokio::test]
-    async fn queued_artifact_install_observes_cancel_install_flag() {
-        use std::future::{Future, poll_fn};
-        use std::task::Poll;
-
-        let state = SharedState(
+    fn install_test_state() -> SharedState {
+        SharedState(
             Arc::new(tokio::sync::Mutex::new(crate::state::Inner {
                 config: crate::config::Config {
                     allow_all: false,
@@ -3283,7 +3436,164 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
+        )
+    }
+
+    async fn serve_weight_response(
+        listener: &tokio::net::TcpListener,
+        range: Option<&str>,
+        response: &str,
+    ) -> tokio::net::TcpStream {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut socket).lines();
+        let mut requested_range = None;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: ") {
+                requested_range = Some(value.to_owned());
+            }
+        }
+        assert_eq!(requested_range.as_deref(), range);
+        socket.write_all(response.as_bytes()).await.unwrap();
+        socket
+    }
+
+    #[tokio::test]
+    async fn interrupted_weights_resume_or_restart_before_publish() {
+        use sha2::{Digest, Sha256};
+        const FULL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
+        for (reply, restart) in [
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef",
+                false,
+            ),
+            (FULL, false),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-4/6\r\nContent-Length: 3\r\n\r\ndef",
+                true,
+            ),
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\nbad",
+                true,
+            ),
+            (
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n",
+                true,
+            ),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("model.1");
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("weights"), b"previous").unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let artifacts = [ManifestArtifact {
+                role: "weights".into(),
+                filename: "weights".into(),
+                url: format!("http://{}/weights", listener.local_addr().unwrap()),
+                size_bytes: 6,
+                sha256: hex_digest(&Sha256::digest(b"abcdef")),
+            }];
+            let state = install_test_state();
+            begin_install(&state, "first", 6).await.unwrap();
+            let scenario = async {
+                let interrupt = async {
+                    let _socket = serve_weight_response(
+                        &listener,
+                        None,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc",
+                    )
+                    .await;
+                    while state.0.lock().await.installing_profiles["first"].bytes_pulled != 3 {
+                        tokio::task::yield_now().await;
+                    }
+                };
+                let (result, ()) = tokio::join!(
+                    install_artifacts(&state, "first", &target, &artifacts),
+                    interrupt
+                );
+                assert!(result.is_err());
+                assert_eq!(std::fs::read(target.join("weights")).unwrap(), b"previous");
+                begin_install(&state, "retry", 6).await.unwrap();
+                let retry = async {
+                    drop(serve_weight_response(&listener, Some("bytes=3-"), reply).await);
+                    if restart {
+                        drop(serve_weight_response(&listener, None, FULL).await);
+                    }
+                };
+                let (result, ()) = tokio::join!(
+                    install_artifacts(&state, "retry", &target, &artifacts),
+                    retry
+                );
+                result.unwrap();
+                assert_eq!(
+                    state.0.lock().await.installing_profiles["retry"].bytes_pulled,
+                    6
+                );
+                assert_eq!(std::fs::read(target.join("weights")).unwrap(), b"abcdef");
+                assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+            };
+            tokio::time::timeout(Duration::from_secs(10), scenario)
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_stalled_weight_discards_partial() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("model");
+        let state = install_test_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let artifacts = [ManifestArtifact {
+            role: "weights".into(),
+            filename: "weights".into(),
+            url: format!("http://{}/weights", listener.local_addr().unwrap()),
+            size_bytes: 6,
+            sha256: hex_digest(&Sha256::digest(b"abcdef")),
+        }];
+        begin_install(&state, "profile", 6).await.unwrap();
+        let cancel = async {
+            let socket = serve_weight_response(
+                &listener,
+                None,
+                "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc",
+            )
+            .await;
+            loop {
+                let mut guard = state.0.lock().await;
+                if guard.installing_profiles["profile"].bytes_pulled == 3 {
+                    request_cancel_install(&mut guard, "profile");
+                    return socket;
+                }
+                drop(guard);
+                tokio::task::yield_now().await;
+            }
+        };
+        let (result, _stalled_socket) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                install_artifacts(&state, "profile", &target, &artifacts),
+                cancel
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "install cancelled for profile"
         );
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn queued_artifact_install_observes_cancel_install_flag() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        let state = install_test_state();
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("model.1");
         begin_install(&state, "active", 0).await.unwrap();
