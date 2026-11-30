@@ -9,7 +9,7 @@
 ///   1. `AILERON_VARIANT` env var — explicit override
 ///   2. CUDA  — `nvidia-smi` reports a GPU
 ///   3. ROCm  — ROCm userspace reports a GPU
-///   4. Vulkan — `/dev/dri/renderD*` or `vulkaninfo` reports a device
+///   4. Vulkan — `/dev/dri/renderD*` or `vulkaninfo` reports a hardware device
 ///   5. CPU   — no accelerator detected
 use tracing::info;
 
@@ -148,12 +148,55 @@ fn has_rocm() -> bool {
 fn has_vulkan() -> bool {
     has_dri_render_node()
         || run("vulkaninfo", &["--summary"])
-            .map(|out| vulkaninfo_reports_device(&out))
+            .map(|out| vulkaninfo_reports_hardware_device(&out))
             .unwrap_or(false)
 }
 
-fn vulkaninfo_reports_device(output: &str) -> bool {
-    output.contains("deviceName") || output.contains("deviceType")
+fn vulkaninfo_reports_hardware_device(output: &str) -> bool {
+    let lines: Vec<_> = output.lines().map(str::trim).collect();
+    lines
+        .split(|line| line.starts_with("GPU") && line.ends_with(':'))
+        .any(|device| {
+            let mut has_hardware_name = false;
+            let mut has_gpu_type = false;
+            for line in device {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                let value = value.trim();
+                match key.trim() {
+                    "deviceName" if !value.is_empty() => {
+                        let name = value.to_ascii_lowercase();
+                        if [
+                            "llvmpipe",
+                            "lavapipe",
+                            "swiftshader",
+                            "software rasterizer",
+                            "microsoft basic render driver",
+                        ]
+                        .iter()
+                        .any(|marker| name.contains(marker))
+                        {
+                            return false;
+                        }
+                        // RADV can include the CPU model in an integrated GPU's name.
+                        has_hardware_name = !name.contains("core processor");
+                    }
+                    "deviceType" => {
+                        let kind = value
+                            .trim_start_matches("VK_PHYSICAL_DEVICE_TYPE_")
+                            .trim_start_matches("PHYSICAL_DEVICE_TYPE_");
+                        if kind == "CPU" {
+                            return false;
+                        }
+                        has_gpu_type =
+                            matches!(kind, "DISCRETE_GPU" | "INTEGRATED_GPU" | "VIRTUAL_GPU");
+                    }
+                    _ => {}
+                }
+            }
+            has_gpu_type || has_hardware_name
+        })
 }
 
 #[cfg(target_os = "linux")]
@@ -182,7 +225,6 @@ fn has_dri_render_node_in(dir: &std::path::Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
@@ -221,12 +263,46 @@ GPU0:
     deviceType        = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
 "#;
 
-        assert!(vulkaninfo_reports_device(output));
+        assert!(vulkaninfo_reports_hardware_device(output));
     }
 
     #[test]
     fn ignores_empty_vulkaninfo_summary() {
-        assert!(!vulkaninfo_reports_device("========\nVULKANINFO\n========"));
+        assert!(!vulkaninfo_reports_hardware_device(
+            "========\nVULKANINFO\n========"
+        ));
+    }
+
+    #[test]
+    fn ignores_vulkan_cpu_type_and_software_names() {
+        assert!(!vulkaninfo_reports_hardware_device(
+            "GPU0:\n deviceName = Generic device\n deviceType = PHYSICAL_DEVICE_TYPE_CPU"
+        ));
+        for name in [
+            "llvmpipe (LLVM 17.0.0, 256 bits)",
+            "Lavapipe",
+            "SwiftShader Device",
+            "Software Rasterizer",
+            "Microsoft Basic Render Driver",
+        ] {
+            let output = format!(
+                "GPU0:\n deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n deviceName = {name}"
+            );
+            assert!(!vulkaninfo_reports_hardware_device(&output), "{name}");
+        }
+        assert!(!vulkaninfo_reports_hardware_device(
+            "GPU0:\n deviceName = AMD Ryzen 7 9800X3D 8-Core Processor"
+        ));
+    }
+
+    #[test]
+    fn detects_hardware_alongside_software_in_either_order() {
+        let software = "deviceType = PHYSICAL_DEVICE_TYPE_CPU\n deviceName = llvmpipe";
+        let hardware = "deviceType = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n deviceName = AMD Ryzen 7 9800X3D 8-Core Processor (RADV RAPHAEL_MENDOCINO)";
+        for (first, second) in [(software, hardware), (hardware, software)] {
+            let output = format!("GPU0:\n {first}\nGPU1:\n {second}");
+            assert!(vulkaninfo_reports_hardware_device(&output));
+        }
     }
 
     #[cfg(target_os = "linux")]
