@@ -12,23 +12,25 @@ python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
 
 Use a new build destination. The builder copies the checked-out frontend source
-without editing the submodule or any existing build. It builds the libdex commit
-used by upstream CI into a local prefix. Distribution libdex 1.1.0 is insufficient:
-it lacks `dex_scheduler_spawnv`, despite satisfying the frontend's version check.
+without editing the submodule or any existing build. It builds libdex 1.2.0
+with GDBus support into a local prefix, matching upstream CI.
 GLib 2.88 or newer is also required. Nothing is installed into system directories.
 
 ## Coverage
 
 `run_frontend.py` executes the existing `test_model_portals.py` suite,
 with private session/system buses and temporary data directories supplied by its
-fixtures. It covers Language, SpokenLanguage and Vision using a private Varlink test daemon,
+fixtures. It checks that the experimental interfaces are absent by default, that
+the frontend can enable them individually, and that version-1 sandbox grants
+gate access. It covers Language1, SpokenLanguage1 and Vision1 using a private Varlink test daemon,
 including FD validation, signal routing/privacy, request cancellation, session
 ownership, caller disconnect, and late session creation.
 It also checks that allowing or denying the permission dialog persists the
 choice, while dismissing it or failing to launch it does not.
 Other upstream portal suites are not run by this command.
 
-`stack.py` uses the real frontend, daemon, and compiled Rust stub
+`stack.py` enables all three model portals in its private frontend environment
+and uses the real frontend, daemon, and compiled Rust stub
 inside the daemon's real crun container wrapper. Its CI checks cover:
 
 - Persisted permission denial returned through public D-Bus, with no daemon session.

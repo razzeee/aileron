@@ -17,7 +17,7 @@ from check_daemon import isolated_environment
 
 BUS="org.freedesktop.portal.Desktop"
 PATH="/org/freedesktop/portal/desktop"
-LANGUAGE="org.freedesktop.portal.Language"
+LANGUAGE="org.freedesktop.portal.experimental.Language1"
 REQUEST="org.freedesktop.portal.Request"
 
 
@@ -90,7 +90,10 @@ def main():
                     if time.monotonic()>deadline: raise RuntimeError("daemon did not start")
                     time.sleep(0.05)
                 bus=dbus.bus.BusConnection(env["DBUS_SESSION_BUS_ADDRESS"])
-                children.append(subprocess.Popen([str(args.frontend.resolve())],env=env,stdout=log,stderr=log))
+                flag = "XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL"
+                choices = filter(None, env.get(flag, "").split(",") + ["Language1", "SpokenLanguage1", "Vision1"])
+                frontend_env = {**env, flag: ",".join(dict.fromkeys(choices))}
+                children.append(subprocess.Popen([str(args.frontend.resolve())],env=frontend_env,stdout=log,stderr=log))
                 deadline=time.monotonic()+20
                 while not bus.name_has_owner(BUS):
                     if time.monotonic()>deadline: raise RuntimeError("frontend did not start")

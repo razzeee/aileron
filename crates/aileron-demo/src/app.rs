@@ -30,11 +30,11 @@ const APP_ID: &str = "org.aileron.Demo";
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
-const LANGUAGE_IFACE: &str = "org.freedesktop.portal.Language";
+const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language1";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
-const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.SpokenLanguage";
-const VISION_IFACE: &str = "org.freedesktop.portal.Vision";
+const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.SpokenLanguage1";
+const VISION_IFACE: &str = "org.freedesktop.portal.experimental.Vision1";
 static PORTAL_CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
 static USE_BACKGROUND_EXECUTION: AtomicBool = AtomicBool::new(false);
 
@@ -1175,10 +1175,15 @@ fn concise_error(message: &str) -> String {
         return "xdg-desktop-portal is not available for D-Bus activation. Install and start the patched xdg-desktop-portal with the Aileron portal interfaces enabled.".to_string();
     }
 
-    if message.contains("org.freedesktop.DBus.Error.UnknownInterface")
-        && message.contains("org.freedesktop.portal.Language")
+    if (message.contains("org.freedesktop.DBus.Error.UnknownInterface")
+        || message.contains("org.freedesktop.DBus.Error.UnknownMethod"))
+        && let Some(interface) = [LANGUAGE_IFACE, SPOKEN_LANGUAGE_IFACE, VISION_IFACE]
+            .into_iter()
+            .find(|interface| message.contains(interface))
     {
-        return "The running xdg-desktop-portal does not expose org.freedesktop.portal.Language. Rebuild and restart the patched xdg-desktop-portal, then ensure the Aileron implementation backend is configured.".to_string();
+        return format!(
+            "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language1,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
+        );
     }
 
     if message.contains("huggingface.co") && message.contains("ggml-") {
@@ -3260,13 +3265,19 @@ mod tests {
     }
 
     #[test]
-    fn explains_stale_portal_language_interface() {
-        let error = "org.freedesktop.DBus.Error.UnknownInterface: Unknown interface 'org.freedesktop.portal.Language'";
-
-        assert_eq!(
-            concise_error(error),
-            "The running xdg-desktop-portal does not expose org.freedesktop.portal.Language. Rebuild and restart the patched xdg-desktop-portal, then ensure the Aileron implementation backend is configured."
-        );
+    fn explains_missing_experimental_model_portals() {
+        for interface in [
+            "org.freedesktop.portal.experimental.Language1",
+            "org.freedesktop.portal.experimental.SpokenLanguage1",
+            "org.freedesktop.portal.experimental.Vision1",
+        ] {
+            let error = format!(
+                "org.freedesktop.DBus.Error.UnknownInterface: Unknown interface '{interface}'"
+            );
+            let explanation = concise_error(&error);
+            assert!(explanation.contains(interface));
+            assert!(explanation.contains("XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL"));
+        }
     }
 
     #[test]

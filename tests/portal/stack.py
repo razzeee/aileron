@@ -117,6 +117,7 @@ def main():
             # Stalled container I/O must not starve the async dispatcher.
             TOKIO_WORKER_THREADS="1",
             XDG_CURRENT_DESKTOP="aileron-test",
+            XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
             XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND="host",
             XDG_DESKTOP_PORTAL_TEST_HOST_APPID=app_id,
         )
@@ -237,9 +238,9 @@ def main():
             )
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
-            interface = xdp.get_portal_iface(bus, "Language")
+            interface = xdp.get_portal_iface(bus, "experimental.Language1")
 
-            def create_session(connection, token, portal="Language", task=use_case):
+            def create_session(connection, token, portal="experimental.Language1", task=use_case):
                 return xdp.Request(
                     connection, xdp.get_portal_iface(connection, portal)
                 ).call(
@@ -319,7 +320,7 @@ def main():
             match = bus.add_signal_receiver(
                 lambda *event: tokens.append(event),
                 signal_name="TokenReceived",
-                dbus_interface="org.freedesktop.portal.Language",
+                dbus_interface=interface.dbus_interface,
                 bus_name="org.freedesktop.portal.Desktop",
                 path="/org/freedesktop/portal/desktop",
             )
@@ -348,7 +349,7 @@ def main():
                 match = bus.add_signal_receiver(
                     lambda *event, events=events: events.append(event),
                     signal_name=name,
-                    dbus_interface="org.freedesktop.portal.Language",
+                    dbus_interface=interface.dbus_interface,
                     bus_name="org.freedesktop.portal.Desktop",
                     path="/org/freedesktop/portal/desktop",
                 )
@@ -387,9 +388,9 @@ def main():
             print("PASS: guided snapshots, terminal tool calls and tool-result continuation through the real stub")
 
             for portal, task, method, signal_name, fd_key, contents, expected in (
-                ("SpokenLanguage", "speech.transcribe", "StreamTranscribe",
+                ("experimental.SpokenLanguage1", "speech.transcribe", "StreamTranscribe",
                  "TranscriptionReceived", "audio_fd", bytes(640), "audio received"),
-                ("Vision", "vision.describe", "StreamDescribe", "VisionTextReceived",
+                ("experimental.Vision1", "vision.describe", "StreamDescribe", "VisionTextReceived",
                  "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
             ):
                 management("aileron.Permissions.SetAppPermission",
@@ -409,7 +410,7 @@ def main():
                     os.write(fd, contents)
                     os.lseek(fd, 0, os.SEEK_SET)
                     kwargs = {fd_key: dbus.types.UnixFd(fd)}
-                    if portal == "Vision":
+                    if portal == "experimental.Vision1":
                         kwargs["instructions"] = ""
                     response = xdp.Request(bus, xdp.get_portal_iface(bus, portal)).call(
                         method, session_handle=media_session.handle, **kwargs, options={}

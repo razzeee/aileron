@@ -22,7 +22,7 @@ subprocess.run(
     check=True,
 )
 subprocess.run(
-    ["git", "checkout", "--detach", "c81ea8719a4b257f2fd3fec34b6e16859400eed8"],
+    ["git", "checkout", "--detach", "e01b7764f44a556e3089dbdef9cf2833b62622bd"],
     cwd=destination / "libdex",
     check=True,
 )
