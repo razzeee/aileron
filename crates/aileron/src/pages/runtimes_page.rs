@@ -21,6 +21,12 @@ pub struct RuntimesWidgets {
     list_box: ListBox,
 }
 
+struct RuntimeList {
+    images: Vec<OciRuntimeImage>,
+    installs: Vec<InstallStatus>,
+    cache_bytes: Option<i64>,
+}
+
 impl SimpleComponent for RuntimesPage {
     type Init = ();
     type Input = RuntimesMsg;
@@ -113,17 +119,20 @@ fn refresh_runtime_images(list_box: &ListBox) {
                 .map_err(|e| e.to_string())
                 .and_then(|conn| {
                     let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-                    let images = client
+                    let reply = client
                         .list_runtime_images()
                         .call()
-                        .map(|reply| reply.images)
                         .map_err(|e| e.to_string())?;
                     let installs = client
                         .list_installs()
                         .call()
                         .map(|reply| reply.installs)
                         .map_err(|e| e.to_string())?;
-                    Ok((images, installs))
+                    Ok(RuntimeList {
+                        images: reply.images,
+                        installs,
+                        cache_bytes: reply.cache_bytes,
+                    })
                 })
         })
         .await
@@ -134,13 +143,20 @@ fn refresh_runtime_images(list_box: &ListBox) {
     });
 }
 
-fn render_runtime_images(
-    list_box: &ListBox,
-    result: Result<(Vec<OciRuntimeImage>, Vec<InstallStatus>), String>,
-) {
+fn render_runtime_images(list_box: &ListBox, result: Result<RuntimeList, String>) {
     clear_list(list_box);
     match result {
-        Ok((images, installs)) => {
+        Ok(RuntimeList {
+            images,
+            installs,
+            cache_bytes,
+        }) => {
+            if let Some(bytes) = cache_bytes.filter(|bytes| *bytes > 0) {
+                append_message(
+                    list_box,
+                    &format!("Shared download cache: {}", format_bytes(bytes)),
+                );
+            }
             if images.is_empty() {
                 append_empty_state(list_box);
                 return;

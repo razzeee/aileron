@@ -144,7 +144,10 @@ impl Profile {
 
     fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
         // Apply catalog corrections to older installs of the same runtime and artifacts.
-        if self.runtime_id == manifest.runtime_id
+        let matching_runtime = self.runtime_id == manifest.runtime_id
+            || (self.runtime_id == crate::manifests::COMBINED_RUNTIME_ID
+                && manifest.runtime_id == crate::manifests::WHISPER_RUNTIME_ID);
+        if matching_runtime
             && !manifest.artifacts.is_empty()
             && self.artifact_hashes.len() == manifest.artifacts.len()
             && manifest.artifacts.iter().all(|declared| {

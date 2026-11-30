@@ -44,3 +44,4 @@ cmake -S /llama-server-src -B /llama-server-build -G Ninja \
 cmake --build /llama-server-build --target llama-server --parallel "$LLAMA_BUILD_JOBS"
 install -Dm755 /llama-server-build/bin/llama-server /runtime-bins/llama-server
 install -Dm644 /llama-server-src/LICENSE /runtime-licenses/llama.cpp.LICENSE
+touch -d @0 /runtime-bins/llama-server /runtime-licenses /runtime-licenses/llama.cpp.LICENSE /runtime-provenance.json

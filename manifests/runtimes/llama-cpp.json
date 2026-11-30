@@ -1,0 +1,9 @@
+{
+  "runtime_id": "llama-cpp",
+  "images": {
+    "cpu": "ghcr.io/razzeee/aileron-runtime-llama-cpp:cpu",
+    "cuda": "ghcr.io/razzeee/aileron-runtime-llama-cpp:cuda",
+    "rocm": "ghcr.io/razzeee/aileron-runtime-llama-cpp:rocm",
+    "vulkan": "ghcr.io/razzeee/aileron-runtime-llama-cpp:vulkan"
+  }
+}

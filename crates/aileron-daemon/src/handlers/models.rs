@@ -28,6 +28,7 @@ use aileron_varlink::aileron_Models::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+mod blob_cache;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
 
@@ -157,7 +158,7 @@ impl VarlinkInterface for ModelsHandler {
             .rt
             .block_on(async { list_runtime_images_for_state(&self.state).await });
         match images {
-            Ok(images) => call.reply(images),
+            Ok((images, cache_bytes)) => call.reply(images, Some(cache_bytes)),
             Err(e) => Err(io_err(e)),
         }
     }
@@ -206,7 +207,10 @@ impl VarlinkInterface for ModelsHandler {
             );
             let mut removed = Vec::new();
             let mut errors = Vec::new();
-            for image in images.into_iter().filter(|image| !image.in_use) {
+            for image in images
+                .into_iter()
+                .filter(|image| !image.in_use && image.source == "user")
+            {
                 match remove_oci_runtime_rootfs(&store, &image.image_id).await {
                     Ok(()) => removed.push(image.image_ref),
                     Err(e) => errors.push(RuntimeImageCleanupError {
@@ -215,6 +219,7 @@ impl VarlinkInterface for ModelsHandler {
                     }),
                 }
             }
+            blob_cache::prune(&store)?;
             Ok::<_, anyhow::Error>((removed, errors))
         });
         match result {
@@ -473,6 +478,7 @@ impl VarlinkInterface for ModelsHandler {
                     );
                 }
                 let mmproj_filename = match filename_from_url(&mmproj_url) {
+                    Ok(_) if runtime_id == manifests::LLAMA_RUNTIME_ID => "mmproj.gguf".to_string(),
                     Ok(filename) => filename,
                     Err(e) => return call.reply_install_failed(mmproj_url, e.to_string()),
                 };
@@ -964,9 +970,12 @@ async fn runtime_image_usage(state: &SharedState) -> RuntimeImageUsage {
     let guard = state.0.lock().await;
     let mut profiles_by_ref: HashMap<String, Vec<String>> = HashMap::new();
     for profile in guard.profiles.all() {
-        for image_ref in resolve_runtime_images(&guard, profile) {
+        for candidate in guard
+            .runtimes
+            .candidates_for_profile(profile, guard.variant)
+        {
             profiles_by_ref
-                .entry(image_ref.to_string())
+                .entry(candidate.image_ref)
                 .or_default()
                 .push(profile.profile_id.clone());
         }
@@ -981,7 +990,7 @@ async fn oci_store_for_state(state: &SharedState) -> PathBuf {
 
 async fn list_runtime_images_for_state(
     state: &SharedState,
-) -> anyhow::Result<Vec<OciRuntimeImage>> {
+) -> anyhow::Result<(Vec<OciRuntimeImage>, i64)> {
     let usage = runtime_image_usage(state).await;
     let store = oci_store_for_state(state).await;
     let update_checks = {
@@ -990,7 +999,11 @@ async fn list_runtime_images_for_state(
     };
     let stored = stored_aileron_runtime_images(&store)?;
     schedule_runtime_update_checks(state, &stored, &update_checks).await;
-    Ok(build_aileron_runtime_images(stored, &usage, &update_checks))
+    let cache_bytes = directory_size_bytes(&store.join("cache")).unwrap_or(0);
+    Ok((
+        build_aileron_runtime_images(stored, &usage, &update_checks),
+        cache_bytes.min(i64::MAX as u64) as i64,
+    ))
 }
 
 fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRuntimeImage>> {
@@ -1297,6 +1310,8 @@ struct RuntimeRootfsMetadata {
     runtime_id: Option<String>,
     variant: Option<String>,
     digest: Option<String>,
+    #[serde(default)]
+    cached_blobs: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1445,26 +1460,15 @@ async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> any
 }
 
 async fn remove_oci_runtime_rootfs(store: &Path, image_id: &str) -> anyhow::Result<()> {
-    let path = store.join("rootfs").join(image_id);
-    tokio::task::spawn_blocking(move || remove_runtime_tree(&path))
-        .await
-        .context("runtime removal task failed")??;
-    let _ = tokio::fs::remove_file(store.join("metadata").join(format!("{image_id}.json"))).await;
-    Ok(())
-}
-
-fn resolve_runtime_images<'a>(
-    guard: &'a crate::state::Inner,
-    profile: &'a Profile,
-) -> Vec<&'a str> {
-    let manifest_images = guard
-        .runtimes
-        .resolve_candidates(&profile.runtime_id, guard.variant);
-    if !manifest_images.is_empty() {
-        return manifest_images;
-    }
-
-    profile.runtime_image_candidates(guard.variant)
+    let store = store.to_owned();
+    let key = image_id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _guard = blob_cache::lock();
+        remove_runtime_tree(&store.join("rootfs").join(&key))?;
+        let _ = std::fs::remove_file(store.join("metadata").join(format!("{key}.json")));
+        blob_cache::prune_locked(&store)
+    })
+    .await?
 }
 
 fn runtime_support_error_string(guard: &crate::state::Inner, runtime_id: &str) -> String {
@@ -1488,6 +1492,11 @@ fn installed_artifact_filename(
     runtime_id: &str,
     source_filename: String,
 ) -> anyhow::Result<String> {
+    match runtime_id {
+        manifests::LLAMA_RUNTIME_ID => return Ok("model.gguf".to_string()),
+        manifests::WHISPER_RUNTIME_ID => return Ok("model.bin".to_string()),
+        _ => {}
+    }
     if runtime_id == "vision-foundation" {
         if !source_filename.ends_with(".pt") {
             anyhow::bail!(
@@ -1950,9 +1959,11 @@ async fn install_manifest_data_inner(
 
     let runtime_images = {
         let guard = state.0.lock().await;
-        let runtime_images = resolve_runtime_images(&guard, &profile)
+        let runtime_images = guard
+            .runtimes
+            .candidates_for_profile(&profile, guard.variant)
             .into_iter()
-            .map(str::to_string)
+            .map(|candidate| candidate.image_ref)
             .collect::<Vec<_>>();
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
@@ -2296,6 +2307,9 @@ fn pull_runtime_image_blocking(
     let result = (|| {
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let inspected = remote_runtime_manifest(image_ref).ok();
+        if let Some((_, manifest)) = &inspected {
+            blob_cache::seed(store, &oci_layout, manifest)?;
+        }
         let cancel_check =
             runtime_pull_cancel_check(state.clone(), image_ref, owner_profile_id.clone());
         copy_image_to_oci_layout(
@@ -2326,10 +2340,15 @@ fn pull_runtime_image_blocking(
         ensure_runtime_pull_not_cancelled(state.as_ref(), image_ref, owner_profile_id.as_deref())?;
         let labels = read_image_config_labels(&oci_layout, &manifest).unwrap_or_default();
 
-        replace_runtime_rootfs(store, &key, &rootfs_tmp, || {
+        let _guard = blob_cache::lock();
+        blob_cache::retain(store, &oci_layout, &manifest)?;
+        let installed = replace_runtime_rootfs(store, &key, &rootfs_tmp, || {
             write_runtime_metadata(image_ref, &manifest, &labels, store, &key)
-        })?;
-        Ok(())
+        });
+        if let Err(error) = blob_cache::prune_locked(store) {
+            tracing::warn!(%error, "could not prune runtime blob cache");
+        }
+        installed
     })();
 
     finish_runtime_pull_cleanup(result, &[&oci_layout, &rootfs_tmp])
@@ -2542,6 +2561,7 @@ fn copy_image_to_oci_layout(
         format!("docker://{image_ref}")
     };
     let destination = format!("oci:{}:image", oci_layout.display());
+    let cached = sample_runtime_blob_bytes(oci_layout, manifest)?;
     let mut child = std::process::Command::new("skopeo")
         .args([
             "copy",
@@ -2567,7 +2587,10 @@ fn copy_image_to_oci_layout(
     let stderr_reader = thread::spawn(move || read_stream_to_string(stderr));
     let stdout_reader = thread::spawn(move || read_stream_to_string(stdout));
     let mut pulled = 0;
-    let mut total = manifest.and_then(runtime_blob_total).unwrap_or(0);
+    let mut total = manifest
+        .and_then(runtime_blob_total)
+        .unwrap_or(0)
+        .saturating_sub(cached);
     let mut cancelled = false;
     let result = loop {
         if cancel_check.as_ref().is_some_and(|check| check()) {
@@ -2576,7 +2599,7 @@ fn copy_image_to_oci_layout(
             break child.wait();
         }
         match sample_runtime_blob_bytes(oci_layout, manifest) {
-            Ok(bytes) => pulled = pulled.max(bytes),
+            Ok(bytes) => pulled = pulled.max(bytes.saturating_sub(cached)),
             Err(_) => total = 0,
         }
         if pulled > total {
@@ -2612,7 +2635,7 @@ fn copy_image_to_oci_layout(
         );
     }
     if let Ok(bytes) = sample_runtime_blob_bytes(oci_layout, manifest) {
-        pulled = pulled.max(bytes);
+        pulled = pulled.max(bytes.saturating_sub(cached));
         if pulled > total {
             total = 0;
         }
@@ -2947,11 +2970,19 @@ fn write_runtime_metadata(
             .cloned()
             .or_else(|| image_ref_variant(image_ref)),
         digest: manifest.digest.clone(),
+        cached_blobs: std::iter::once(&manifest.config)
+            .chain(&manifest.layers)
+            .map(|blob| blob.digest.clone())
+            .collect(),
     };
     let metadata_dir = store.join("metadata");
     std::fs::create_dir_all(&metadata_dir)?;
     let path = metadata_dir.join(format!("{key}.json"));
-    std::fs::write(path, serde_json::to_vec_pretty(&metadata)?)?;
+    let temp = store
+        .join("tmp")
+        .join(format!("metadata-{}", Uuid::new_v4()));
+    std::fs::write(&temp, serde_json::to_vec_pretty(&metadata)?)?;
+    std::fs::rename(temp, path)?;
     Ok(())
 }
 
@@ -3864,14 +3895,18 @@ mod tests {
     }
 
     #[test]
-    fn vision_foundation_url_artifacts_use_runtime_layout() {
+    fn url_artifacts_use_the_selected_runtime_layout() {
         assert_eq!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.pt".to_string()).unwrap(),
             "model.pt"
         );
         assert_eq!(
-            installed_artifact_filename("llama-cpp", "model.gguf".to_string()).unwrap(),
+            installed_artifact_filename("llama-cpp", "stories.gguf".to_string()).unwrap(),
             "model.gguf"
+        );
+        assert_eq!(
+            installed_artifact_filename("whisper-cpp", "ggml-medium.bin".to_string()).unwrap(),
+            "model.bin"
         );
         assert!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.bin".to_string()).is_err()

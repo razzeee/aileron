@@ -57,7 +57,7 @@ Reusable runtime images live in `runtimes/`. Model artifacts are installed separ
 
 | Directory | Description |
 |---|---|
-| `runtimes/llm-vision-whisper/` | combined Rust llama.cpp and whisper.cpp runtime for text, vision, and speech |
+| `runtimes/llm-vision-whisper/` | llama.cpp (text, embeddings and vision), whisper.cpp (speech), and combined compatibility image |
 | `runtimes/tts-vits/` | offline CPU Transformers runtime for generated VITS text-to-speech profiles |
 | `runtimes/tts-phonon/` | [offline streaming CPU runtime for Phonon English speech synthesis](runtimes/tts-phonon/README.md) |
 | `runtimes/stub/` | no-ML test runtime implementing the stdio protocol |
@@ -185,7 +185,7 @@ Model manifests live under `models/`. A compact single-artifact text GGUF manife
 }
 ```
 
-For manifests loaded from disk, Aileron derives `profile_id` and `model_id` from the JSON filename when those fields are omitted. For example, `models/llama3.2-3b-instruct-q4-k-m.json` becomes `llama3.2-3b-instruct-q4-k-m`. For ad-hoc JSON without a filename, Aileron falls back to `llmfit_model_id` by lowercasing it and replacing every character outside `[a-z0-9._-]` with `_`, without collapsing repeated underscores. Single GGUF artifacts default to `role: "model"`, `filename: "model.gguf"`, `runtime_id: "llm-vision-whisper"`, and conservative language use-cases derived from llmfit metadata when available. Compatible llmfit VITS Safetensors entries are generated separately with `runtime_id: "tts-vits"` and only `speech.synthesize`; installation resolves a revision-pinned, root-level Transformers snapshot containing `config.json`, `vocab.json`, and one complete Safetensors weight layout.
+For manifests loaded from disk, Aileron derives `profile_id` and `model_id` from the JSON filename when those fields are omitted. For example, `models/llama3.2-3b-instruct-q4-k-m.json` becomes `llama3.2-3b-instruct-q4-k-m`. For ad-hoc JSON without a filename, Aileron falls back to `llmfit_model_id` by lowercasing it and replacing every character outside `[a-z0-9._-]` with `_`, without collapsing repeated underscores. Single GGUF artifacts default to `role: "model"`, `filename: "model.gguf"`, `runtime_id: "llama-cpp"`, and conservative language use-cases derived from llmfit metadata when available. Compatible llmfit VITS Safetensors entries are generated separately with `runtime_id: "tts-vits"` and only `speech.synthesize`; installation resolves a revision-pinned, root-level Transformers snapshot containing `config.json`, `vocab.json`, and one complete Safetensors weight layout.
 
 Fully explicit manifests are still supported and are required when a runtime, filename, or use-case choice cannot be inferred safely:
 
@@ -194,7 +194,7 @@ Fully explicit manifests are still supported and are required when a runtime, fi
   "profile_id": "llama3.2-3b-instruct-q4",
   "model_id": "llama3.2-3b-instruct-q4",
   "llmfit_model_id": "meta-llama/Llama-3.2-3B-Instruct",
-  "runtime_id": "llm-vision-whisper",
+  "runtime_id": "llama-cpp",
   "tier": "balanced",
   "use_cases": ["language.summarize", "language.translate", "language.analyze"],
   "artifacts": [
@@ -219,12 +219,12 @@ Runtime manifests live under `runtimes/` and map the runtime ID to OCI images fo
 
 ```json
 {
-  "runtime_id": "llm-vision-whisper",
+  "runtime_id": "llama-cpp",
   "images": {
-    "cpu": "docker.io/example/aileron-runtime-llm-vision-whisper:cpu",
-    "cuda": "docker.io/example/aileron-runtime-llm-vision-whisper:cuda",
-    "rocm": "docker.io/example/aileron-runtime-llm-vision-whisper:rocm",
-    "vulkan": "docker.io/example/aileron-runtime-llm-vision-whisper:vulkan"
+    "cpu": "docker.io/example/aileron-runtime-llama-cpp:cpu",
+    "cuda": "docker.io/example/aileron-runtime-llama-cpp:cuda",
+    "rocm": "docker.io/example/aileron-runtime-llama-cpp:rocm",
+    "vulkan": "docker.io/example/aileron-runtime-llama-cpp:vulkan"
   }
 }
 ```

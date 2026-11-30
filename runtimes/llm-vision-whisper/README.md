@@ -1,6 +1,10 @@
 # LLM, Vision, And Whisper Runtime
 
-This image contains a private llama-server, its Rust protocol adapter, and the
+New profiles use `llama-cpp` for text, embeddings and projector-based vision, or `whisper-cpp` for transcription and translation. Build either image with `--target llama-cpp` or `--target whisper-cpp` using the commands below. Both run `/entrypoint` directly. CI publishes them alongside the combined image for each accelerator.
+
+The Runtime Images workflow reuses published dependency images by digest across releases. For distribution package updates, run it with `refresh_bases` enabled; to update an upstream image, change its pinned digest. The same workflow rebuilds all runtime images against the resulting bases.
+
+The default build target is the compatibility image for existing `llm-vision-whisper` profiles. This image contains a private llama-server, its Rust protocol adapter, and the
 Rust whisper.cpp runtime. Its entrypoint dispatches by mounted artifacts:
 
 | Artifacts under `/model` | Runtime binary |
@@ -59,9 +63,9 @@ podman build \
 podman build \
     -f runtimes/llm-vision-whisper/Dockerfile \
     --build-arg BUILDER_IMAGE=docker.io/rocm/dev-ubuntu-22.04:7.2.4 \
-    --build-arg FINAL_IMAGE=docker.io/rocm/dev-ubuntu-22.04:7.2.4 \
+    --build-arg FINAL_IMAGE=docker.io/library/ubuntu:22.04 \
     --build-arg APT_PACKAGES="hipblas-dev rocblas-dev" \
-    --build-arg RUNTIME_APT_PACKAGES="libgomp1 libstdc++6 libgcc-s1 ca-certificates hipblas-dev rocblas-dev" \
+    --build-arg RUNTIME_APT_PACKAGES="libgomp1 libstdc++6 libgcc-s1 ca-certificates hipblas rocblas" \
     --build-arg CMAKE_ARGS="-DGGML_HIP=on -DAMDGPU_TARGETS=gfx900;gfx906;gfx908;gfx90a;gfx942;gfx950;gfx1010;gfx1011;gfx1012;gfx1030;gfx1031;gfx1032;gfx1035;gfx1036;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1200;gfx1201" \
     --build-arg FORCE_CMAKE=1 \
     --build-arg RUNTIME_VARIANT=rocm \

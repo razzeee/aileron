@@ -1,0 +1,287 @@
+"""Check layer downloads through the daemon, Skopeo and a local OCI registry."""
+
+import gzip
+import hashlib
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import ClassVar
+
+
+def digest(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+class Registry(BaseHTTPRequestHandler):
+    blobs: ClassVar[dict[str, bytes]] = {}
+    manifests: ClassVar[dict[str, bytes]] = {}
+    transfers: ClassVar[list[str]] = []
+
+    def do_GET(self):
+        self.respond(True)
+
+    def do_HEAD(self):
+        self.respond(False)
+
+    def respond(self, get):
+        if self.path == "/v2/":
+            data, mime = b"{}", "application/json"
+        elif "/manifests/" in self.path:
+            data = self.manifests.get(
+                self.path.split("/v2/")[1].replace("/manifests/", ":")
+            )
+            mime = "application/vnd.oci.image.manifest.v1+json"
+        else:
+            key = self.path.split("/")[-1]
+            data = self.blobs.get(key)
+            mime = "application/octet-stream"
+            if get and data is not None:
+                self.transfers.append(key)
+        if data is None:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", mime)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Docker-Content-Digest", digest(data))
+        self.end_headers()
+        if get:
+            self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def publish(repo, files):
+    def blob(data, media):
+        key = digest(data)
+        Registry.blobs[key] = data
+        return {
+            "digest": key,
+            "size": len(data),
+            "mediaType": "application/vnd.oci.image." + media,
+        }
+
+    layers = []
+    diff_ids = []
+    for name, contents in files:
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode="w") as tar:
+            info = tarfile.TarInfo(name)
+            info.size = len(contents)
+            tar.addfile(info, io.BytesIO(contents))
+        diff_ids.append(digest(archive.getvalue()))
+        layers.append(
+            blob(gzip.compress(archive.getvalue(), mtime=0), "layer.v1.tar+gzip")
+        )
+    config = {
+        "architecture": "amd64",
+        "os": "linux",
+        "rootfs": {"type": "layers", "diff_ids": diff_ids},
+        "config": {
+            "Labels": {"org.aileron.runtime_id": repo, "org.aileron.variant": "cpu"}
+        },
+    }
+    manifest = json.dumps(
+        {
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": blob(json.dumps(config).encode(), "config.v1+json"),
+            "layers": layers,
+        }
+    ).encode()
+    Registry.manifests[repo + ":cpu"] = Registry.manifests[
+        repo + ":" + digest(manifest)
+    ] = manifest
+    return [layer["digest"] for layer in layers]
+
+
+def wait_for(check):
+    deadline = time.monotonic() + 30
+    while not check():
+        assert time.monotonic() < deadline, "timed out waiting for daemon"
+        time.sleep(0.05)
+
+
+def check(root, registry, daemon):
+    endpoint = root / "aileron.socket"
+    store = root / "oci"
+    config = root / ".config/containers"
+    config.mkdir(parents=True)
+    (config / "registries.conf").write_text(
+        f'[[registry]]\nlocation="{registry}"\ninsecure=true\n'
+    )
+    for kind in ["models", "runtimes"]:
+        (root / kind).mkdir()
+    data = root / "aileron"
+    for repo, use in [
+        ("llama-cpp", "language.summarize"),
+        ("whisper-cpp", "speech.transcribe"),
+    ]:
+        (root / "runtimes" / f"{repo}.json").write_text(
+            json.dumps(
+                {"runtime_id": repo, "images": {"cpu": f"{registry}/{repo}:cpu"}}
+            )
+        )
+        weights = data / "models" / repo
+        weights.mkdir(parents=True)
+        filename = "model.bin" if repo == "whisper-cpp" else "model.gguf"
+        contents = b"previously installed model"
+        (weights / filename).write_bytes(contents)
+        artifact = {
+            "filename": filename,
+            "role": "model",
+            "size_bytes": len(contents),
+            "sha256": hashlib.sha256(contents).hexdigest(),
+            "url": f"http://127.0.0.1:1/{filename}",
+        }
+        (root / "models" / f"{repo}.json").write_text(
+            json.dumps(
+                {
+                    "profile_id": repo,
+                    "model_id": repo,
+                    "runtime_id": repo,
+                    "use_cases": [use],
+                    "artifacts": [artifact],
+                }
+            )
+        )
+        (data / "profiles").mkdir(exist_ok=True)
+        (data / "profiles" / f"{repo}.json").write_text(
+            json.dumps(
+                {
+                    "profile_id": repo,
+                    "model_id": repo,
+                    "runtime_id": "llm-vision-whisper",
+                    "artifact_path": str(weights),
+                    "use_cases": [use],
+                    "installed_at": "2026-01-01T00:00:00Z",
+                }
+            )
+        )
+
+    def call(method, **params):
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.settimeout(30)
+            conn.connect(str(endpoint))
+            conn.sendall(
+                json.dumps(
+                    {"method": "aileron.Models." + method, "parameters": params}
+                ).encode()
+                + b"\0"
+            )
+            response = bytearray()
+            while b"\0" not in response:
+                chunk = conn.recv(65536)
+                assert chunk, "daemon disconnected"
+                response.extend(chunk)
+            reply = json.loads(response.rstrip(b"\0"))
+            assert "error" not in reply, reply
+            return reply.get("parameters", {})
+
+    env = dict(
+        os.environ,
+        HOME=str(root),
+        XDG_CONFIG_HOME=str(config.parent),
+        XDG_CACHE_HOME=str(root / "xdg-cache"),
+        AILERON_VARIANT="cpu",
+        AILERON_DATA_HOME=str(root),
+        AILERON_RUNTIME_DIR=str(root),
+        AILERON_OCI_STORE=str(store),
+        AILERON_SYSTEM_DATA_DIR=str(root / "system"),
+        AILERON_MANIFEST_DIRS=str(root),
+    )
+    process = subprocess.Popen([daemon], env=env, cwd=root)
+    try:
+        wait_for(endpoint.exists)
+        base = ("lib/base", b"base")
+        engine = ("bin/llama", b"llama")
+        initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
+        speech = publish("whisper-cpp", [base, ("entrypoint", b"whisper")])
+        all_layers = set(initial + speech)
+
+        def transferred(expected):
+            actual = [key for key in Registry.transfers if key in all_layers]
+            assert sorted(actual) == sorted(expected), (actual, expected)
+            print(
+                "Registry layer bytes:", sum(len(Registry.blobs[key]) for key in actual)
+            )
+            Registry.transfers.clear()
+
+        call("InstallManifest", profile_id="llama-cpp")
+        transferred(initial)
+        call("InstallManifest", profile_id="whisper-cpp")
+        transferred(speech[1:])
+        assert {p["runtime_id"] for p in call("List")["profiles"]} == {
+            "llama-cpp",
+            "whisper-cpp",
+        }
+        image_ref = f"{registry}/llama-cpp:cpu"
+        metadata = next(
+            item
+            for item in call("ListRuntimeImages")["images"]
+            if item["image_ref"] == image_ref
+        )
+        entry = store / "rootfs" / metadata["image_id"] / "entrypoint"
+        for new_base, version in [(base, b"v2"), (("lib/base", b"patched"), b"v2")]:
+            before = set(initial)
+            initial = publish("llama-cpp", [new_base, engine, ("entrypoint", version)])
+            all_layers.update(initial)
+            call("UpdateRuntimeImage", image_ref=image_ref)
+            wait_for(
+                lambda version=version, new_base=new_base: (
+                    entry.is_file()
+                    and entry.read_bytes() == version
+                    and (entry.parent / "lib/base").read_bytes() == new_base[1]
+                )
+            )
+            transferred(set(initial) - before)
+        call("UpdateRuntimeImage", image_ref=image_ref)
+        wait_for(lambda: not call("ListInstalls")["installs"])
+        transferred([])
+
+        cached_engine = (
+            store / "cache/blobs/sha256" / initial[1].removeprefix("sha256:")
+        )
+        cached_engine.write_bytes(b"x" * cached_engine.stat().st_size)
+        call("UpdateRuntimeImage", image_ref=image_ref)
+        wait_for(lambda: not call("ListInstalls")["installs"])
+        transferred([initial[1]])
+        assert digest(cached_engine.read_bytes()) == initial[1]
+        broken = publish("llama-cpp", [new_base, engine, ("entrypoint", b"missing")])
+        del Registry.blobs[broken[-1]]
+        call("UpdateRuntimeImage", image_ref=image_ref)
+        wait_for(
+            lambda: any(
+                "Failed" in row["status"] for row in call("ListInstalls")["installs"]
+            )
+        )
+        assert entry.read_bytes() == version
+        for repo in ["llama-cpp", "whisper-cpp"]:
+            call("DeleteProfile", profile_id=repo, force=True)
+            result = call("PruneUnusedRuntimeImages")
+            assert result["removed"] == [f"{registry}/{repo}:cpu"], result
+        assert call("ListRuntimeImages")["cache_bytes"] == 0
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    with (
+        tempfile.TemporaryDirectory() as root,
+        ThreadingHTTPServer(("127.0.0.1", 0), Registry) as server,
+    ):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        check(
+            Path(root), f"127.0.0.1:{server.server_port}", Path(sys.argv[1]).resolve()
+        )

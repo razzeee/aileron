@@ -370,7 +370,9 @@ impl VarlinkInterface for InferenceHandler {
                         reason,
                     });
                 }
-                let candidates = resolve_runtime_candidates(&guard, profile);
+                let candidates = guard
+                    .runtimes
+                    .candidates_for_profile(profile, guard.variant);
                 if candidates.is_empty() {
                     return call.reply(ModelAvailability {
                         is_available: false,
@@ -2658,7 +2660,9 @@ fn profile_runtime(
         .profiles
         .get(profile_id)
         .ok_or_else(|| format!("assigned profile {profile_id} is not installed"))?;
-    let candidates = resolve_runtime_candidates(guard, profile);
+    let candidates = guard
+        .runtimes
+        .candidates_for_profile(profile, guard.variant);
     if candidates.is_empty() {
         return Err(format!(
             "runtime {} does not support {}",
@@ -2855,20 +2859,6 @@ fn profile_llmfit_model_id(profile: &crate::profiles::Profile) -> String {
         })
         .map(|candidate| candidate.llmfit_model_id)
         .unwrap_or_default()
-}
-
-fn resolve_runtime_candidates(
-    guard: &crate::state::Inner,
-    profile: &crate::profiles::Profile,
-) -> Vec<RuntimeCandidate> {
-    let manifest_candidates = guard
-        .runtimes
-        .resolve_runtime_candidates(&profile.runtime_id, guard.variant);
-    if !manifest_candidates.is_empty() {
-        return manifest_candidates;
-    }
-
-    profile.runtime_candidates(guard.variant)
 }
 
 fn runtime_missing_reason(candidates: &[RuntimeCandidate]) -> String {

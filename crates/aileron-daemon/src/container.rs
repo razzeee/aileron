@@ -92,7 +92,8 @@ use crate::observability;
 use crate::profiles::RuntimeCandidate;
 
 const NVIDIA_LIBRARY_DIR: &str = "/usr/local/nvidia/lib64";
-const ML_RUNTIME_ID: &str = "llm-vision-whisper";
+#[cfg(test)]
+const ML_RUNTIME_ID: &str = crate::manifests::LLAMA_RUNTIME_ID;
 const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
 pub const MAX_SYNTHESIS_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_SYNTHESIS_VOICE_ID_BYTES: usize = 128;
@@ -3165,7 +3166,10 @@ fn is_gpu_variant(variant: Variant) -> bool {
 }
 
 pub(crate) fn runtime_supports_llama_runtime_options(runtime_id: &str) -> bool {
-    runtime_id == ML_RUNTIME_ID
+    matches!(
+        runtime_id,
+        crate::manifests::LLAMA_RUNTIME_ID | crate::manifests::COMBINED_RUNTIME_ID
+    )
 }
 
 fn describe_spawn_attempt(attempt: &RuntimeSpawnAttempt) -> String {

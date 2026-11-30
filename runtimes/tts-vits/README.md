@@ -9,3 +9,11 @@ Run the deterministic unit tests from this directory with:
 ```sh
 PYTHONPATH=. python3 -m unittest discover -s tests
 ```
+
+To build from the repository root using the same CPU Torch layer as Vision Foundation:
+
+```sh
+podman build -f runtimes/torch-cpu/Dockerfile -t localhost/aileron-torch:cpu .
+podman build --build-arg TORCH_IMAGE=localhost/aileron-torch:cpu \
+  -f runtimes/tts-vits/Dockerfile -t localhost/aileron-runtime-tts-vits:cpu .
+```

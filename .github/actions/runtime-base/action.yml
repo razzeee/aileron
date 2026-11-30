@@ -1,0 +1,64 @@
+name: Prepare runtime dependency image
+description: Reuse the published base for these inputs, including after CI cache eviction.
+inputs:
+  file:
+    required: true
+    description: Dockerfile containing the runtime-base target
+  variant:
+    required: true
+    description: Base tag prefix
+  platforms:
+    required: true
+    description: Target platforms
+  build-args:
+    default: ""
+    description: Build arguments, one per line
+  refresh:
+    default: "false"
+    description: Rebuild dependency layers to pick up package and security updates
+outputs:
+  image:
+    description: Immutable image reference
+    value: ${{ steps.ref.outputs.image }}
+runs:
+  using: composite
+  steps:
+    - id: lookup
+      shell: bash
+      env:
+        FILE: ${{ inputs.file }}
+        ARGS: ${{ inputs.build-args }}
+        PLATFORMS: ${{ inputs.platforms }}
+        VARIANT: ${{ inputs.variant }}
+        REFRESH: ${{ inputs.refresh }}
+      run: |
+        repo="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/aileron-base"
+        hash=$( { cat "$FILE"; printf '\0%s\0%s' "$ARGS" "$PLATFORMS"; } | sha256sum | cut -d' ' -f1)
+        tag="$repo:$VARIANT-$hash"
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "alias=$repo:$VARIANT" >> "$GITHUB_OUTPUT"
+        if [[ "$REFRESH" != true ]] && info=$(docker buildx imagetools inspect "$tag"); then
+          digest=$(awk '$1 == "Digest:" {print $2; exit}' <<< "$info")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+        fi
+    - uses: docker/build-push-action@v7.4.0
+      id: build
+      if: steps.lookup.outputs.digest == ''
+      with:
+        context: .
+        file: ${{ inputs.file }}
+        target: runtime-base
+        no-cache: ${{ inputs.refresh == 'true' }}
+        build-args: ${{ inputs.build-args }}
+        platforms: ${{ inputs.platforms }}
+        tags: |
+          ${{ steps.lookup.outputs.tag }}
+          ${{ steps.lookup.outputs.alias }}
+        push: true
+    - id: ref
+      shell: bash
+      env:
+        TAG: ${{ steps.lookup.outputs.tag }}
+        DIGEST: ${{ steps.lookup.outputs.digest || steps.build.outputs.digest }}
+      run: echo "image=${TAG%:*}@$DIGEST" >> "$GITHUB_OUTPUT"

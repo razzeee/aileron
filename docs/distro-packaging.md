@@ -180,11 +180,15 @@ The generated bundles:
 - set `noNewPrivileges`
 - set memory and PID limits
 
+New catalog installs select `llama-cpp` or `whisper-cpp`; installed combined-runtime profiles keep their original runtime. Reinstalling the catalog manifest selects the new runtime after preparation and reuses matching model weights. Keep the combined manifest and packaged rootfs available for offline legacy profiles.
+
+The user store retains compressed blobs under `oci/cache/blobs/sha256/`. Pulls reuse identical blobs across image references and updates. Each image still has a separate unpacked rootfs. Removing an image releases blobs no other installed image needs. Older rootfs-only installations populate the cache on their next pull.
+
 The daemon renders OCI layouts to rootfs directories with the `ocirender` Rust crate. It does not require Podman, Docker, containerd, or a host container image store.
 
 ## Hardware Access
 
-Runtime manifests map each runtime ID to image variants such as `cpu`, `cuda`, `rocm`, and `vulkan`. The daemon chooses the best variant detected on the host, falls back from CUDA or ROCm to Vulkan when available, and uses CPU as the final fallback. Intel GPUs use the existing `vulkan` variant rather than a separate `intel` variant. The combined ML runtime also retries cold start with reduced `N_GPU_LAYERS` values before moving to the next image candidate, unless the profile explicitly sets `N_GPU_LAYERS`.
+Runtime manifests map each runtime ID to image variants such as `cpu`, `cuda`, `rocm`, and `vulkan`. The daemon chooses the best variant detected on the host, falls back from CUDA or ROCm to Vulkan when available, and uses CPU as the final fallback. Intel GPUs use the existing `vulkan` variant rather than a separate `intel` variant. The llama.cpp and combined compatibility runtimes also retry cold start with reduced `N_GPU_LAYERS` values before moving to the next image candidate, unless the profile explicitly sets `N_GPU_LAYERS`.
 
 The generated OCI bundle exposes only the hardware needed by the selected variant:
 

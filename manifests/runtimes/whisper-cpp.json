@@ -1,0 +1,9 @@
+{
+  "runtime_id": "whisper-cpp",
+  "images": {
+    "cpu": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cpu",
+    "cuda": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cuda",
+    "rocm": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:rocm",
+    "vulkan": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:vulkan"
+  }
+}
