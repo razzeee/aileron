@@ -177,6 +177,9 @@ def check(root, registry, daemon):
                 }
             )
         )
+    invalid = json.loads((root / "models/whisper-cpp.json").read_text())
+    invalid.update(profile_id="wrong-engine", use_cases=["language.summarize"])
+    (root / "models/wrong-engine.json").write_text(json.dumps(invalid))
     legacy_filename = "custom-weights.gguf"
     legacy_id = "llm-vision-whisper-custom-weights-" + artifact["sha256"][:12]
     legacy_dir = data / "models" / legacy_id
@@ -247,6 +250,10 @@ exec "$REAL_SKOPEO" "$@"
     process = subprocess.Popen([daemon], env=env, cwd=root)
     try:
         wait_for(endpoint.exists)
+        catalog_ids = {
+            profile["profile_id"] for profile in call("ListCatalog")["profiles"]
+        }
+        assert "whisper-cpp" in catalog_ids and "wrong-engine" not in catalog_ids
         base = ("lib/base", b"base")
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])

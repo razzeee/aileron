@@ -833,11 +833,10 @@ fn profile_supports_use_case(profile: &Profile, use_case: &str) -> bool {
 }
 
 fn catalog_profile_is_compatible(profile: &manifests::CatalogProfileInfo) -> bool {
-    profile.runtime_id == "vision-foundation"
-        || !profile
-            .use_cases
-            .iter()
-            .any(|use_case| use_case == "vision.segment")
+    profile
+        .use_cases
+        .iter()
+        .all(|use_case| runtime_can_handle_use_case(&profile.runtime_id, use_case))
 }
 
 fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<()> {
@@ -859,22 +858,26 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
     Ok(())
 }
 
+fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> bool {
+    match runtime_id {
+        WHISPER_RUNTIME_ID => manifests::WHISPER_USE_CASES.contains(&use_case),
+        LLAMA_RUNTIME_ID => {
+            use_case.starts_with("language.")
+                || manifests::LLAMA_VISION_USE_CASES.contains(&use_case)
+        }
+        "vision-foundation" => true,
+        _ => use_case != "vision.segment",
+    }
+}
+
 fn profile_can_handle_use_case(profile: &Profile, use_case: &str) -> bool {
-    if profile.runtime_id == WHISPER_RUNTIME_ID {
-        return manifests::WHISPER_USE_CASES.contains(&use_case);
-    }
-    if profile.runtime_id == LLAMA_RUNTIME_ID {
-        return use_case.starts_with("language.")
-            || manifests::LLAMA_VISION_USE_CASES.contains(&use_case);
-    }
-    if !matches!(
-        use_case,
-        "vision.detect" | "vision.segment" | "vision.depth"
-    ) {
-        return true;
-    }
-    if profile.runtime_id != "vision-foundation" {
-        return use_case != "vision.segment";
+    if profile.runtime_id != "vision-foundation"
+        || !matches!(
+            use_case,
+            "vision.detect" | "vision.segment" | "vision.depth"
+        )
+    {
+        return runtime_can_handle_use_case(&profile.runtime_id, use_case);
     }
 
     profile.artifact_hashes.len() == 1
