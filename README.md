@@ -683,7 +683,7 @@ The daemon probes the host once at startup and selects the best available runtim
 |---|---|---|
 | `nvidia-smi` reports a GPU | `:cuda` | NVIDIA CUDA |
 | `rocm-smi` or `rocminfo` reports a GPU | `:rocm` | AMD ROCm |
-| `/dev/dri/renderD*` exists or `vulkaninfo` reports a device | `:vulkan` | Any Vulkan GPU, including Intel Arc, Xe, and integrated graphics |
+| `/dev/dri/renderD*` exists or `vulkaninfo` reports a hardware device | `:vulkan` | Any Vulkan GPU, including Intel Arc, Xe, and integrated graphics |
 | Nothing found | `:cpu` | CPU-only runtime |
 
 Runtime manifests declare explicit runtime images per variant. The daemon prefers the detected accelerator, falls back from CUDA or ROCm to Vulkan when present, and always treats CPU as the final fallback. Intel GPUs use the existing `vulkan` variant; there is no separate `intel` tag. For llama.cpp GPU runtimes, cold start first tries full layer offload, then retries reduced `N_GPU_LAYERS` values before moving to the next runtime image candidate. If none of the candidate runtime rootfs trees are installed locally, availability reports unavailable. Override detection with `AILERON_VARIANT=cpu|cuda|rocm|vulkan`.
