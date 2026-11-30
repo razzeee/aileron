@@ -108,7 +108,7 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-All six prompt-driven language tasks require the same text-generation permission. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type`, such as `image/png`. The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
+All six prompt-driven language tasks require the same text-generation permission. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type` (`image/png` or `image/jpeg`). The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 

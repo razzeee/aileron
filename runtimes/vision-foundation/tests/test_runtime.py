@@ -104,14 +104,18 @@ class RuntimeHelpersTest(unittest.TestCase):
 
     def test_detect_redirects_model_stdout_away_from_protocol(self):
         class FakeYolo:
-            names = {}
+            names = {0: "cat"}
 
             def __init__(self, _path):
                 print("noisy detector init")
 
             def predict(self, _image, verbose=False):
                 print("noisy detector predict")
-                return []
+                boxes = [
+                    types.SimpleNamespace(xyxy=np.array([[0, 0, 1, 1]]), cls=np.array([i]))
+                    for i in (0, 1)
+                ]
+                return [types.SimpleNamespace(boxes=boxes)]
 
         ultralytics = types.ModuleType("ultralytics")
         ultralytics.YOLO = FakeYolo
@@ -125,7 +129,7 @@ class RuntimeHelpersTest(unittest.TestCase):
 
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("noisy detector init", stderr.getvalue())
-        self.assertEqual(json.loads(response["result"]), {"detections": []})
+        self.assertEqual([d["label"] for d in json.loads(response["result"])["detections"]], ["cat"])
 
     def test_segment_passes_pixel_prompts_and_resizes_mask(self):
         calls = []
