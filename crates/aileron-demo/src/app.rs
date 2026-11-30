@@ -16,14 +16,11 @@ use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tts::phrase_buffer::{PhraseBuffer, PhraseBufferConfig};
-use tts::{
-    AudioFormat, CancellationToken, PcmFanout, PhraseSynthesizer, PwPlayback, WavSink,
-    run_ordered_synthesis,
-};
+use tts::{CancellationToken, PcmFanout, PwPlayback, WavSink, run_ordered_synthesis};
 use zbus::{Fd, OwnedFd, OwnedObjectPath, OwnedVariant, Type, Variant};
 
 const APP_ID: &str = "org.aileron.Demo";
@@ -658,25 +655,6 @@ struct PortalOperationGuard {
     armed: bool,
 }
 
-struct ConnectionCloseGuard {
-    connection: zbus::Connection,
-    armed: bool,
-}
-
-impl ConnectionCloseGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ConnectionCloseGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = zbus::block_on(self.connection.clone().close());
-        }
-    }
-}
-
 impl PortalOperationGuard {
     fn disarm(&mut self) {
         self.armed = false;
@@ -1275,16 +1253,13 @@ fn summarize_streaming(
         let speech_status = tx.clone();
         std::thread::spawn(move || {
             let result = (|| -> anyhow::Result<()> {
-                speech_status.send(DemoEvent::Status(
-                    "Opening speech.synthesize and loading the speech model...".into(),
-                ))?;
-                let synthesizer = PortalPhraseSynthesizer::new()?;
+                let synthesizer = tts::SpielSpeaker::new()?;
                 let mut sinks: Vec<Box<dyn tts::PcmSink>> = vec![Box::new(PwPlayback::new())];
                 if let Some(path) = output.wav_path {
                     sinks.push(Box::new(WavSink::new(path)));
                 }
                 speech_status.send(DemoEvent::Status(
-                    "Speech is ready; waiting for the first stable phrase...".into(),
+                    "Waiting for the first phrase to read aloud...".into(),
                 ))?;
                 run_ordered_synthesis(
                     phrase_rx,
@@ -1346,7 +1321,7 @@ fn summarize_streaming(
             Ok(event) => match event? {
                 TokenStreamEvent::Token(token, done) => {
                     tx_tokens.send(DemoEvent::Token(token.clone()))?;
-                    if let (Some(buffer), Some((phrase_tx, _))) =
+                    if let (Some(buffer), Some((phrase_tx, result_rx))) =
                         (phrase_buffer.as_mut(), speech_worker.as_ref())
                     {
                         let phrases = if done {
@@ -1358,7 +1333,7 @@ fn summarize_streaming(
                             buffer.push(&token, Instant::now())
                         };
                         for phrase in phrases {
-                            send_phrase(phrase_tx, phrase.text, &cancel)?;
+                            send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?;
                         }
                     }
                     if done {
@@ -1371,11 +1346,11 @@ fn summarize_streaming(
                 }
             },
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let (Some(buffer), Some((phrase_tx, _))) =
+                if let (Some(buffer), Some((phrase_tx, result_rx))) =
                     (phrase_buffer.as_mut(), speech_worker.as_ref())
                 {
                     for phrase in buffer.flush_due(Instant::now()) {
-                        send_phrase(phrase_tx, phrase.text, &cancel)?;
+                        send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?;
                     }
                 }
             }
@@ -1403,6 +1378,7 @@ fn summarize_streaming(
 
 fn send_phrase(
     sender: &std::sync::mpsc::SyncSender<String>,
+    result: &std::sync::mpsc::Receiver<anyhow::Result<()>>,
     mut phrase: String,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
@@ -1417,195 +1393,13 @@ fn send_phrase(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if let Ok(Err(error)) = result.recv() {
+                    return Err(error);
+                }
                 anyhow::bail!("speech worker stopped");
             }
         }
     }
-}
-
-struct PortalPhraseSynthesizer {
-    connection: zbus::Connection,
-    session_handle: OwnedObjectPath,
-    active_request: Arc<Mutex<Option<OwnedObjectPath>>>,
-}
-
-impl PortalPhraseSynthesizer {
-    fn new() -> anyhow::Result<Self> {
-        let conn = open_portal_connection()?;
-        let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let session_handle = create_public_session_on_connection(
-            &proxy,
-            &conn,
-            "speech.synthesize",
-            "Speak submitted text clearly using the default voice.",
-        )?;
-        Ok(Self {
-            connection: conn,
-            session_handle,
-            active_request: Arc::new(Mutex::new(None)),
-        })
-    }
-}
-
-impl PhraseSynthesizer for PortalPhraseSynthesizer {
-    fn synthesize(
-        &mut self,
-        phrase: &str,
-        cancel: &CancellationToken,
-        receive: &mut dyn FnMut(AudioFormat, Arc<[u8]>) -> anyhow::Result<()>,
-    ) -> anyhow::Result<()> {
-        let call_conn = self.connection.clone();
-        let signal_conn = call_conn.clone();
-        let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let signal_proxy =
-            BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
-        let mut audio_iter = signal_proxy.receive_signal("AudioReceived")?;
-        let expected_session = self.session_handle.clone();
-        let (event_tx, event_rx) = std::sync::mpsc::channel();
-        let audio_tx = event_tx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<()> {
-                for message in &mut audio_iter {
-                    let (request, session, audio, sample_rate, channels, sample_format, done): (
-                        OwnedObjectPath,
-                        OwnedObjectPath,
-                        Vec<u8>,
-                        u32,
-                        u32,
-                        String,
-                        bool,
-                    ) = message.body().deserialize()?;
-                    if session.as_str() != expected_session.as_str() {
-                        continue;
-                    }
-                    audio_tx.send(Ok(AudioStreamEvent::Audio {
-                        request,
-                        audio,
-                        format: AudioFormat {
-                            sample_rate,
-                            channels,
-                            sample_format,
-                        },
-                        done,
-                    }))?;
-                    if done {
-                        break;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                let _ = audio_tx.send(Err(error));
-            }
-        });
-
-        let mut options = execution_options();
-        options.insert("voice_id".into(), string_option_value(""));
-        options.insert("language_hint".into(), string_option_value(""));
-        let token_suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let handle_token = format!("synthesize_{token_suffix}");
-        let request_path = portal_request_path(&call_conn, &handle_token)?;
-        let request_proxy =
-            BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-        let mut response_iter = request_proxy.receive_signal("Response")?;
-        options.insert("handle_token".into(), string_option_value(&handle_token));
-        let request_handle: OwnedObjectPath =
-            proxy.call("StreamSynthesize", &(&self.session_handle, phrase, options))?;
-        if request_handle.as_str() != request_path {
-            anyhow::bail!(
-                "StreamSynthesize returned unexpected request handle: {}",
-                request_handle.as_str()
-            );
-        }
-        *self.active_request.lock().unwrap() = Some(request_handle.clone());
-        std::thread::spawn(move || {
-            let result = wait_request_response_from_iter(&mut response_iter).map(|_| ());
-            let _ = event_tx.send(Ok(AudioStreamEvent::RequestDone(result)));
-        });
-        let mut operation_guard = PortalOperationGuard {
-            connection: call_conn.clone(),
-            request: request_handle.clone(),
-            session: self.session_handle.clone(),
-            armed: true,
-        };
-        let mut connection_guard = ConnectionCloseGuard {
-            connection: call_conn.clone(),
-            armed: true,
-        };
-
-        let mut terminal_seen = false;
-        let mut request_done = false;
-        let mut received_audio = false;
-        while !(terminal_seen && request_done) {
-            if cancel.is_cancelled() {
-                let _ = close_public_request_on_connection(&call_conn, &request_handle);
-                *self.active_request.lock().unwrap() = None;
-                anyhow::bail!("speech synthesis cancelled");
-            }
-            match event_rx.recv_timeout(Duration::from_millis(50)) {
-                Ok(event) => match event? {
-                    AudioStreamEvent::Audio {
-                        request,
-                        audio,
-                        format,
-                        done,
-                    } => {
-                        if request.as_str() != request_handle.as_str() {
-                            continue;
-                        }
-                        if !audio.is_empty() {
-                            receive(format, Arc::from(audio))?;
-                            received_audio = true;
-                        }
-                        terminal_seen = done;
-                    }
-                    AudioStreamEvent::RequestDone(result) => {
-                        result?;
-                        request_done = true;
-                    }
-                },
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    anyhow::bail!("audio stream ended before request completion");
-                }
-            }
-        }
-        *self.active_request.lock().unwrap() = None;
-        if !received_audio {
-            anyhow::bail!("speech synthesis completed without audio");
-        }
-        operation_guard.disarm();
-        connection_guard.disarm();
-        Ok(())
-    }
-
-    fn cancel(&mut self) -> anyhow::Result<()> {
-        if let Some(request) = self.active_request.lock().unwrap().take() {
-            close_public_request_on_connection(&self.connection, &request)?;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for PortalPhraseSynthesizer {
-    fn drop(&mut self) {
-        let _ = self.cancel();
-        let _ = close_public_session_on_connection(&self.connection, &self.session_handle);
-        let _ = zbus::block_on(self.connection.clone().close());
-    }
-}
-
-enum AudioStreamEvent {
-    Audio {
-        request: OwnedObjectPath,
-        audio: Vec<u8>,
-        format: AudioFormat,
-        done: bool,
-    },
-    RequestDone(anyhow::Result<()>),
 }
 
 fn stream_language_text(

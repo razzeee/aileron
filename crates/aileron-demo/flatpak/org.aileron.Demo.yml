@@ -17,6 +17,9 @@ finish-args:
   # pw-play streams synthesized PCM to the user's PipeWire graph.
   - --filesystem=xdg-run/pipewire-0
   - --talk-name=org.freedesktop.portal.Desktop
+  - --talk-name=org.espeak.Speech.Provider
+  - --talk-name=ai.piper.Speech.Provider
+  - --talk-name=ai.mimic3.Speech.Provider
   # Flatpak serializes policy values as lists in /.flatpak-info. The space
   # lets the portal read the integer 1 before the appended semicolon.
   - "--metadata=Policy entitlement=version=1\x20"
@@ -34,6 +37,17 @@ build-options:
     CARGO_HOME: /run/build/aileron-demo/cargo
 
 modules:
+  - name: libspiel
+    buildsystem: meson
+    config-opts: [-Ddocs=false, -Dtests=false, -Dutils=false]
+    sources:
+      - type: git
+        url: https://github.com/project-spiel/libspiel.git
+        commit: 7c88081b03ebb2903817cf101e4b9906052155c9
+      - type: git
+        url: https://github.com/project-spiel/libspeechprovider.git
+        commit: 54b6013c2529e208e6a3385076e686fa1c71ef93
+        dest: subprojects/libspeechprovider
   - name: aileron-demo
     buildsystem: simple
     build-commands:
