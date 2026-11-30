@@ -3316,11 +3316,14 @@ async fn during_install<T>(
     }
 }
 
-async fn remaining_weight_bytes(partials: &[(&ManifestArtifact, PathBuf)]) -> anyhow::Result<u64> {
+async fn remaining_weight_bytes(partials: &mut [WeightPartial<'_>]) -> anyhow::Result<u64> {
     use sha2::Digest;
     let client = reqwest::Client::new();
     let mut required = 0u64;
-    for (artifact, path) in partials {
+    for partial in partials.iter_mut().rev() {
+        partial.pending_companion_bytes = required;
+        let artifact = partial.artifact;
+        let path = &partial.path;
         let saved = match path.symlink_metadata() {
             Ok(meta) if meta.is_file() && meta.nlink() == 1 => meta.len(),
             Ok(_) => anyhow::bail!("invalid saved weight: {}", path.display()),
@@ -3419,11 +3422,11 @@ async fn install_model_files(
     } else {
         false
     };
-    let partials = prepare_weight_partials(target_dir, artifacts)?;
+    let mut partials = prepare_weight_partials(target_dir, artifacts)?;
     let required = if already_installed {
         0
     } else {
-        during_install(state, profile_id, remaining_weight_bytes(&partials)).await?
+        during_install(state, profile_id, remaining_weight_bytes(&mut partials)).await?
     };
     let check_space = || -> anyhow::Result<()> {
         check_weight_space(
@@ -3443,7 +3446,8 @@ async fn install_model_files(
         }
     }
     if already_installed {
-        for (_, path) in &partials {
+        for partial in &partials {
+            let path = &partial.path;
             if path.try_exists()? {
                 std::fs::remove_file(path)?;
             }
@@ -3507,10 +3511,16 @@ async fn artifacts_match(
     Ok(true)
 }
 
+struct WeightPartial<'a> {
+    artifact: &'a ManifestArtifact,
+    path: PathBuf,
+    pending_companion_bytes: u64,
+}
+
 fn prepare_weight_partials<'a>(
     target_dir: &Path,
     artifacts: &'a [ManifestArtifact],
-) -> anyhow::Result<Vec<(&'a ManifestArtifact, PathBuf)>> {
+) -> anyhow::Result<Vec<WeightPartial<'a>>> {
     use sha2::{Digest, Sha256};
 
     let target_name = target_dir
@@ -3523,10 +3533,11 @@ fn prepare_weight_partials<'a>(
         let digest = artifact.sha256.to_ascii_lowercase();
         manifests::validate_sha256(&digest)?;
         let name_key = hex_digest(&Sha256::digest(&artifact.filename));
-        partials.push((
+        partials.push(WeightPartial {
             artifact,
-            target_dir.with_file_name(format!("{prefix}{name_key}-{digest}.part")),
-        ));
+            path: target_dir.with_file_name(format!("{prefix}{name_key}-{digest}.part")),
+            pending_companion_bytes: 0,
+        });
     }
     let parent = target_dir
         .parent()
@@ -3545,7 +3556,7 @@ fn prepare_weight_partials<'a>(
         };
         if manifests::validate_sha256(name_key).is_ok()
             && manifests::validate_sha256(digest).is_ok()
-            && !partials.iter().any(|(_, p)| p.file_name() == Some(&name))
+            && !partials.iter().any(|p| p.path.file_name() == Some(&name))
             && entry.file_type()?.is_file()
         {
             std::fs::remove_file(entry.path())?;
@@ -3558,12 +3569,14 @@ async fn download_artifacts_to_temp(
     state: &SharedState,
     profile_id: &str,
     temp_dir: &Path,
-    partials: &[(&ManifestArtifact, PathBuf)],
+    partials: &[WeightPartial<'_>],
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder().build()?;
     // Claim the entire manifest's saved files under the target lock. Cancellation
     // then drops them with staging, even if it interrupts the first artifact.
-    for (artifact, partial) in partials {
+    for weight in partials {
+        let artifact = weight.artifact;
+        let partial = &weight.path;
         let dest = temp_dir.join(&artifact.filename);
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
@@ -3576,7 +3589,8 @@ async fn download_artifacts_to_temp(
         }
     }
     let mut completed_bytes = 0;
-    for (artifact, _) in partials {
+    for weight in partials {
+        let artifact = weight.artifact;
         ensure_install_not_cancelled(state, profile_id).await?;
         update_install_status(
             state,
@@ -3585,8 +3599,7 @@ async fn download_artifacts_to_temp(
         )
         .await;
         let dest = temp_dir.join(&artifact.filename);
-        let transfer =
-            download_weight(&client, state, profile_id, artifact, &dest, completed_bytes);
+        let transfer = download_weight(&client, state, profile_id, weight, &dest, completed_bytes);
         let result = during_install(state, profile_id, transfer).await;
         ensure_install_not_cancelled(state, profile_id).await?;
         match result {
@@ -3596,7 +3609,9 @@ async fn download_artifacts_to_temp(
                     || error.is::<IncompleteWeight>()
                     || error.is::<InsufficientWeightSpace>()
                 {
-                    for (artifact, partial) in partials {
+                    for weight in partials {
+                        let artifact = weight.artifact;
+                        let partial = &weight.path;
                         let path = temp_dir.join(&artifact.filename);
                         if path.metadata().is_ok_and(|meta| meta.len() > 0) {
                             std::fs::rename(path, partial)?;
@@ -3656,7 +3671,7 @@ async fn download_weight(
     client: &reqwest::Client,
     state: &SharedState,
     profile_id: &str,
-    artifact: &ManifestArtifact,
+    weight: &WeightPartial<'_>,
     dest: &Path,
     completed_bytes: u64,
 ) -> anyhow::Result<u64> {
@@ -3664,6 +3679,7 @@ async fn download_weight(
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+    let artifact = weight.artifact;
     let mut file = tokio::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -3729,7 +3745,9 @@ async fn download_weight(
         };
         if size == 0 && expected > 0 {
             check_weight_space(
-                expected.saturating_sub(metadata.len()),
+                expected
+                    .saturating_sub(file.metadata().await?.len())
+                    .saturating_add(weight.pending_companion_bytes),
                 available_weight_space(dest)?,
             )?;
         }
@@ -3943,9 +3961,9 @@ mod tests {
         let mut projector = model.clone();
         projector.filename = "mmproj.gguf".into();
         let artifacts = [model, projector];
-        let partials = prepare_weight_partials(&root.path().join("model"), &artifacts).unwrap();
-        std::fs::write(&partials[0].1, b"abc").unwrap();
-        let required = remaining_weight_bytes(&partials).await.unwrap();
+        let mut partials = prepare_weight_partials(&root.path().join("model"), &artifacts).unwrap();
+        std::fs::write(&partials[0].path, b"abc").unwrap();
+        let required = remaining_weight_bytes(&mut partials).await.unwrap();
         assert_eq!(required, 9);
         assert!(check_weight_space(required, 9).is_ok());
         assert!(check_weight_space(required, 8).is_err());
@@ -3989,6 +4007,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut artifact = test_weight(&listener);
         artifact.size_bytes = 0;
+        let file_size = available_weight_space(root.path()).unwrap() / 4 * 3;
+        let mut companion = artifact.clone();
+        companion.filename = "projector.gguf".into();
+        companion.size_bytes = file_size;
         let server = tokio::spawn(async move {
             for range in [None, Some("bytes=0-0")] {
                 drop(
@@ -4004,7 +4026,7 @@ mod tests {
                 serve_weight_response(
                     &listener,
                     None,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775807\r\n\r\n",
+                    &format!("HTTP/1.1 200 OK\r\nContent-Length: {file_size}\r\n\r\n"),
                 )
                 .await,
             );
@@ -4012,7 +4034,7 @@ mod tests {
         let state = install_test_state();
         begin_install(&state, "profile", 0).await.unwrap();
         let target = root.path().join("model");
-        let err = install_artifacts(&state, "profile", &target, &[artifact])
+        let err = install_artifacts(&state, "profile", &target, &[artifact, companion])
             .await
             .unwrap_err();
         assert!(err.is::<InsufficientWeightSpace>());
@@ -4054,7 +4076,7 @@ mod tests {
         let partial = prepare_weight_partials(&target, &artifacts)
             .unwrap()
             .remove(0)
-            .1;
+            .path;
         let state = install_test_state();
         begin_install(&state, "profile", 6).await.unwrap();
         for hard_link in [false, true] {
@@ -4091,16 +4113,16 @@ mod tests {
         let old = prepare_weight_partials(&target, std::slice::from_ref(&old_revision))
             .unwrap()
             .remove(0)
-            .1;
+            .path;
         let other = prepare_weight_partials(&root.path().join("other"), &[old_revision])
             .unwrap()
             .remove(0)
-            .1;
+            .path;
         std::fs::write(&other, b"old").unwrap();
         // The first file already has an interrupted prefix from an earlier install.
         let artifacts = [model, projector];
         let paths = prepare_weight_partials(&target, &artifacts).unwrap();
-        std::fs::write(&paths[0].1, b"abc").unwrap();
+        std::fs::write(&paths[0].path, b"abc").unwrap();
         std::fs::write(&old, b"old").unwrap();
         let state = install_test_state();
         begin_install(&state, "first", 12).await.unwrap();
