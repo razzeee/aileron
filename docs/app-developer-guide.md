@@ -15,7 +15,7 @@ Aileron intentionally does not. Localhost services are visible inside many Flatp
 Aileron uses this shape instead:
 
 ```text
-app sandbox -> xdg-desktop-portal D-Bus API -> aileron-portal -> aileron-daemon -> isolated runtime container
+app sandbox -> xdg-desktop-portal D-Bus API -> Varlink -> aileron-daemon -> isolated runtime container
 ```
 
 The app asks for a use case such as summarization or transcription. The user or system policy decides which installed profile satisfies that use case.

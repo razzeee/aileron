@@ -6,7 +6,7 @@ pytest and UMockdev installed). The CI dependency list is in
 
 ```sh
 python3 tests/portal/build_frontend.py /tmp/aileron-test-build
-cargo build --locked -p aileron-daemon -p aileron-portal -p aileron-runtime
+cargo build --locked -p aileron-daemon -p aileron-runtime
 python3 tests/portal/run_frontend.py /tmp/aileron-test-build/build
 python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
@@ -19,14 +19,16 @@ GLib 2.88 or newer is also required. Nothing is installed into system directorie
 
 ## Coverage
 
-`run_frontend.py` executes the existing `test_model_portals.py` suite, unchanged,
+`run_frontend.py` executes the existing `test_model_portals.py` suite,
 with private session/system buses and temporary data directories supplied by its
-fixtures. It covers Language, SpokenLanguage and Vision using mock backends,
+fixtures. It covers Language, SpokenLanguage and Vision using a private Varlink test daemon,
 including FD validation, signal routing/privacy, request cancellation, session
-ownership, client disconnect and shutdown. These are not real Rust-backend tests.
+ownership, caller disconnect, and late session creation.
+It also checks that allowing or denying the permission dialog persists the
+choice, while dismissing it or failing to launch it does not.
 Other upstream portal suites are not run by this command.
 
-`stack.py` uses the real frontend, Rust backend, daemon, and compiled Rust stub
+`stack.py` uses the real frontend, daemon, and compiled Rust stub
 inside the daemon's real crun container wrapper. Its CI checks cover:
 
 - Persisted permission denial returned through public D-Bus, with no daemon session.
@@ -34,10 +36,12 @@ inside the daemon's real crun container wrapper. Its CI checks cover:
 - Language `StreamResponse` tokens, request/session correlation and terminal success.
 - Guided snapshots, terminal tool calls, and `StreamSubmitToolResultsGuided`
   continuation through the real stub runtime.
+- Speech transcription and vision description using sealed input FDs.
 - Public `Request.Close` after work reaches the stub, terminating the stopped payload
   process, without a response or tokens for the cancelled request; the session remains.
 - Explicit public session close removing the daemon session.
 - Disconnect of an idle public client removing its daemon session.
+- Frontend shutdown releasing its remaining daemon session.
 - Permission revocation persisted through the management API, removing two existing
   matching daemon sessions and denying new public sessions.
 - Regrant allowing a new session without reviving revoked public session handles;
@@ -46,7 +50,7 @@ inside the daemon's real crun container wrapper. Its CI checks cover:
 The host app identity comes from the frontend's existing test override. This does
 not test real Flatpak identity discovery or a graphical permission prompt. The
 rootfs contains the compiled stub and its ELF libraries, not the shipped Docker
-image. Speech, vision, GPU runtimes, in-flight disconnect, revocation during active
+image. GPU runtimes, in-flight disconnect, revocation during active
 inference, failed permission persistence, model installation and post-cancellation
 streaming recovery are not covered by the real-stack check.
 

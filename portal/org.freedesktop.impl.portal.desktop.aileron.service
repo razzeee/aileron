@@ -1,4 +1,0 @@
-[D-BUS Service]
-Name=org.freedesktop.impl.portal.desktop.aileron
-Exec=/usr/bin/aileron-portal
-SystemdService=aileron-portal.service

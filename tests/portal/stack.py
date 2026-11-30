@@ -1,7 +1,7 @@
-"""Public D-Bus -> patched frontend -> Rust backend -> daemon -> OCI stub.
+"""Public D-Bus -> patched frontend -> daemon -> OCI stub.
 
 No installed services, session bus, model downloads or user data are used.
-Run after cargo build -p aileron-daemon -p aileron-portal -p aileron-runtime.
+Run after cargo build -p aileron-daemon -p aileron-runtime.
 """
 
 import argparse
@@ -83,7 +83,6 @@ def main():
 
     app_id = "org.aileron.StackTest"
     use_case = "language.summarize"
-    backend_name = "org.freedesktop.impl.portal.desktop.aileron"
     with (
         tempfile.TemporaryDirectory(prefix="aileron-stack-") as temp,
         ExitStack() as stack,
@@ -152,7 +151,7 @@ def main():
                 assert time.monotonic() < deadline, "stack readiness/cleanup timed out"
                 time.sleep(0.02)
 
-        def management(method, **parameters):
+        def management(method, *, expected_error=None, **parameters):
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(5)
                 connection.connect(
@@ -168,6 +167,9 @@ def main():
                     assert chunk, "daemon closed management connection without replying"
                     response += chunk
                 result = json.loads(response.split(b"\0", 1)[0])
+                if expected_error:
+                    assert result.get("error") == expected_error, result
+                    return
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
@@ -195,26 +197,19 @@ def main():
             runtime_id="llm-vision-whisper",
             artifact_path=str(artifacts),
             runtime_images=[dict(variant="cpu", image_ref="aileron/stub:ci")],
-            use_cases=[use_case],
+            use_cases=[use_case, "speech.transcribe", "vision.describe"],
             installed_at="2026-01-01T00:00:00Z",
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
-        (data / "assignments.json").write_text(json.dumps({use_case: "ci-stub"}))
+        (data / "assignments.json").write_text(
+            json.dumps(dict.fromkeys(profile["use_cases"], "ci-stub"))
+        )
         (data / "permissions.json").write_text(
             json.dumps(
                 {
                     f"{app_id}/{use_case}": {"allowed": False, "last_used": None},
                 }
             )
-        )
-        portals = Path(env["XDG_DESKTOP_PORTAL_DIR"])
-        (portals / "aileron-test-portals.conf").write_text(
-            "[preferred]\ndefault=aileron;\n"
-        )
-        (portals / "aileron.portal").write_text(
-            f"[portal]\nDBusName={backend_name}\nInterfaces="
-            "org.freedesktop.impl.portal.Language;org.freedesktop.impl.portal.SpokenLanguage;"
-            "org.freedesktop.impl.portal.Vision;\n"
         )
         # No <standard_session_servicedirs/>: even accidental activation stays isolated.
         bus_path = root / "bus"
@@ -234,25 +229,23 @@ def main():
             stack.callback(bus.close)
             daemon = start("daemon", [str(binaries / "aileron-daemon")])
             wait_for((Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket").exists)
-            start("backend", [str(binaries / "aileron-portal")])
-            wait_for(lambda: bus.name_has_owner(backend_name))
             start("permissions", [str(build / "document-portal/xdg-permission-store")])
             wait_for(
                 lambda: bus.name_has_owner(
                     "org.freedesktop.impl.portal.PermissionStore"
                 )
             )
-            start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
+            frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "Language")
 
-            def create_session(connection, token):
+            def create_session(connection, token, portal="Language", task=use_case):
                 return xdp.Request(
-                    connection, xdp.get_portal_iface(connection, "Language")
+                    connection, xdp.get_portal_iface(connection, portal)
                 ).call(
                     "CreateSession",
                     parent_window="",
-                    use_case=use_case,
+                    use_case=task,
                     instructions="",
                     options={
                         "session_handle_token": dbus.String(token, variant_level=1)
@@ -261,7 +254,7 @@ def main():
 
             denied = create_session(bus, "denied")
             assert denied is not None and denied.response == 2, denied
-            assert "PermissionDenied" in str(denied.results), denied
+            assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
             assert management("aileron.Sessions.ListActive")["sessions"] == []
             print(
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
@@ -273,11 +266,55 @@ def main():
                 use_case=use_case,
                 allowed=True,
             )
+            direct = management(
+                "aileron.Inference.CreateSession",
+                app_id=app_id,
+                use_case=use_case,
+                instructions="",
+            )
+            assert direct["request_scoped_cancellation"]
+            direct_id = direct["session_id"]
+            management(
+                "aileron.Inference.CancelRequest",
+                session_id=direct_id,
+                request_number=1,
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities",
+                session_id=direct_id,
+                request_number=1,
+                expected_error="aileron.Inference.RequestCancelled",
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities",
+                session_id=direct_id,
+                request_number=2,
+            )
+            print(
+                "PASS: cancel before daemon admission rejects the late numbered request"
+            )
+            management(
+                "aileron.Inference.GetReasoningCapabilities", session_id=direct_id
+            )
+            management("aileron.Inference.EndSession", session_id=direct_id)
             allowed = create_session(bus, "allowed")
             assert allowed is not None and allowed.response == 0, allowed
             session = xdp.Session.from_response(bus, allowed)
             sessions = management("aileron.Sessions.ListActive")["sessions"]
             assert len(sessions) == 1 and sessions[0]["app_id"] == app_id, sessions
+            management(
+                "aileron.Inference.CancelRequest",
+                session_id=sessions[0]["session_id"],
+                request_number=1,
+            )
+            first = xdp.Request(bus, interface).call(
+                "StreamResponse",
+                session_handle=session.handle,
+                input_json='[{"type":"input_text","text":"cancelled before admission"}]',
+                media_fds=dbus.Array([], signature="h"),
+                options={},
+            )
+            assert first.response != 0, first
             tokens = []
             match = bus.add_signal_receiver(
                 lambda *event: tokens.append(event),
@@ -304,7 +341,7 @@ def main():
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
 
             # Exercise both guided methods through the real daemon/runtime, not
-            # only the frontend's mock backend or a Varlink contract fixture.
+            # only the frontend's Varlink contract fixture.
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
                 events = guided_events[name] = []
@@ -349,6 +386,43 @@ def main():
                     assert not guided_events["GuidedToolCallsReceived"], guided_events
             print("PASS: guided snapshots, terminal tool calls and tool-result continuation through the real stub")
 
+            for portal, task, method, signal_name, fd_key, contents, expected in (
+                ("SpokenLanguage", "speech.transcribe", "StreamTranscribe",
+                 "TranscriptionReceived", "audio_fd", bytes(640), "audio received"),
+                ("Vision", "vision.describe", "StreamDescribe", "VisionTextReceived",
+                 "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
+            ):
+                management("aileron.Permissions.SetAppPermission",
+                           app_id=app_id, use_case=task, allowed=True)
+                created = create_session(bus, method, portal, task)
+                assert created.response == 0, created
+                media_session = xdp.Session.from_response(bus, created)
+                events = []
+                match = bus.add_signal_receiver(
+                    lambda *event: events.append(event), signal_name=signal_name,
+                    dbus_interface=f"org.freedesktop.portal.{portal}",
+                    bus_name="org.freedesktop.portal.Desktop",
+                    path="/org/freedesktop/portal/desktop",
+                )
+                fd = os.memfd_create("model-input", os.MFD_ALLOW_SEALING)
+                try:
+                    os.write(fd, contents)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    kwargs = {fd_key: dbus.types.UnixFd(fd)}
+                    if portal == "Vision":
+                        kwargs["instructions"] = ""
+                    response = xdp.Request(bus, xdp.get_portal_iface(bus, portal)).call(
+                        method, session_handle=media_session.handle, **kwargs, options={}
+                    )
+                    assert response.response == 0, response
+                    assert events and events[-1][3], events
+                    assert expected in "".join(str(event[2]) for event in events), events
+                finally:
+                    os.close(fd)
+                    match.remove()
+                    media_session.session_interface.Close(timeout=5)
+            print("PASS: speech and vision stream from sealed media through the real stub")
+
             if args.check_cancellation:
                 # Stop only our own container's stub, then wait for bytes in its
                 # input pipe. Cancellation must happen after the daemon sent work.
@@ -374,6 +448,30 @@ def main():
                     fcntl.ioctl(pipe, termios.FIONREAD, queued)
                     return bool(queued[0] and replies) or bool(close_errors)
 
+                # The runtime is stopped inside a later request. A delayed cancel
+                # for the first request on this session must leave it running.
+                surviving = xdp.Request(bus, interface)
+                interface.StreamResponse(
+                    session.handle,
+                    '[{"type":"input_text","text":"surviving request"}]',
+                    dbus.Array([], signature="h"),
+                    {"handle_token": surviving.handle_token},
+                    reply_handler=lambda handle: replies.append(str(handle)),
+                    error_handler=close_errors.append,
+                )
+                xdp.wait_for(queued_at_runtime)
+                assert not close_errors and replies == [surviving.handle]
+                for _ in range(2):
+                    management(
+                        "aileron.Inference.CancelRequest",
+                        session_id=sessions[0]["session_id"],
+                        request_number=1,
+                    )
+                resume_stub()
+                xdp.wait_for(lambda: surviving.response is not None)
+                assert surviving.response.response == 0, surviving.response
+                replies.clear()
+                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
                 interface.StreamResponse(
                     session.handle,
                     '[{"type":"input_text","text":"cancel this request"}]',
@@ -400,6 +498,49 @@ def main():
                     str(event[0]) == cancelled.handle for event in tokens
                 ), tokens
                 assert len(management("aileron.Sessions.ListActive")["sessions"]) == 1
+                later = xdp.Request(bus, interface).call(
+                    "StreamResponse",
+                    session_handle=session.handle,
+                    input_json='[{"type":"input_text","text":"next request"}]',
+                    media_fds=dbus.Array([], signature="h"),
+                    options={},
+                )
+                assert later.response == 0, later
+                # Disconnect a raw numbered peer without sending CancelRequest or
+                # closing the public session, while its runtime cannot reply.
+                pid, disconnected_fd = find_stub(daemon.pid, rootfs / "entrypoint")
+                stack.callback(os.close, disconnected_fd)
+                signal.pidfd_send_signal(disconnected_fd, signal.SIGSTOP)
+                with (
+                    socket.socket(socket.AF_UNIX) as peer,
+                    open(f"/proc/{pid}/fd/0", "rb", buffering=0) as input_pipe,
+                ):
+                    peer.connect(
+                        str(Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket")
+                    )
+                    peer.sendall(
+                        json.dumps(
+                            {
+                                "method": "aileron.Inference.StreamResponse",
+                                "parameters": {
+                                    "session_id": sessions[0]["session_id"],
+                                    "request_number": 100,
+                                    "input_json": '[{"type":"input_text","text":"disconnect"}]',
+                                    "media_paths": [],
+                                    "options": {},
+                                },
+                            }
+                        ).encode()
+                        + b"\0"
+                    )
+                    poll_input = select.poll()
+                    poll_input.register(input_pipe, select.POLLIN)
+                    assert poll_input.poll(
+                        5000
+                    ), "numbered request never reached runtime"
+                exited = select.poll()
+                exited.register(disconnected_fd, select.POLLIN)
+                assert exited.poll(5000), "Varlink disconnect did not stop runtime"
                 print(
                     "PASS: public Request.Close cancels queued daemon work and terminates the stub"
                 )
@@ -442,7 +583,10 @@ def main():
             assert persisted[f"{app_id}/{use_case}"]["allowed"] is False
             denied = create_session(bus, "revoked_permission")
             assert denied is not None and denied.response == 2, denied
-            assert "PermissionDenied" in str(denied.results), denied
+            assert (
+                denied.results["error_name"]
+                == "org.freedesktop.DBus.Error.AccessDenied"
+            ), denied
 
             # A new grant must not restore sessions invalidated by revocation.
             management(
@@ -475,6 +619,12 @@ def main():
                 "PASS: persisted revocation invalidates existing sessions; "
                 "regrant permits new sessions but does not revive old handles"
             )
+            response = create_session(bus, "shutdown")
+            assert response.response == 0
+            frontend.send_signal(signal.SIGHUP)
+            frontend.wait(timeout=10)
+            wait_for(lambda: management("aileron.Sessions.ListActive")["sessions"] == [])
+            print("PASS: frontend shutdown releases the daemon session")
         except BaseException:
             for name, _, log in processes:
                 log.flush()

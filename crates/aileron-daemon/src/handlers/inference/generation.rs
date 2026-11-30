@@ -50,6 +50,7 @@ pub(super) fn reply_error(
 }
 
 pub(super) struct Request {
+    pub request_number: Option<i64>,
     pub session_id: String,
     pub input: String,
     pub media_paths: Vec<String>,
@@ -73,10 +74,16 @@ fn event(kind: &str) -> GenerationEvent {
 pub(super) async fn capabilities(
     state: &SharedState,
     session_id: &str,
+    request_number: Option<i64>,
 ) -> Result<ReasoningCapabilities, GenerationError> {
-    let resolved = resolve_session_runtime(state, session_id, ensure_language_generation_use_case)
-        .await
-        .map_err(GenerationError::from)?;
+    let resolved = resolve_session_runtime(
+        state,
+        session_id,
+        request_number,
+        ensure_language_generation_use_case,
+    )
+    .await
+    .map_err(GenerationError::from)?;
     with_locked_container(
         "GetReasoningCapabilities",
         state,
@@ -115,7 +122,11 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         let done = incoming.kind == "completed";
         if wants_events {
             let visible = has_output(&incoming);
-            call.emit(incoming, !done)?;
+            if done {
+                aggregate = incoming;
+            } else {
+                call.emit(incoming, true)?;
+            }
             return Ok(visible);
         }
         if incoming.kind == "answer" {
@@ -133,14 +144,13 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         if done {
             aggregate.finish_reason = incoming.finish_reason;
             aggregate.usage = incoming.usage;
-            call.emit(aggregate.clone(), false)?;
             return Ok(has_output(&aggregate));
         }
         Ok(false)
     })
     .await;
     match result {
-        Ok(_) => Ok(()),
+        Ok(_) => call.emit(aggregate, false),
         Err(error) => call.fail(error),
     }
 }
@@ -189,6 +199,7 @@ async fn generate(
     let resolved = resolve_session_runtime(
         state,
         &request.session_id,
+        request.request_number,
         ensure_language_generation_use_case,
     )
     .await
@@ -291,11 +302,7 @@ async fn generate(
                 let mut measurement = None;
                 container
                     .stream_generation(&runtime, |value| {
-                        RequestCancellation::for_epoch(
-                            state,
-                            &request.session_id,
-                            resolved.request_epoch,
-                        )
+                        resolved.cancellation
                         .ensure_not_cancelled()
                         .map_err(anyhow::Error::msg)?;
                         if value["done"] == true {
@@ -343,7 +350,7 @@ async fn generate(
             let execution_start = std::time::Instant::now();
             let mut first_visible_ms = None;
             let result = container.stream_generation(&runtime, |value| {
-                RequestCancellation::for_epoch(state, &request.session_id, resolved.request_epoch)
+                resolved.cancellation
                     .ensure_not_cancelled()
                     .map_err(anyhow::Error::msg)?;
                 let mut events = Vec::new();

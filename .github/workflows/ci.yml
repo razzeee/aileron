@@ -48,7 +48,6 @@ jobs:
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
-          -p aileron-portal
           -p aileron-runtime
 
       - name: cargo test (core crates only)
@@ -57,7 +56,6 @@ jobs:
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
-          -p aileron-portal
           -p aileron-runtime
 
       - name: cargo clippy (core crates only)
@@ -66,7 +64,6 @@ jobs:
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
-          -p aileron-portal
           -p aileron-runtime
           -- -D warnings
 
@@ -181,9 +178,9 @@ jobs:
         run: python3 tests/portal/run_frontend.py "$RUNNER_TEMP/xdp/build"
 
       - name: Build real stack binaries
-        run: cargo build --locked -p aileron-daemon -p aileron-portal -p aileron-runtime
+        run: cargo build --locked -p aileron-daemon -p aileron-runtime
 
-      - name: Real backend, daemon and stub lifecycle
+      - name: Real portal, daemon and stub lifecycle
         run: >
           python3 tests/portal/ci_cgroups.py
           python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --check-cancellation

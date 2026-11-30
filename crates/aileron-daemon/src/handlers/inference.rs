@@ -22,7 +22,7 @@ use crate::container::{
 use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
 use crate::request_execution::{self, ActiveContainerRequest, RequestCancellation};
-use crate::state::SharedState;
+use crate::state::{AdmissionError, SharedState};
 #[allow(unused_imports)]
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects.
 use aileron_varlink::aileron_Inference::{
@@ -100,10 +100,10 @@ impl Drop for MediaBudget<'_> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ResolvedSessionRuntime {
     request_id: Uuid,
-    request_epoch: u64,
+    cancellation: RequestCancellation,
     app_id: String,
     use_case: String,
     profile_id: String,
@@ -116,17 +116,6 @@ struct ResolvedSessionRuntime {
     artifact_path: PathBuf,
     runtime_options: HashMap<String, String>,
     instructions: String,
-}
-
-impl ResolvedSessionRuntime {
-    /// Keep callbacks tied to the epoch captured when this request was resolved.
-    fn cancellation<'a>(
-        &self,
-        state: &'a SharedState,
-        session_id: &'a str,
-    ) -> RequestCancellation<'a> {
-        RequestCancellation::for_epoch(state, session_id, self.request_epoch)
-    }
 }
 
 struct EmbeddingResult {
@@ -188,6 +177,7 @@ impl Drop for BackgroundExecution<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolveSessionError {
+    Cancelled,
     SessionNotFound(String),
     ModelUnavailable(String),
     InvalidInput(String),
@@ -217,6 +207,7 @@ impl VarlinkInterface for InferenceHandler {
         match self.rt.block_on(generation::measure(
             &self.state,
             generation::Request {
+                request_number: None,
                 session_id,
                 input: input_json,
                 media_paths,
@@ -235,11 +226,13 @@ impl VarlinkInterface for InferenceHandler {
         &self,
         call: &mut dyn Call_GetReasoningCapabilities,
         session_id: String,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
-        match self
-            .rt
-            .block_on(generation::capabilities(&self.state, &session_id))
-        {
+        match self.rt.block_on(generation::capabilities(
+            &self.state,
+            &session_id,
+            request_number,
+        )) {
             Ok(capabilities) => call.reply(capabilities),
             Err(error) => generation::reply_error(call, error),
         }
@@ -252,11 +245,13 @@ impl VarlinkInterface for InferenceHandler {
         input_json: String,
         media_paths: Vec<String>,
         options: GenerationOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(generation::serve(
             &self.state,
             call,
             generation::Request {
+                request_number,
                 session_id,
                 input: input_json,
                 media_paths,
@@ -277,11 +272,13 @@ impl VarlinkInterface for InferenceHandler {
         fields: Vec<GuidedField>,
         tools: Vec<ToolDefinition>,
         options: GenerationOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(generation::serve(
             &self.state,
             call,
             generation::Request {
+                request_number,
                 session_id,
                 input: prompt,
                 media_paths,
@@ -303,11 +300,13 @@ impl VarlinkInterface for InferenceHandler {
         fields: Vec<GuidedField>,
         tools: Vec<ToolDefinition>,
         options: GenerationOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(generation::serve(
             &self.state,
             call,
             generation::Request {
+                request_number,
                 session_id,
                 input: prompt,
                 media_paths,
@@ -435,7 +434,14 @@ impl VarlinkInterface for InferenceHandler {
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             match create_session_record(&self.state, app_id, use_case, instructions).await {
-                Ok((session_id, profile_id)) => call.reply(session_id, profile_id),
+                Ok((session_id, profile_id)) => {
+                    let result = call.reply(session_id.clone(), profile_id, Some(true));
+                    if result.is_err() {
+                        // The peer disappeared before receiving its private session ID.
+                        self.state.0.lock().await.sessions.remove(&session_id);
+                    }
+                    result
+                }
                 Err(CreateSessionError::PermissionPromptRequired(app_id, use_case)) => {
                     call.reply_permission_prompt_required(app_id, use_case)
                 }
@@ -452,19 +458,23 @@ impl VarlinkInterface for InferenceHandler {
 
     fn prewarm(&self, call: &mut dyn Call_Prewarm, session_id: String) -> varlink::Result<()> {
         self.rt.block_on(async {
-            let resolved = match resolve_session_runtime(&self.state, &session_id, |_| Ok(())).await
-            {
-                Ok(resolved) => resolved,
-                Err(ResolveSessionError::SessionNotFound(id)) => {
-                    return call.reply_session_not_found(id);
-                }
-                Err(ResolveSessionError::ModelUnavailable(reason)) => {
-                    return call.reply_model_unavailable(reason);
-                }
-                Err(ResolveSessionError::InvalidInput(reason)) => {
-                    return call.reply_invalid_input(reason);
-                }
-            };
+            let resolved =
+                match resolve_session_runtime(&self.state, &session_id, None, |_| Ok(())).await {
+                    Ok(resolved) => resolved,
+                    Err(ResolveSessionError::Cancelled) => {
+                        return call
+                            .reply_request_cancelled(request_execution::request_cancelled_reason());
+                    }
+                    Err(ResolveSessionError::SessionNotFound(id)) => {
+                        return call.reply_session_not_found(id);
+                    }
+                    Err(ResolveSessionError::ModelUnavailable(reason)) => {
+                        return call.reply_model_unavailable(reason);
+                    }
+                    Err(ResolveSessionError::InvalidInput(reason)) => {
+                        return call.reply_invalid_input(reason);
+                    }
+                };
 
             if let Err(e) = with_locked_container(
                 "Prewarm",
@@ -490,9 +500,19 @@ impl VarlinkInterface for InferenceHandler {
         session_id: String,
         audio_path: String,
         options: SpeechOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match stream_transcription(&self.state, call, session_id, audio_path, options).await {
+            match stream_transcription(
+                &self.state,
+                call,
+                session_id,
+                request_number,
+                audio_path,
+                options,
+            )
+            .await
+            {
                 Ok(()) => Ok(()),
                 Err(SpeechError::SessionNotFound(id)) => call.reply_session_not_found(id),
                 Err(SpeechError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
@@ -509,9 +529,12 @@ impl VarlinkInterface for InferenceHandler {
         session_id: String,
         text: String,
         options: SynthesisOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match stream_synthesis(&self.state, call, session_id, text, options).await {
+            match stream_synthesis(&self.state, call, session_id, request_number, text, options)
+                .await
+            {
                 Ok(()) => Ok(()),
                 Err(SpeechError::SessionNotFound(id)) => call.reply_session_not_found(id),
                 Err(SpeechError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
@@ -529,16 +552,17 @@ impl VarlinkInterface for InferenceHandler {
         image_path: String,
         instructions: String,
         options: VisionOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             match stream_vision_text(
                 &self.state,
                 call,
                 session_id,
+                request_number,
                 image_path,
                 instructions,
                 options,
-                "vision.describe",
             )
             .await
             {
@@ -559,16 +583,17 @@ impl VarlinkInterface for InferenceHandler {
         image_path: String,
         instructions: String,
         options: VisionOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             match stream_vision_text(
                 &self.state,
                 call,
                 session_id,
+                request_number,
                 image_path,
                 instructions,
                 options,
-                "vision.ocr",
             )
             .await
             {
@@ -589,10 +614,18 @@ impl VarlinkInterface for InferenceHandler {
         image_path: String,
         instructions: String,
         options: VisionOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match vision_detections(&self.state, session_id, image_path, instructions, options)
-                .await
+            match vision_detections(
+                &self.state,
+                session_id,
+                request_number,
+                image_path,
+                instructions,
+                options,
+            )
+            .await
             {
                 Ok(detections) => call.reply(detections),
                 Err(VisionError::SessionNotFound(id)) => call.reply_session_not_found(id),
@@ -611,9 +644,19 @@ impl VarlinkInterface for InferenceHandler {
         image_path: String,
         instructions: String,
         options: VisionSegmentOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match vision_masks(&self.state, session_id, image_path, instructions, options).await {
+            match vision_masks(
+                &self.state,
+                session_id,
+                request_number,
+                image_path,
+                instructions,
+                options,
+            )
+            .await
+            {
                 Ok(masks) => call.reply(masks),
                 Err(VisionError::SessionNotFound(id)) => call.reply_session_not_found(id),
                 Err(VisionError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
@@ -631,9 +674,19 @@ impl VarlinkInterface for InferenceHandler {
         image_path: String,
         instructions: String,
         options: VisionOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match vision_depth(&self.state, session_id, image_path, instructions, options).await {
+            match vision_depth(
+                &self.state,
+                session_id,
+                request_number,
+                image_path,
+                instructions,
+                options,
+            )
+            .await
+            {
                 Ok(depth) => call.reply(depth),
                 Err(VisionError::SessionNotFound(id)) => call.reply_session_not_found(id),
                 Err(VisionError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
@@ -650,9 +703,10 @@ impl VarlinkInterface for InferenceHandler {
         session_id: String,
         text: String,
         options: EmbedOptions,
+        request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match embedding_vector(&self.state, session_id, text, options).await {
+            match embedding_vector(&self.state, session_id, request_number, text, options).await {
                 Ok(result) => call.reply(result.embedding, result.pipeline_id),
                 Err(GenerationError::SessionNotFound(id)) => call.reply_session_not_found(id),
                 Err(GenerationError::ModelUnavailable(reason)) => {
@@ -665,6 +719,26 @@ impl VarlinkInterface for InferenceHandler {
                 Err(GenerationError::Failed(reason)) => reply_generation_failure(call, reason),
                 Err(GenerationError::Reply(e)) => Err(e),
             }
+        })
+    }
+
+    fn cancel_request(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Inference::Call_CancelRequest,
+        session_id: String,
+        request_number: i64,
+    ) -> varlink::Result<()> {
+        if request_number <= 0 {
+            return call.reply_invalid_input("request_number must be positive".into());
+        }
+        self.rt.block_on(async {
+            let mut guard = self.state.0.lock().await;
+            let Some(session) = guard.sessions.get_mut(&session_id) else {
+                return call.reply_session_not_found(session_id);
+            };
+            session.numbered_requests.cancel(request_number);
+            drop(guard);
+            call.reply()
         })
     }
 
@@ -785,6 +859,7 @@ async fn create_session_record(
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
+        numbered_requests: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
         app_id,
@@ -828,12 +903,13 @@ async fn stream_transcription(
     state: &SharedState,
     call: &mut dyn Call_StreamTranscribe,
     session_id: String,
+    request_number: Option<i64>,
     audio_path: String,
     options: SpeechOptions,
 ) -> Result<(), SpeechError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_speech_use_case(use_case).map(|_| ())
     })
     .await
@@ -842,7 +918,7 @@ async fn stream_transcription(
     let mut media_budget = MediaBudget::default();
     let audio_bytes =
         read_media_path(&audio_path, &mut media_budget).map_err(SpeechError::InvalidInput)?;
-    with_locked_container(
+    let terminal = with_locked_container(
         "StreamTranscribe",
         state,
         &session_id,
@@ -861,7 +937,7 @@ async fn stream_transcription(
                 task,
                 execution_mode.as_str(),
                 |token| {
-                    if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+                    if cancelled || resolved.cancellation.is_cancelled() {
                         cancelled = true;
                         return;
                     }
@@ -887,7 +963,7 @@ async fn stream_transcription(
             if let Some(e) = reply_error {
                 return Err(SpeechError::Reply(e));
             }
-            if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+            if cancelled || resolved.cancellation.is_cancelled() {
                 if wants_more {
                     call.set_continues(false);
                 }
@@ -906,30 +982,31 @@ async fn stream_transcription(
             if wants_more {
                 call.set_continues(false);
             }
-            call.reply(pending_token.unwrap_or_default())
-                .map_err(SpeechError::Reply)
+            Ok(pending_token.unwrap_or_default())
         },
     )
-    .await
+    .await?;
+    call.reply(terminal).map_err(SpeechError::Reply)
 }
 
 async fn stream_synthesis(
     state: &SharedState,
     call: &mut dyn Call_StreamSynthesize,
     session_id: String,
+    request_number: Option<i64>,
     text: String,
     options: SynthesisOptions,
 ) -> Result<(), SpeechError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
     validate_synthesis_input(&text, &options).map_err(SpeechError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, "speech.synthesize", "StreamSynthesize")
     })
     .await
     .map_err(SpeechError::from)?;
 
-    with_locked_container(
+    let terminal = with_locked_container(
         "StreamSynthesize",
         state,
         &session_id,
@@ -948,7 +1025,7 @@ async fn stream_synthesis(
                 &options.language_hint,
                 execution_mode.as_str(),
                 |chunk: RuntimeAudioChunk| {
-                    if resolved.cancellation(state, &session_id).is_cancelled() {
+                    if resolved.cancellation.is_cancelled() {
                         cancelled = true;
                         anyhow::bail!(request_execution::request_cancelled_reason());
                     }
@@ -979,7 +1056,7 @@ async fn stream_synthesis(
             if let Some(error) = reply_error {
                 return Err(SpeechError::Reply(error));
             }
-            if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+            if cancelled || resolved.cancellation.is_cancelled() {
                 if wants_more {
                     call.set_continues(false);
                 }
@@ -998,20 +1075,19 @@ async fn stream_synthesis(
                 let (sample_rate, channels, sample_format) = terminal_metadata
                     .expect("validated synthesis stream has at least one audio chunk");
                 call.set_continues(false);
-                call.reply(AudioChunk {
+                Ok(AudioChunk {
                     audio_base64: String::new(),
                     sample_rate,
                     channels,
                     sample_format,
                 })
-                .map_err(SpeechError::Reply)
             } else {
-                call.reply(pending_chunk.expect("validated synthesis stream has audio"))
-                    .map_err(SpeechError::Reply)
+                Ok(pending_chunk.expect("validated synthesis stream has audio"))
             }
         },
     )
-    .await
+    .await?;
+    call.reply(terminal).map_err(SpeechError::Reply)
 }
 
 fn validate_synthesis_input(text: &str, options: &SynthesisOptions) -> Result<(), String> {
@@ -1050,11 +1126,12 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
     state: &SharedState,
     call: &mut C,
     session_id: String,
+    request_number: Option<i64>,
     image_path: String,
     instructions: String,
     options: VisionOptions,
-    expected_use_case: &str,
 ) -> Result<(), VisionError> {
+    let expected_use_case = C::USE_CASE;
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(VisionError::InvalidInput)?;
     let method = if expected_use_case == "vision.describe" {
@@ -1062,7 +1139,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
     } else {
         "StreamOcr"
     };
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, expected_use_case, method)
     })
     .await
@@ -1070,7 +1147,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
     let mut media_budget = MediaBudget::default();
     let image_bytes =
         read_media_path(&image_path, &mut media_budget).map_err(VisionError::InvalidInput)?;
-    with_locked_container(
+    let terminal = with_locked_container(
         method,
         state,
         &session_id,
@@ -1090,7 +1167,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
                     &instructions,
                     execution_mode.as_str(),
                     |token| {
-                        if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+                        if cancelled || resolved.cancellation.is_cancelled() {
                             cancelled = true;
                             return;
                         }
@@ -1110,7 +1187,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
                     &instructions,
                     execution_mode.as_str(),
                     |token| {
-                        if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+                        if cancelled || resolved.cancellation.is_cancelled() {
                             cancelled = true;
                             return;
                         }
@@ -1129,7 +1206,7 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
             if let Some(e) = reply_error {
                 return Err(VisionError::Reply(e));
             }
-            if cancelled || resolved.cancellation(state, &session_id).is_cancelled() {
+            if cancelled || resolved.cancellation.is_cancelled() {
                 if wants_more {
                     call.set_continues(false);
                 }
@@ -1150,11 +1227,11 @@ async fn stream_vision_text<C: TextStreamCall + ?Sized>(
             if wants_more {
                 call.set_continues(false);
             }
-            call.reply_token(pending_token.unwrap_or_default())
-                .map_err(VisionError::Reply)
+            Ok(pending_token.unwrap_or_default())
         },
     )
-    .await
+    .await?;
+    call.reply_token(terminal).map_err(VisionError::Reply)
 }
 
 fn forward_text_stream_token<C: TextStreamCall + ?Sized>(
@@ -1192,13 +1269,14 @@ fn vision_text_allows_empty_output(expected_use_case: &str) -> bool {
 async fn vision_detections(
     state: &SharedState,
     session_id: String,
+    request_number: Option<i64>,
     image_path: String,
     instructions: String,
     options: VisionOptions,
 ) -> Result<Vec<VisionDetection>, VisionError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(VisionError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, "vision.detect", "StreamDetect")
     })
     .await
@@ -1231,7 +1309,7 @@ async fn vision_detections(
                 })
                 .map_err(|e| VisionError::Failed(e.to_string()));
             resolved
-                .cancellation(state, &session_id)
+                .cancellation
                 .ensure_not_cancelled_or_terminate_spawned(handle, spawned)
                 .map_err(VisionError::Failed)?;
             result
@@ -1243,13 +1321,14 @@ async fn vision_detections(
 async fn vision_masks(
     state: &SharedState,
     session_id: String,
+    request_number: Option<i64>,
     image_path: String,
     instructions: String,
     options: VisionSegmentOptions,
 ) -> Result<Vec<VisionMask>, VisionError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(VisionError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, "vision.segment", "StreamSegment")
     })
     .await
@@ -1310,7 +1389,7 @@ async fn vision_masks(
                 })
                 .map_err(|e| VisionError::Failed(e.to_string()));
             resolved
-                .cancellation(state, &session_id)
+                .cancellation
                 .ensure_not_cancelled_or_terminate_spawned(handle, spawned)
                 .map_err(VisionError::Failed)?;
             result
@@ -1322,13 +1401,14 @@ async fn vision_masks(
 async fn vision_depth(
     state: &SharedState,
     session_id: String,
+    request_number: Option<i64>,
     image_path: String,
     instructions: String,
     options: VisionOptions,
 ) -> Result<VisionDepthMap, VisionError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(VisionError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, "vision.depth", "StreamDepth")
     })
     .await
@@ -1356,7 +1436,7 @@ async fn vision_depth(
                 })
                 .map_err(|e| VisionError::Failed(e.to_string()));
             resolved
-                .cancellation(state, &session_id)
+                .cancellation
                 .ensure_not_cancelled_or_terminate_spawned(handle, spawned)
                 .map_err(VisionError::Failed)?;
             result
@@ -1368,12 +1448,13 @@ async fn vision_depth(
 async fn embedding_vector(
     state: &SharedState,
     session_id: String,
+    request_number: Option<i64>,
     text: String,
     options: EmbedOptions,
 ) -> Result<EmbeddingResult, GenerationError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(GenerationError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, |use_case| {
+    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
         ensure_exact_use_case(use_case, "language.embed", "StreamEmbed")
     })
     .await
@@ -1392,7 +1473,7 @@ async fn embedding_vector(
                 .map(|embedding| (embedding.into_iter().map(f64::from).collect(), pipeline_id))
                 .map_err(|e| GenerationError::Failed(e.to_string()));
             resolved
-                .cancellation(state, &session_id)
+                .cancellation
                 .ensure_not_cancelled_or_terminate_spawned(handle, spawned)
                 .map_err(GenerationError::Failed)?;
             result
@@ -1655,6 +1736,9 @@ enum VisionError {
 impl From<ResolveSessionError> for GenerationError {
     fn from(error: ResolveSessionError) -> Self {
         match error {
+            ResolveSessionError::Cancelled => {
+                Self::Failed(request_execution::request_cancelled_reason())
+            }
             ResolveSessionError::SessionNotFound(id) => Self::SessionNotFound(id),
             ResolveSessionError::ModelUnavailable(reason) => Self::ModelUnavailable(reason),
             ResolveSessionError::InvalidInput(reason) => Self::InvalidInput(reason),
@@ -1665,6 +1749,9 @@ impl From<ResolveSessionError> for GenerationError {
 impl From<ResolveSessionError> for SpeechError {
     fn from(error: ResolveSessionError) -> Self {
         match error {
+            ResolveSessionError::Cancelled => {
+                Self::Failed(request_execution::request_cancelled_reason())
+            }
             ResolveSessionError::SessionNotFound(id) => Self::SessionNotFound(id),
             ResolveSessionError::ModelUnavailable(reason) => Self::ModelUnavailable(reason),
             ResolveSessionError::InvalidInput(reason) => Self::InvalidInput(reason),
@@ -1675,6 +1762,9 @@ impl From<ResolveSessionError> for SpeechError {
 impl From<ResolveSessionError> for VisionError {
     fn from(error: ResolveSessionError) -> Self {
         match error {
+            ResolveSessionError::Cancelled => {
+                Self::Failed(request_execution::request_cancelled_reason())
+            }
             ResolveSessionError::SessionNotFound(id) => Self::SessionNotFound(id),
             ResolveSessionError::ModelUnavailable(reason) => Self::ModelUnavailable(reason),
             ResolveSessionError::InvalidInput(reason) => Self::InvalidInput(reason),
@@ -1800,19 +1890,48 @@ where
 async fn resolve_session_runtime(
     state: &SharedState,
     session_id: &str,
+    request_number: Option<i64>,
     validate_use_case: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
-    resolve_request_runtime(state, session_id, Uuid::new_v4(), validate_use_case).await
+    resolve_request_runtime(
+        state,
+        session_id,
+        Uuid::new_v4(),
+        request_number,
+        validate_use_case,
+    )
+    .await
 }
 
 async fn resolve_request_runtime(
     state: &SharedState,
     session_id: &str,
     request_id: Uuid,
+    request_number: Option<i64>,
     validate_use_case: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<ResolvedSessionRuntime, ResolveSessionError> {
     let started_at = std::time::Instant::now();
     let mut guard = state.0.lock().await;
+    let scoped_cancel = match request_number {
+        Some(number) => {
+            let session = guard
+                .sessions
+                .get_mut(session_id)
+                .ok_or_else(|| ResolveSessionError::SessionNotFound(session_id.into()))?;
+            Some(
+                session
+                    .numbered_requests
+                    .admit(number)
+                    .map_err(|error| match error {
+                        AdmissionError::Cancelled => ResolveSessionError::Cancelled,
+                        AdmissionError::Invalid(reason) => {
+                            ResolveSessionError::InvalidInput(reason.into())
+                        }
+                    })?,
+            )
+        }
+        None => None,
+    };
     let resolved = match guard.sessions.get(session_id) {
         Some(session) => {
             validate_use_case(&session.use_case).map_err(ResolveSessionError::InvalidInput)?;
@@ -1830,7 +1949,7 @@ async fn resolve_request_runtime(
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
                 request_id,
-                request_epoch: state.request_epoch(session_id),
+                cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
                 app_id: session.app_id.clone(),
                 use_case: session.use_case.clone(),
                 profile_id,
@@ -1880,8 +1999,7 @@ async fn model_container_before_deadline(
 ) -> Result<(ContainerHandle, bool), String> {
     ensure_resolved_session_active(state, session_id, resolved).await?;
     let prepared = loop {
-        RequestCancellation::for_epoch(state, session_id, resolved.request_epoch)
-            .ensure_not_cancelled()?;
+        resolved.cancellation.ensure_not_cancelled()?;
         ensure_background_start_still_allowed(state, resolved, execution_mode)?;
         ensure_profile_epoch_current(state, resolved)?;
         if std::time::Instant::now() >= deadline {
@@ -1910,7 +2028,6 @@ async fn model_container_before_deadline(
             let abandoned = StartupCancellation(Arc::new(AtomicBool::new(false)));
             let cancelled = abandoned.0.clone();
             let state = state.clone();
-            let session_id = session_id.to_string();
             let resolved = resolved.clone();
             tokio::task::spawn_blocking(move || {
                 let handle = plan
@@ -1922,20 +2039,17 @@ async fn model_container_before_deadline(
                                     "container startup cancelled; retry request".to_string()
                                 );
                             }
-                            RequestCancellation::for_epoch(
-                                &state,
-                                &session_id,
-                                resolved.request_epoch,
-                            )
-                            .ensure_not_cancelled()
-                            .and_then(|_| {
-                                ensure_background_start_still_allowed(
-                                    &state,
-                                    &resolved,
-                                    execution_mode,
-                                )
-                            })
-                            .and_then(|_| ensure_profile_epoch_current(&state, &resolved))
+                            resolved
+                                .cancellation
+                                .ensure_not_cancelled()
+                                .and_then(|_| {
+                                    ensure_background_start_still_allowed(
+                                        &state,
+                                        &resolved,
+                                        execution_mode,
+                                    )
+                                })
+                                .and_then(|_| ensure_profile_epoch_current(&state, &resolved))
                         },
                         deadline,
                     )
@@ -1956,8 +2070,7 @@ async fn model_container_before_deadline(
     }
     if let Some(plan) = plan {
         let mut pool = state.2.lock().await;
-        RequestCancellation::for_epoch(state, session_id, resolved.request_epoch)
-            .ensure_not_cancelled()?;
+        resolved.cancellation.ensure_not_cancelled()?;
         ensure_background_start_still_allowed(state, resolved, execution_mode)?;
         ensure_profile_epoch_current(state, resolved)?;
         if std::time::Instant::now() >= deadline {
@@ -1978,7 +2091,7 @@ impl Drop for StartupCancellation {
 }
 
 fn lock_container_for_session<'a>(
-    cancellation: RequestCancellation<'_>,
+    cancellation: &RequestCancellation,
     handle: &'a ContainerHandle,
     spawned: bool,
 ) -> Result<MutexGuard<'a, Container>, LockContainerError> {
@@ -2010,7 +2123,7 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
     map_failed: impl Fn(String) -> E,
     op: impl FnOnce(&mut Container, &ContainerHandle, bool) -> Result<T, E>,
 ) -> Result<T, E> {
-    let cancellation = RequestCancellation::for_epoch(state, session_id, resolved.request_epoch);
+    let cancellation = resolved.cancellation.clone();
     let mut op = Some(op);
     let mut prepare_time = Duration::ZERO;
     let mut lock_time = Duration::ZERO;
@@ -2096,7 +2209,7 @@ async fn with_locked_container<T, E: ObservabilityFailure>(
         };
         {
             let locking = std::time::Instant::now();
-            let locked = lock_container_for_session(cancellation, &handle, spawned);
+            let locked = lock_container_for_session(&cancellation, &handle, spawned);
             lock_time += locking.elapsed();
             let mut container = match locked {
                 Ok(container) => container,
@@ -2296,20 +2409,25 @@ async fn refresh_resolved_session_runtime(
     session_id: &str,
     previous: &ResolvedSessionRuntime,
 ) -> Result<ResolvedSessionRuntime, String> {
-    resolve_request_runtime(state, session_id, previous.request_id, |use_case| {
-        if use_case == previous.use_case {
-            Ok(())
-        } else {
-            Err("session use-case changed while request was waiting; retry request".to_string())
-        }
-    })
-    .await
-    .map_err(resolve_session_wait_error)
+    let mut refreshed =
+        resolve_request_runtime(state, session_id, previous.request_id, None, |use_case| {
+            if use_case == previous.use_case {
+                Ok(())
+            } else {
+                Err("session use-case changed while request was waiting; retry request".to_string())
+            }
+        })
+        .await
+        .map_err(resolve_session_wait_error)?;
+    refreshed.cancellation = previous.cancellation.clone();
+    Ok(refreshed)
 }
 
 fn resolve_session_wait_error(error: ResolveSessionError) -> String {
     match error {
-        ResolveSessionError::SessionNotFound(_) => request_execution::request_cancelled_reason(),
+        ResolveSessionError::Cancelled | ResolveSessionError::SessionNotFound(_) => {
+            request_execution::request_cancelled_reason()
+        }
         ResolveSessionError::ModelUnavailable(reason)
         | ResolveSessionError::InvalidInput(reason) => reason,
     }
@@ -2377,8 +2495,7 @@ async fn ensure_resolved_session_active(
     session_id: &str,
     resolved: &ResolvedSessionRuntime,
 ) -> Result<(), String> {
-    RequestCancellation::for_epoch(state, session_id, resolved.request_epoch)
-        .ensure_not_cancelled()?;
+    resolved.cancellation.ensure_not_cancelled()?;
     let guard = state.0.lock().await;
     match guard.sessions.get(session_id) {
         Some(session) if session.profile_id == resolved.profile_id => {
@@ -2406,12 +2523,14 @@ async fn profile_is_missing(state: &SharedState, profile_id: &str) -> bool {
 }
 
 trait TextStreamCall {
+    const USE_CASE: &'static str;
     fn wants_more(&self) -> bool;
     fn set_continues(&mut self, continues: bool);
     fn reply_token(&mut self, token: String) -> varlink::Result<()>;
 }
 
 impl TextStreamCall for dyn Call_StreamDescribe + '_ {
+    const USE_CASE: &'static str = "vision.describe";
     fn wants_more(&self) -> bool {
         let call: &dyn Call_StreamDescribe = self;
         call.wants_more()
@@ -2428,6 +2547,7 @@ impl TextStreamCall for dyn Call_StreamDescribe + '_ {
 }
 
 impl TextStreamCall for dyn Call_StreamOcr + '_ {
+    const USE_CASE: &'static str = "vision.ocr";
     fn wants_more(&self) -> bool {
         let call: &dyn Call_StreamOcr = self;
         call.wants_more()

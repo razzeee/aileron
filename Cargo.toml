@@ -4,7 +4,6 @@ members = [
     "crates/aileron-varlink",
     "crates/aileron-ipc",
     "crates/aileron-daemon",
-    "crates/aileron-portal",
     "crates/aileron",
     "crates/aileron-demo",
     "crates/aileron-runtime",

@@ -1,5 +1,24 @@
 /// Varlink service entry point for the daemon.
 use anyhow::Result;
+use std::io::{BufRead, BufReader};
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use varlink::ConnectionHandler;
+
+tokio::task_local! { static PEER: Arc<OwnedFd>; }
+
+pub(crate) fn connection_peer() -> Option<Arc<OwnedFd>> {
+    PEER.try_with(Arc::clone).ok()
+}
+
+pub(crate) fn peer_disconnected(peer: &Arc<OwnedFd>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    // HUP distinguishes a full disconnect from shutdown(SHUT_WR): clients
+    // may finish writing their frame and still wait for its reply.
+    let mut fds = [PollFd::new(peer, PollFlags::empty())];
+    poll(&mut fds, Some(&Timespec::default())).is_ok()
+        && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+}
 use tracing::info;
 
 use crate::handlers::{InferenceHandler, ModelsHandler, PermissionsHandler, SessionsHandler};
@@ -60,6 +79,37 @@ fn run_varlink_service(state: SharedState, rt: tokio::runtime::Handle, addr: &st
         ],
     );
 
-    varlink::listen(service, addr, &varlink::ListenConfig::default())?;
-    Ok(())
+    // The generated call only exposes a writer. Retain the accepted peer for
+    // numbered handlers so disconnect is observable before their first reply.
+    let listener = varlink::Listener::new(addr)?;
+    listener.set_nonblocking(false)?;
+    let service = Arc::new(service);
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        varlink::ListenConfig::default().max_worker_threads,
+    ));
+    loop {
+        let slot = rt.block_on(slots.clone().acquire_owned())?;
+        let mut stream = listener.accept(0)?;
+        let service = service.clone();
+        rt.spawn_blocking(move || {
+            let _slot = slot;
+            let result = (|| -> Result<()> {
+                // SAFETY: stream owns its descriptor throughout this borrow.
+                let fd =
+                    unsafe { BorrowedFd::borrow_raw(stream.as_raw_fd()) }.try_clone_to_owned()?;
+                let (reader, mut writer) = stream.split()?;
+                let mut reader = BufReader::new(reader);
+                PEER.sync_scope(Arc::new(fd), || -> Result<()> {
+                    let mut iface = None;
+                    while !reader.fill_buf()?.is_empty() {
+                        (_, iface) = service.handle(&mut reader, &mut writer, iface)?;
+                    }
+                    Ok(())
+                })
+            })();
+            if let Err(error) = result {
+                tracing::debug!(%error, "Varlink connection ended");
+            }
+        });
+    }
 }

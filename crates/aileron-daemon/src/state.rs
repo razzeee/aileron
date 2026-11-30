@@ -1,8 +1,8 @@
 /// Shared mutable daemon state.
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use tokio::sync::Mutex;
 
 use crate::assignments::Assignments;
@@ -59,8 +59,54 @@ pub struct RuntimeUpdateCheck {
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 
+/// Protected by the session table lock. The inference task owns the strong
+/// flag; once it exits, no retirement callback or per-request tombstone is needed.
+#[derive(Debug, Clone, Default)]
+pub struct NumberedRequests {
+    last_admitted: i64,
+    cancelled_through: i64,
+    active: HashMap<i64, Weak<AtomicBool>>,
+}
+
+pub enum AdmissionError {
+    Cancelled,
+    Invalid(&'static str),
+}
+
+impl NumberedRequests {
+    pub fn admit(&mut self, number: i64) -> Result<Arc<AtomicBool>, AdmissionError> {
+        if number <= 0 {
+            return Err(AdmissionError::Invalid("request_number must be positive"));
+        }
+        if number <= self.cancelled_through {
+            return Err(AdmissionError::Cancelled);
+        }
+        if number <= self.last_admitted {
+            return Err(AdmissionError::Invalid("request_number must increase"));
+        }
+        // A terminal socket reply can reach the client just before its handler
+        // returns. Keep both flags distinct during that overlap.
+        self.active.retain(|_, flag| flag.strong_count() != 0);
+        if self.active.len() >= 16 {
+            return Err(AdmissionError::Invalid("too many active numbered requests"));
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        self.last_admitted = number;
+        self.active.insert(number, Arc::downgrade(&flag));
+        Ok(flag)
+    }
+
+    pub fn cancel(&mut self, number: i64) {
+        self.cancelled_through = self.cancelled_through.max(number);
+        if let Some(flag) = self.active.remove(&number).and_then(|flag| flag.upgrade()) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
+    pub numbered_requests: NumberedRequests,
     pub tools: Arc<StdMutex<crate::tool_conversations::ToolConversation>>,
     pub session_id: String,
     pub app_id: String,
