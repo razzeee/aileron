@@ -112,12 +112,14 @@ $XDG_DATA_HOME/aileron/oci/rootfs/<store-key>/
 /usr/lib/aileron/oci/rootfs/<store-key>/
 ```
 
-Model artifact lookup order:
+Downloaded model artifacts:
 
 ```text
 $XDG_DATA_HOME/aileron/models/<model-id>/
-/usr/lib/aileron/models/<model-id>/
+$XDG_DATA_HOME/aileron/voice-models/<digest>/  (bundles with named voices)
 ```
+
+Packaged system profiles use `/usr/lib/aileron/models/<model-id>/`, including profiles with named voices.
 
 `<store-key>` is derived from the image reference by keeping ASCII letters, digits, `.`, `-`, and `_`, and replacing every other character with `_`. For example, `ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu` becomes `ghcr.io_razzeee_aileron-runtime-llm-vision-whisper_cpu`.
 

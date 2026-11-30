@@ -97,9 +97,17 @@ pub(crate) fn hex_digest(bytes: &[u8]) -> String {
 }
 
 impl ModelManifest {
-    pub fn artifact_dir(&self) -> PathBuf {
+    pub fn artifact_dir(&self) -> Result<PathBuf> {
+        let id = std::path::Path::new(&self.model_id);
+        anyhow::ensure!(
+            id.components().next().is_some()
+                && id
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_))),
+            "model_id must be a relative model path"
+        );
         if self.voices.is_empty() {
-            return crate::profiles::model_dir(&self.model_id);
+            return Ok(crate::profiles::model_dir(&self.model_id));
         }
         // Persist the bundle path and its speaker list in the same profile write.
         // A reinstall must never replace the files behind a previous selection.
@@ -116,9 +124,9 @@ impl ModelManifest {
             hash.update([0]);
             hash.update(sha256.as_bytes());
         }
-        crate::profiles::data_dir()
+        Ok(crate::profiles::data_dir()
             .join("voice-models")
-            .join(hex_digest(&hash.finalize()))
+            .join(hex_digest(&hash.finalize())))
     }
 
     pub fn into_profile(self, artifact_path: PathBuf) -> crate::profiles::Profile {
@@ -1056,17 +1064,21 @@ mod tests {
             ],
             "voices":[{"id":"one","name":"One"}]
         }).to_string()).unwrap();
-        let original = manifest.artifact_dir();
+        let original = manifest.artifact_dir().unwrap();
         manifest.model_id = "different/model".into();
         manifest.artifacts.reverse();
-        assert_eq!(manifest.artifact_dir(), original);
+        assert_eq!(manifest.artifact_dir().unwrap(), original);
         manifest.artifacts[0].sha256 = "3".repeat(64);
-        assert_ne!(manifest.artifact_dir(), original);
+        assert_ne!(manifest.artifact_dir().unwrap(), original);
         manifest.voices.clear();
         assert_eq!(
-            manifest.artifact_dir(),
+            manifest.artifact_dir().unwrap(),
             crate::profiles::model_dir(&manifest.model_id)
         );
+        for invalid in ["/absolute", ".", "..", "parent/../sibling"] {
+            manifest.model_id = invalid.into();
+            assert!(manifest.artifact_dir().is_err());
+        }
     }
 
     #[test]

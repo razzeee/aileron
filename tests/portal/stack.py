@@ -137,6 +137,7 @@ def check_synthesis_voices(env, bus, app_id, management, create_session, weight_
 
     assignments = data_dir / "assignments.json"
     old_assignments = json.loads(assignments.read_text())
+    assert old_assignments["vision.depth"] == "temporarily-unavailable"
     installed = data_dir / "profiles" / f"{profile_id}.json"
     artifact_dir = Path(json.loads(installed.read_text())["artifact_path"])
     manifest["artifacts"][0]["url"] = f"{weight_url}/other"
@@ -311,7 +312,7 @@ def main():
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         (data / "assignments.json").write_text(
             json.dumps({**dict.fromkeys(profile["use_cases"], "ci-stub"),
-                        "speech.synthesize": "interrupted-install"})
+                        "vision.depth": "temporarily-unavailable"})
         )
         (data / "permissions.json").write_text(
             json.dumps(

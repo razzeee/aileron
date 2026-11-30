@@ -53,7 +53,7 @@ Further reading:
 | `aileron-varlink` | library | Varlink IDL files and generated bindings |
 | `aileron-ipc` | library | Varlink client/server connection helpers |
 
-Reusable runtime images live in `runtimes/`. Model artifacts are installed separately under `$XDG_DATA_HOME/aileron/models/<model-id>/` and mounted read-only into runtimes at `/model`. Model manifests reference a `runtime_id`; runtime manifests map that ID plus the detected hardware variant to an OCI image.
+Reusable runtime images live in `runtimes/`. Downloaded model artifacts live under `$XDG_DATA_HOME/aileron/models/<model-id>/`, or `$XDG_DATA_HOME/aileron/voice-models/<digest>/` for bundles with named voices. Runtimes mount these files read-only at `/model`. Model manifests reference a `runtime_id`; runtime manifests map that ID plus the detected hardware variant to an OCI image.
 
 | Directory | Description |
 |---|---|

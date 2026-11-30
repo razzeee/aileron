@@ -115,7 +115,7 @@ impl ProfileStore {
             .or_else(|| self.system_profiles.get(profile_id))
     }
 
-    pub fn insert(&mut self, profile: Profile) -> Result<()> {
+    pub fn insert(&mut self, profile: Profile) -> Result<Option<Profile>> {
         validate_profile(&profile)?;
         std::fs::create_dir_all(profiles_dir())?;
         let path = profile_path(&profile.profile_id);
@@ -124,8 +124,7 @@ impl ProfileStore {
         pending
             .persist(&path)
             .with_context(|| format!("write profile {}", path.display()))?;
-        self.profiles.insert(profile.profile_id.clone(), profile);
-        Ok(())
+        Ok(self.profiles.insert(profile.profile_id.clone(), profile))
     }
 
     pub fn remove(&mut self, profile_id: &str) -> Result<Option<Profile>> {
@@ -133,12 +132,11 @@ impl ProfileStore {
         {
             bail!("system-backed profile cannot be deleted: {profile_id}");
         }
-        let removed = self.profiles.remove(profile_id);
         let path = profile_path(profile_id);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         }
-        Ok(removed)
+        Ok(self.profiles.remove(profile_id))
     }
 }
 

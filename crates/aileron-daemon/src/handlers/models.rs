@@ -1910,7 +1910,16 @@ async fn install_manifest_data_inner(
     manifest: ModelManifest,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_use_cases(&manifest.use_cases)?;
-    let artifact_dir = manifest.artifact_dir();
+    let artifact_dir = manifest.artifact_dir()?;
+    // Do not follow a nested model directory into another bundle's storage.
+    let root = crate::profiles::data_dir();
+    for entry in artifact_dir.ancestors().take_while(|path| *path != root) {
+        anyhow::ensure!(
+            !entry.is_symlink(),
+            "model directory is a symbolic link: {}",
+            entry.display()
+        );
+    }
     let profile = manifest.clone().into_profile(artifact_dir.clone());
     validate_profile_use_case_compatibility(&profile)?;
 
@@ -2954,27 +2963,33 @@ async fn register_profile(
             }),
         }
     }
-    if !auto_assigned.is_empty() {
-        assignments
-            .save()
-            .context("save automatic use-case assignments")?;
-    }
-
-    if let Err(error) = guard.profiles.insert(profile) {
-        if !auto_assigned.is_empty() {
-            guard
-                .assignments
-                .save()
-                .context(format!("restore assignments after {error:#}"))?;
+    // An assignment must never outlive a crash pointing at an unpublished revision.
+    let previous = guard.profiles.insert(profile)?;
+    let assignment_result = if auto_assigned.is_empty() {
+        Ok(())
+    } else {
+        assignments.save()
+    };
+    let result = if let Err(error) = assignment_result {
+        let restored = match previous {
+            Some(old) => guard.profiles.insert(old),
+            None => guard.profiles.remove(&profile_id),
+        };
+        // The new profile remains installed if rollback failed. Retire its old voice list.
+        match restored {
+            Ok(_) => return Err(error.context("save automatic use-case assignments")),
+            Err(rollback) => Err(error.context(format!(
+                "automatic assignment failed; could not restore profile: {rollback:#}"
+            ))),
         }
-        return Err(error);
-    }
-    guard.assignments = assignments;
+    } else {
+        guard.assignments = assignments;
+        Ok((auto_assigned, conflicts))
+    };
     let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
     *epoch = epoch.saturating_add(1);
     state.set_profile_epoch(&profile_id, *epoch);
-
-    Ok((auto_assigned, conflicts))
+    result
 }
 
 fn artifact_install_lock(target_dir: &Path) -> anyhow::Result<Arc<tokio::sync::Mutex<()>>> {
