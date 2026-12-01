@@ -9,6 +9,7 @@ name = "aileron-daemon"
 path = "src/main.rs"
 
 [dependencies]
+aileron-runtime-wire = { path = "../aileron-runtime-wire" }
 aileron-varlink = { workspace = true }
 aileron-ipc     = { workspace = true }
 tokio           = { workspace = true }

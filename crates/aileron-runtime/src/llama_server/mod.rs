@@ -11,10 +11,9 @@ mod tools;
 mod transport;
 mod vision;
 
-use crate::{ContextWindowExceeded, Request, send};
+use crate::{ContextWindowExceeded, send};
 use anyhow::Result;
 use serde_json::{Value, json};
-use std::io::BufRead;
 
 #[derive(Debug)]
 struct RequestFailure {
@@ -82,21 +81,8 @@ pub fn run() -> Result<()> {
     eprintln!("[aileron-runtime-metadata] {provenance}");
     eprintln!("[llama-server-adapter] ready");
     let mut last_session = None;
-    for line in std::io::stdin().lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut req: Request = match serde_json::from_str(&line) {
-            Ok(req) => req,
-            Err(error) => {
-                send(
-                    json!({"id":"unknown","error":"invalid_request","reason":error.to_string(),"done":true}),
-                )?;
-                continue;
-            }
-        };
-        drop(line);
+    let socket = aileron_runtime_wire::endpoint()?;
+    while let Some(mut req) = crate::next_request(socket)? {
         if req.request_type == "capabilities" {
             send(json!({"id":req.id,"capabilities":capabilities.json(),"done":true}))?;
             continue;

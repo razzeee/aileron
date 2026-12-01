@@ -1,5 +1,3 @@
-use std::io::{BufRead, Write};
-
 use std::fmt;
 
 use anyhow::Result;
@@ -38,9 +36,9 @@ pub struct Request {
     #[serde(default)]
     pub execution_mode: Option<String>,
     #[serde(default)]
-    pub audio: Option<String>,
+    pub audio: Option<Media<String>>,
     #[serde(default)]
-    pub image: Option<Value>,
+    pub image: Option<Media<Value>>,
     #[serde(default)]
     pub points: Option<Vec<Value>>,
     #[serde(default)]
@@ -59,6 +57,14 @@ pub struct Request {
     pub tool_results: Option<Vec<Value>>,
     #[serde(default)]
     pub tool_context: Option<Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Media<T> {
+    Inline(T),
+    #[serde(skip)]
+    Bytes(Vec<u8>),
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -170,53 +176,45 @@ pub fn is_context_window_error(err: &anyhow::Error) -> bool {
 }
 
 pub fn send(value: Value) -> Result<()> {
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer(&mut stdout, &value)?;
-    stdout.write_all(b"\n")?;
-    stdout.flush()?;
-    Ok(())
+    aileron_runtime_wire::reply(aileron_runtime_wire::endpoint()?, value)
 }
 
 pub fn terminal_error(id: &str, code: &str, reason: &str) -> Value {
     json!({"id": id, "error": code, "reason": reason, "done": true})
 }
 
-fn parse_request(line: &str) -> std::result::Result<Request, Value> {
-    serde_json::from_str(line).map_err(|error: serde_json::Error| {
-        // Recover the ID even if another field has the wrong JSON type.
-        let value = serde_json::from_str::<Value>(line).unwrap_or(Value::Null);
-        let id = value["id"].as_str().unwrap_or("unknown");
-        terminal_error(id, "invalid_input", &error.to_string())
-    })
+fn parse_request(input: aileron_runtime_wire::RuntimeInput) -> Result<Request> {
+    let mut request: Request = serde_json::from_value(input.request)?;
+    if let Some(bytes) = input.audio {
+        request.audio = Some(Media::Bytes(bytes));
+    }
+    if let Some(bytes) = input.image {
+        request.image = Some(Media::Bytes(bytes));
+    }
+    Ok(request)
+}
+
+fn next_request(socket: &std::os::unix::net::UnixStream) -> Result<Option<Request>> {
+    while let Some(input) = aileron_runtime_wire::next_input(socket)? {
+        let id = input.request["id"].as_str().unwrap_or("unknown").to_owned();
+        match parse_request(input) {
+            Ok(request) => return Ok(Some(request)),
+            Err(error) => aileron_runtime_wire::reply(
+                socket,
+                terminal_error(&id, "invalid_input", &error.to_string()),
+            )?,
+        }
+    }
+    Ok(None)
 }
 
 pub fn serve_requests(
     log_prefix: &str,
     mut handler: impl FnMut(Request) -> Result<()>,
 ) -> Result<()> {
+    let socket = aileron_runtime_wire::endpoint()?;
     eprintln!("[{log_prefix}] ready");
-
-    let stdin = std::io::stdin();
-    let mut stdin = stdin.lock();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if stdin.read_line(&mut line)? == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let req = match parse_request(trimmed) {
-            Ok(req) => req,
-            Err(response) => {
-                send(response)?;
-                continue;
-            }
-        };
-
+    while let Some(req) = next_request(socket)? {
         let req_id = req.id.clone();
         let req_type = req.request_type.clone();
         if let Err(err) = handler(req) {
@@ -395,11 +393,28 @@ mod tests {
 
     #[test]
     fn malformed_request_receives_a_correlated_terminal_error() {
-        let response = parse_request(r#"{"id":"phrase","type":"synthesize","text":42}"#)
-            .expect_err("text must be a string");
-        assert_eq!(response["id"], "phrase");
-        assert_eq!(response["error"], "invalid_input");
-        assert_eq!(response["done"], true);
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::io::Write::write_all(&mut &client, b"{oops\0").unwrap();
+        for request in [
+            json!({"id":"phrase","type":"synthesize","text":42}),
+            json!({"type":"synthesize","text":42}),
+            json!({"id":"next","type":"synthesize","text":"hello"}),
+        ] {
+            aileron_runtime_wire::call(&client, request, None).unwrap();
+        }
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(next_request(&server).unwrap().unwrap().id, "next");
+        drop(server);
+        for (id, code) in [
+            ("unknown", "invalid_request"),
+            ("phrase", "invalid_input"),
+            ("unknown", "invalid_input"),
+        ] {
+            let event = aileron_runtime_wire::next_event(&client).unwrap();
+            assert_eq!(event["id"], id);
+            assert_eq!(event["error"], code);
+            assert_eq!(event["done"], true);
+        }
     }
 
     #[test]

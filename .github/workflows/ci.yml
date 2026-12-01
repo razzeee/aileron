@@ -49,6 +49,7 @@ jobs:
           -p aileron-ipc
           -p aileron-daemon
           -p aileron-runtime
+          -p aileron-runtime-wire
 
       - name: cargo test (core crates only)
         run: >
@@ -57,6 +58,7 @@ jobs:
           -p aileron-ipc
           -p aileron-daemon
           -p aileron-runtime
+          -p aileron-runtime-wire
 
       - name: cargo clippy (core crates only)
         run: >
@@ -65,6 +67,7 @@ jobs:
           -p aileron-ipc
           -p aileron-daemon
           -p aileron-runtime
+          -p aileron-runtime-wire
           -- -D warnings
 
       - name: Check incremental runtime downloads against a local registry
@@ -74,6 +77,7 @@ jobs:
 
       - name: Private llama-server adapter tests
         run: |
+          export PYTHONPATH="$(sh runtimes/build-python-wire.sh)"
           cargo test --locked -p aileron-runtime --features llama-server
           cargo clippy --locked -p aileron-runtime --features llama-server --all-targets -- -D warnings
           python3 -m unittest discover -s runtimes/llm-vision-whisper/tests
@@ -81,7 +85,7 @@ jobs:
       - name: VITS runtime unit tests
         run: |
           python3 -m pip install --user numpy==2.3.1 pycountry==26.2.16
-          PYTHONPATH=runtimes/tts-vits python3 -m unittest discover -s runtimes/tts-vits/tests
+          PYTHONPATH=target/python:runtimes/tts-vits python3 -m unittest discover -s runtimes/tts-vits/tests
 
       - name: Phonon runtime unit tests
         run: cargo test --locked -p aileron-runtime --features phonon --bin aileron-runtime-tts-phonon
@@ -89,7 +93,7 @@ jobs:
       - name: Vision foundation runtime unit tests
         run: |
           python3 -m pip install --user numpy==2.3.1 pillow==11.3.0
-          PYTHONPATH=runtimes/vision-foundation python3 -m unittest discover -s runtimes/vision-foundation/tests
+          PYTHONPATH=target/python:runtimes/vision-foundation python3 -m unittest discover -s runtimes/vision-foundation/tests
 
   # ── GTK crates ──────────────────────────────────────────────────────────────
   # Runs inside Fedora because Ubuntu 24.04 only ships libadwaita 1.5, while the
@@ -167,7 +171,7 @@ jobs:
           gstreamer1-plugins-good
           pipewire-devel wireplumber-devel dbus-devel dbus-daemon
           umockdev-devel python3-gobject python3-dbus python3-dbusmock
-          python3-pytest bubblewrap crun gsettings-desktop-schemas
+          python3-pytest bubblewrap crun iproute gsettings-desktop-schemas
 
       - uses: actions/checkout@v7
         with:
@@ -206,7 +210,7 @@ jobs:
       - name: Build portal frontend and integration tests
         run: meson setup target/portal-ci xdg-desktop-portal -Dtests=enabled -Dwerror=true
       - name: Run model portal integration tests
-        run: meson test -C target/portal-ci integration/model_portals --print-errorlogs
+        run: meson test -C target/portal-ci integration/model_portals --timeout-multiplier 2 --print-errorlogs
 
   llama-server-image:
     name: Private llama-server image (${{ matrix.variant }})
@@ -258,7 +262,7 @@ jobs:
 
   # ── Stub container image ────────────────────────────────────────────────────
   # Verifies the stub Dockerfile builds successfully, then smoke-tests the
-  # daemon container wrapper and the protocol by piping requests directly to it.
+  # daemon container wrapper and the protocol through its inherited Unix socket.
   stub-image:
     name: Stub container — build + protocol smoke test
     runs-on: ubuntu-24.04
@@ -307,55 +311,7 @@ jobs:
           stub_runtime_roundtrip_through_container_wrapper
           -- --ignored
 
-      - name: Protocol smoke test — generate
+      - name: Check packaged stub Varlink frames and sealed media descriptors
         run: |
-          REQUEST='{"id":"test-1","type":"generate","prompt":"hello world","max_tokens":16}'
-          OUTPUT=$(echo "$REQUEST" | podman run --rm -i aileron/stub:ci)
-          echo "Output: $OUTPUT"
-          # Must contain at least one token line and a done:true line.
-          echo "$OUTPUT" | grep -q '"token"'
-          echo "$OUTPUT" | grep -Eq '"done"[[:space:]]*:[[:space:]]*true'
-
-      - name: Protocol smoke test — generate_structured
-        run: |
-          SCHEMA='{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}'
-          REQUEST=$(printf '{"id":"test-2","type":"generate_structured","prompt":"extract","max_tokens":64,"response_format":{"type":"json_schema","schema":%s}}' "$SCHEMA")
-          OUTPUT=$(echo "$REQUEST" | podman run --rm -i aileron/stub:ci)
-          echo "Output: $OUTPUT"
-          echo "$OUTPUT" | grep -q '"result"'
-          echo "$OUTPUT" | grep -Eq '"done"[[:space:]]*:[[:space:]]*true'
-          # result must contain the required field in the returned JSON string.
-          echo "$OUTPUT" | grep -q '\\"name\\"'
-
-      - name: Protocol smoke test — transcribe
-        run: |
-          # Empty base64 audio is fine for the stub; it ignores the bytes.
-          REQUEST='{"id":"test-3","type":"transcribe","audio":""}'
-          OUTPUT=$(echo "$REQUEST" | podman run --rm -i aileron/stub:ci)
-          echo "Output: $OUTPUT"
-          echo "$OUTPUT" | grep -Eq '"done"[[:space:]]*:[[:space:]]*true'
-
-      - name: Protocol smoke test — synthesize
-        run: |
-          REQUEST='{"id":"test-4","type":"synthesize","text":"Hello from CI.","voice_id":"","language_hint":"en","execution_mode":"interactive"}'
-          OUTPUT=$(echo "$REQUEST" | podman run --rm -i aileron/stub:ci)
-          echo "Output: $OUTPUT"
-          OUTPUT="$OUTPUT" python3 - <<'PY'
-          import base64
-          import json
-          import os
-
-          events = [json.loads(line) for line in os.environ["OUTPUT"].splitlines()]
-          chunks = [event for event in events if event.get("audio")]
-          assert len(chunks) >= 2
-          assert events[-1].get("done") is True
-          metadata = (
-              chunks[0]["sample_rate"],
-              chunks[0]["channels"],
-              chunks[0]["sample_format"],
-          )
-          assert metadata == (24000, 1, "s16le")
-          for event in chunks:
-              pcm = base64.b64decode(event["audio"], validate=True)
-              assert pcm and len(pcm) % (metadata[1] * 2) == 0
-          PY
+          PYTHONPATH="$(sh runtimes/build-python-wire.sh)" python3 tests/runtime_varlink_smoke.py \
+            "${{ runner.temp }}/aileron-oci/rootfs/aileron_stub_ci/entrypoint"

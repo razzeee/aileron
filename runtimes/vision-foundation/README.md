@@ -2,7 +2,7 @@
 
 `vision-foundation` is a Torch-based Aileron runtime for single-image computer vision tasks that do not belong in the combined `llm-vision-whisper` llama.cpp/Whisper image.
 
-It implements the existing container stdio protocol for:
+It implements the existing runtime Varlink protocol for:
 
 - `detect` with Ultralytics YOLO26 at `/model/model.pt`.
 - `segment` with Ultralytics SAM2.1 via a writable `sam2.1_t.pt` alias that targets `/model/model.pt`.
@@ -43,18 +43,44 @@ The first image is CPU-only. The Dockerfile keeps the runtime isolated so future
 
 ## Local Smoke Test
 
-Start the runtime directly:
+Run from the repository root on Linux with NumPy and Pillow installed.
+This sends a PNG in a sealed descriptor to a runtime with an empty model directory:
 
 ```sh
-PYTHONPATH=runtimes/vision-foundation python3 -m vision_foundation.runtime
-```
+PYTHONPATH="$(sh runtimes/build-python-wire.sh):runtimes:runtimes/vision-foundation" python3 - <<'PY'
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
 
-It prints a stderr line containing `ready`, then accepts one newline-delimited JSON request per stdin line.
+from PIL import Image
+import aileron_runtime_wire as wire
 
-With no mounted artifacts, a valid image request fails clearly:
-
-```json
-{"id":"req-1","type":"detect","image":"<base64-png-or-jpeg>"}
+png = io.BytesIO()
+Image.new("RGB", (16, 16)).save(png, format="PNG")
+client, peer = socket.socketpair()
+with client, peer, tempfile.TemporaryDirectory() as model_dir, subprocess.Popen(
+    [sys.executable, "-m", "vision_foundation.runtime"],
+    stdin=peer, env={**os.environ, "MODEL_DIR": model_dir},
+) as runtime:
+    peer.close()
+    try:
+        with wire.attachments() as files:
+            image = files.add(png.getvalue())
+            wire.write_frame(client, {"method": "aileron.Runtime.Detect",
+                                      "parameters": {"id": "req-1", "image": image}}, files)
+        with wire.read_frame(client) as (frame, _):
+            event = frame["parameters"]
+            assert frame["error"] == "aileron.Runtime.Failed" and not frame.get("continues")
+            assert event["id"] == "req-1" and event["done"] and event["error"] == "model_unavailable"
+            print(json.dumps(event))
+    finally:
+        client.close()
+    assert runtime.wait(timeout=5) == 0
+PY
 ```
 
 Response:

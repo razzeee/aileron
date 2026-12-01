@@ -143,13 +143,28 @@ pub(super) fn translate(
             terminal["tool_calls"][0]["reasoning"] = json!(tool_reasoning);
         }
     } else if structured {
-        let _: Value = serde_json::from_str(&answer).map_err(|err| {
+        let mut parsed: Value = serde_json::from_str(&answer).map_err(|err| {
             super::request_failure(
                 "schema_validation_failed",
                 format!("server final answer is not complete JSON: {err}"),
             )
         })?;
-        if req.request_type == "generate_structured_stream" {
+        if req.request_type == "detect" {
+            terminal["detections"] = parsed
+                .as_object_mut()
+                .filter(|fields| fields.len() == 1)
+                .and_then(|fields| fields.remove("detections"))
+                .filter(|v| {
+                    v.as_array()
+                        .is_some_and(|items| items.iter().all(valid_detection))
+                })
+                .ok_or_else(|| {
+                    super::request_failure(
+                        "schema_validation_failed",
+                        "expected an object containing only a valid detections array",
+                    )
+                })?;
+        } else if req.request_type == "generate_structured_stream" {
             send(json!({"id":req.id,"snapshot":answer}))?;
             terminal["snapshot"] = json!(answer);
         } else {
@@ -157,6 +172,16 @@ pub(super) fn translate(
         }
     }
     send(terminal)
+}
+
+fn valid_detection(item: &Value) -> bool {
+    const NUMBERS: [&str; 5] = ["confidence", "x", "y", "width", "height"];
+    item.as_object()
+        .is_some_and(|fields| fields.len() == NUMBERS.len() + 1)
+        && item["label"].is_string()
+        && NUMBERS
+            .iter()
+            .all(|key| item[key].as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)))
 }
 
 #[cfg(test)]
@@ -183,6 +208,42 @@ mod tests {
 
     fn chunk(delta: Value, reason: Value) -> Value {
         json!({"choices":[{"index":0,"delta":delta,"finish_reason":reason}]})
+    }
+
+    #[test]
+    fn detect_rejects_malformed_results_without_retiring_the_runtime() {
+        let detect = |answer: &str| {
+            run(
+                "detect",
+                vec![chunk(json!({"content":answer}), json!("stop"))],
+                true,
+            )
+        };
+        for answer in [
+            "{}",
+            r#"{"detections":null}"#,
+            r#"{"detections":[],"extra":1}"#,
+            r#"{"detections":[{}]}"#,
+            r#"{"detections":[{"label":"cat","confidence":2,"x":0,"y":0,"width":1,"height":1}]}"#,
+        ] {
+            let (result, events) = detect(answer);
+            assert!(events.is_empty());
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast::<super::super::RequestFailure>()
+                    .unwrap()
+                    .code,
+                "schema_validation_failed"
+            );
+        }
+        let (result, events) = detect(r#"{"detections":[]}"#);
+        result.unwrap();
+        assert_eq!(events[0]["detections"], json!([]));
+        let item = json!({"label":"cat","confidence":0.9,"x":0,"y":0,"width":1,"height":1});
+        let (result, events) = detect(&json!({"detections":[item]}).to_string());
+        result.unwrap();
+        assert_eq!(events[0]["detections"][0], item);
     }
 
     #[test]

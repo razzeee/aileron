@@ -5,10 +5,8 @@ Run after cargo build -p aileron-daemon -p aileron-runtime.
 """
 
 import argparse
-import array
 import base64
 from contextlib import ExitStack
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -20,8 +18,17 @@ import socket
 import subprocess
 import sys
 import tempfile
-import termios
 import time
+
+
+def runtime_has_input(pid):
+    inode = str(os.stat(f"/proc/{pid}/fd/0").st_ino)
+    sockets = subprocess.check_output(["ss", "-xanH"], text=True)
+    for row in sockets.splitlines():
+        fields = row.split()
+        if fields[0] == "u_str" and fields[5] == inode:
+            return int(fields[2]) > 0
+    return False
 
 
 def find_stub(daemon_pid, executable):
@@ -483,7 +490,7 @@ def main():
 
             if args.check_cancellation:
                 # Stop only our own container's stub, then wait for bytes in its
-                # input pipe. Cancellation must happen after the daemon sent work.
+                # socket receive queue. Cancellation must happen after dispatch.
                 stub_pid, pidfd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, pidfd)
 
@@ -495,16 +502,12 @@ def main():
 
                 stack.callback(resume_stub, pidfd)
                 signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
-                pipe = os.open(f"/proc/{stub_pid}/fd/0", os.O_RDONLY | os.O_NONBLOCK)
-                stack.callback(os.close, pipe)
                 cancelled = xdp.Request(bus, interface)
                 close_errors = []
                 replies = []
 
                 def queued_at_runtime():
-                    queued = array.array("i", [0])
-                    fcntl.ioctl(pipe, termios.FIONREAD, queued)
-                    return bool(queued[0] and replies) or bool(close_errors)
+                    return bool(close_errors or (replies and runtime_has_input(stub_pid)))
 
                 # The runtime is stopped inside a later request. A delayed cancel
                 # for the first request on this session must leave it running.
@@ -570,10 +573,7 @@ def main():
                 stack.callback(os.close, disconnected_fd)
                 stack.callback(resume_stub, disconnected_fd)
                 signal.pidfd_send_signal(disconnected_fd, signal.SIGSTOP)
-                with (
-                    socket.socket(socket.AF_UNIX) as peer,
-                    open(f"/proc/{pid}/fd/0", "rb", buffering=0) as input_pipe,
-                ):
+                with socket.socket(socket.AF_UNIX) as peer:
                     peer.connect(
                         str(Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket")
                     )
@@ -592,11 +592,7 @@ def main():
                         ).encode()
                         + b"\0"
                     )
-                    poll_input = select.poll()
-                    poll_input.register(input_pipe, select.POLLIN)
-                    assert poll_input.poll(
-                        5000
-                    ), "numbered request never reached runtime"
+                    xdp.wait_for(lambda: runtime_has_input(pid))
                 exited = select.poll()
                 exited.register(disconnected_fd, select.POLLIN)
                 assert exited.poll(5000), "Varlink disconnect did not stop runtime"
@@ -644,23 +640,20 @@ def main():
                 pending = []
                 accepted = []
                 errors = []
-                with open(f"/proc/{pid}/fd/0", "rb", buffering=0) as pipe:
-                    for text in ("active", "queued"):
-                        request = xdp.Request(bus, interface)
-                        pending.append(request)
-                        interface.StreamResponse(
-                            active_session.handle,
-                            json.dumps([{"type": "input_text", "text": text}]),
-                            dbus.Array([], signature="h"),
-                            {"handle_token": request.handle_token},
-                            reply_handler=lambda handle: accepted.append(str(handle)),
-                            error_handler=errors.append,
-                        )
-                        xdp.wait_for(lambda: len(accepted) == len(pending) or errors)
-                        assert not errors and accepted[-1] == request.handle
-                    poll = select.poll()
-                    poll.register(pipe, select.POLLIN)
-                    assert poll.poll(5000), "first request never reached the runtime"
+                for text in ("active", "queued"):
+                    request = xdp.Request(bus, interface)
+                    pending.append(request)
+                    interface.StreamResponse(
+                        active_session.handle,
+                        json.dumps([{"type": "input_text", "text": text}]),
+                        dbus.Array([], signature="h"),
+                        {"handle_token": request.handle_token},
+                        reply_handler=lambda handle: accepted.append(str(handle)),
+                        error_handler=errors.append,
+                    )
+                    xdp.wait_for(lambda: len(accepted) == len(pending) or errors)
+                    assert not errors and accepted[-1] == request.handle
+                xdp.wait_for(lambda: runtime_has_input(pid))
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,

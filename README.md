@@ -25,7 +25,7 @@ Aileron solves both. The host-side inference API uses a Varlink Unix socket. Fla
                                                         │ xdg-desktop-portal frontend
                                                         │ Varlink (Unix socket)
                                                  aileron-daemon
-                                                        │ stdin/stdout (hardened crun OCI bundle)
+                                                        │ Varlink + sealed media fds (hardened crun OCI bundle)
                                                  OCI runtime bundle
                                                         │
                                                llama.cpp / whisper.cpp
@@ -38,7 +38,7 @@ Further reading:
 
 | Document | Audience | Description |
 |---|---|---|
-| [Runtime stdio protocol](docs/runtime-protocol.md) | Runtime authors | Container request/response contract used by the daemon |
+| [Runtime Varlink protocol](docs/runtime-protocol.md) | Runtime authors | Container request/response contract used by the daemon |
 | [App developer guide](docs/app-developer-guide.md) | App authors | How to use Aileron through portal-style task APIs instead of localhost REST |
 | [Distribution packaging guide](docs/distro-packaging.md) | Packagers | Runtime dependencies, install locations, services, and hardware access notes |
 
@@ -60,7 +60,7 @@ Reusable runtime images live in `runtimes/`. Model artifacts are installed separ
 | `runtimes/llm-vision-whisper/` | llama.cpp (text, embeddings and vision), whisper.cpp (speech), and combined compatibility image |
 | `runtimes/tts-vits/` | offline CPU Transformers runtime for generated VITS text-to-speech profiles |
 | `runtimes/tts-phonon/` | [offline streaming CPU runtime for Phonon English speech synthesis](runtimes/tts-phonon/README.md) |
-| `runtimes/stub/` | no-ML test runtime implementing the stdio protocol |
+| `runtimes/stub/` | no-ML test runtime implementing the runtime Varlink protocol |
 
 ## Building
 
@@ -233,7 +233,7 @@ Installed model artifacts are stored under `$XDG_DATA_HOME/aileron/models/<model
 
 ## End-to-end test with the stub container
 
-The stub container requires no model download and responds instantly. It implements the full protocol, so it exercises every layer — daemon, Varlink, container stdio, and back.
+The stub container requires no model download. It exercises both Varlink interfaces: the daemon receives an inference call and sends a runtime call to the container.
 
 ```sh
 # 1. Build the daemon
@@ -468,7 +468,7 @@ method KillSession(session_id: string) -> ()
 
 The patched xdg-desktop-portal frontend exports the enabled interfaces on `/org/freedesktop/portal/desktop`. Each full interface name below is also its [version-1 sandbox entitlement grant](docs/app-developer-guide.md#mental-model).
 
-The portal does not talk to containers directly. It translates D-Bus calls into `aileron.Inference` Varlink calls, and the daemon owns permissions, sessions, model assignments, and container stdio.
+The portal does not talk to containers directly. It translates D-Bus calls into `aileron.Inference` Varlink calls, and the daemon owns permissions, sessions, model assignments, and runtime Varlink.
 
 | Public interface | Use-case prefix | Methods |
 |---|---|---|
@@ -520,7 +520,7 @@ Streaming D-Bus methods return an `org.freedesktop.portal.Request` handle immedi
 
 These are D-Bus signatures: parentheses define a struct, `a(...)` means an array of structs, `a{sv}` is an options vardict, and `h` is a Unix fd handle. `parent_window` follows xdg-desktop-portal window identifier rules such as `x11:<XID>` or `wayland:<HANDLE>`; pass an empty string when no suitable handle exists. Aileron's fallback `zenity`/`kdialog` prompt currently attaches only X11 parent windows. Public language response methods accept `maximum_response_tokens` as int64, `temperature` as double, `source_language_hint` as string, `target_language_hint` as string, and `execution_mode` as string. Guided language methods accept `maximum_response_tokens`, `temperature`, and `execution_mode`. Embed and Vision stream options accept `execution_mode`; `StreamSegment` also accepts `point_prompts` and `box_prompts`. Transcription options accept `source_language_hint` and `execution_mode`; synthesis options accept `voice_id`, `language_hint`, and `execution_mode`. Empty language hints, empty voice IDs, and empty Vision `instructions` mean unspecified/default. Language response hints only affect `language.translate`; speech `source_language_hint` identifies spoken input, while synthesis `language_hint` describes submitted text. `fields: a(sssb)` is an array of `GuidedField` structs: name, kind, description, required. Tool structs are `a(sss)`: definitions are name, description, schema JSON; calls are id, name, arguments JSON; results are id, content, content JSON.
 
-Audio and image payloads are passed to the public portal as readable, sealable memfd handles, avoiding D-Bus string payload limits for media bytes while preventing mutation after the portal accepts the handle. Apps should still use user-initiated actions, visible progress, resized images, app-side audio chunking, and cancellation-friendly UI. The daemon's container runtime protocol remains JSON over stdio and base64-encodes these bytes internally for runtime compatibility.
+Audio and image payloads are passed to the public portal as readable, sealable memfd handles, avoiding D-Bus string payload limits for media bytes while preventing mutation after the portal accepts the handle. Apps should still use user-initiated actions, visible progress, resized images, app-side audio chunking, and cancellation-friendly UI. The daemon sends image and audio bytes to the runtime as sealed file descriptors attached to a Varlink call.
 
 ### Signals
 
@@ -546,23 +546,23 @@ There is no direct portal-to-container transport. The complete inference API pat
 
 1. The sandboxed app calls its enabled model interface on `org.freedesktop.portal.Desktop` over session D-Bus.
 2. The frontend derives the app identity and calls `aileron.Inference` on the daemon’s Varlink socket.
-3. `aileron-daemon` validates permissions/options, resolves the assigned profile for the session use-case, and serializes one request at a time to the profile container over stdio.
-4. The container returns newline-delimited JSON chunks on stdout; the daemon aggregates or streams them back through Varlink, and the portal returns a D-Bus value or emits D-Bus signals.
+3. `aileron-daemon` validates permissions/options, resolves the assigned profile for the session use-case, and serializes one request at a time to the profile container over Varlink.
+4. The container returns Varlink replies on the connected Unix socket; the daemon aggregates or streams them back through Varlink, and the portal returns a D-Bus value or emits D-Bus signals.
 
-The experimental D-Bus interfaces, the Varlink `aileron.Inference` interface, and the container stdio protocol below are separate APIs. Containers should not assume anything about D-Bus, and portal clients should not assume anything about container JSON beyond the semantics exposed by the portal methods.
+The experimental D-Bus interfaces, the Varlink `aileron.Inference` interface, and the runtime Varlink protocol below are separate APIs. Containers should not assume anything about D-Bus, and portal clients should not assume anything about container JSON beyond the semantics exposed by the portal methods.
 
-## Container stdio protocol
+## Container Varlink protocol
 
-Each OCI image implements a simple newline-delimited JSON protocol over stdin/stdout. No ports, no sockets; the generated OCI bundle uses an isolated network namespace. The daemon is the only process that speaks this protocol.
+Each OCI image implements the [private runtime interface](crates/aileron-runtime-wire/aileron.Runtime.varlink) on a Unix stream socket inherited as fd 0. No listener or network access is required. The daemon is the only process that speaks this protocol.
 
 ### Framing and readiness
 
-- Every stdin/stdout line is one UTF-8 JSON object.
-- The container signals readiness by writing a stderr line containing `ready` after model initialization.
+- Frames are NUL-terminated Varlink JSON. The examples show complete calls and reply parameters. See the [runtime protocol](docs/runtime-protocol.md) for descriptor ownership and framing.
+- After model initialization, write a stderr line starting with `[runtime-name] ready`. Optional metadata may follow `ready`.
 - Stderr lines before readiness are human-readable loading/status messages.
-- Every request has an `id` string and a `type` string.
+- Every request has an `id` string. The method name selects the operation.
 - Every response for a request echoes the same `id`.
-- Successful streamed responses end with a line where `done` is `true`.
+- Successful streamed responses end with a final reply where `done` is `true`.
 - Containers are used serially per profile; do not rely on multiplexed in-flight requests.
 
 ### Request fields
@@ -570,26 +570,25 @@ Each OCI image implements a simple newline-delimited JSON protocol over stdin/st
 | Field | Type | Used by | Description |
 |---|---|---|---|
 | `id` | string | all requests | Correlation ID generated by the daemon |
-| `type` | string | all requests | One of `generate`, `generate_structured`, `generate_structured_stream`, `transcribe`, `synthesize`, `describe`, `ocr`, `detect`, `segment`, `depth`, `embed` |
 | `system` | string | `generate`, structured generation, tool generation | Session instructions from `CreateSession` |
 | `prompt` | string | `generate`, structured generation, tool generation, optionally `describe` | User prompt or image prompt |
 | `max_tokens` | number | text, structured, and tool generation | Derived from the endpoint option struct's `maximum_response_tokens` field |
-| `audio` | string | `transcribe` | Base64-encoded raw PCM bytes, 16 kHz mono f32le |
+| `audio` | fd reference | `transcribe` | Sealed fd containing raw PCM bytes, 16 kHz mono f32le |
 | `language_hint` | string | `transcribe` | Runtime protocol source-language hint for speech input; omitted when unspecified |
 | `text` | string | `synthesize` | Non-empty UTF-8 phrase, maximum 16 KiB |
 | `voice_id` | string | `synthesize` | Profile-supported voice identifier; empty selects the default |
-| `image` | string | `describe` | Base64-encoded PNG or JPEG bytes |
+| `image` | fd reference | `describe` | Sealed fd containing PNG or JPEG bytes |
 | `response_format` | object | structured generation | `{ "type": "json_schema", "schema": ... }` |
 | `tools` | array | `generate_structured` | Optional tool definitions with `name`, `description`, and `schema_json`; `schema_json` is a string containing the JSON Schema for tool arguments |
 | `tool_results` | array | `generate_structured` | Optional app-provided tool results with `id`, `content`, and `content_json` |
 
-All requests may include an optional `system` field (string) to set the system prompt. The entrypoint defaults to: _"You are a helpful assistant. Always respond in the same language as the user's message."_
+Generation requests may include an optional `system` field (string) to set the system prompt. The entrypoint defaults to: _"You are a helpful assistant. Always respond in the same language as the user's message."_
 
 ### Streaming text generation
 
 ```jsonc
 // request
-{"id": "uuid", "type": "generate", "prompt": "Summarise this: ...", "max_tokens": 512}
+{"method":"aileron.Runtime.Generate","more":true,"parameters":{"id":"uuid","prompt":"Summarise this: ...","max_tokens":512}}
 
 // response (one line per token, final line has done:true)
 {"id": "uuid", "token": "Here"}
@@ -603,19 +602,29 @@ The daemon sends a `response_format` object containing the caller's JSON Schema.
 ```jsonc
 // request
 {
-  "id": "uuid",
-  "type": "generate_structured",
-  "prompt": "Extract the author and year from: ...",
-  "max_tokens": 256,
-  "response_format": {
-    "type": "json_schema",
-    "schema": {
-      "type": "object",
-      "properties": {
-        "author": {"type": "string"},
-        "year":   {"type": "integer"}
-      },
-      "required": ["author", "year"]
+  "method": "aileron.Runtime.GenerateStructured",
+  "more": true,
+  "parameters": {
+    "id": "uuid",
+    "prompt": "Extract the author and year from: ...",
+    "max_tokens": 256,
+    "response_format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "year": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "author",
+          "year"
+        ]
+      }
     }
   }
 }
@@ -628,7 +637,7 @@ The daemon sends a `response_format` object containing the caller's JSON Schema.
 
 ```jsonc
 // request
-{"id": "uuid", "type": "transcribe", "audio": "<base64 PCM 16kHz mono f32le>"}
+{"method":"aileron.Runtime.Transcribe","more":true,"parameters":{"id":"uuid","audio":{"fd":0,"size":64000}}}
 
 // response (streamed segment text)
 {"id": "uuid", "token": "Hello world.", "done": true}
@@ -638,12 +647,12 @@ The daemon sends a `response_format` object containing the caller's JSON Schema.
 
 ```jsonc
 // request
-{"id":"uuid","type":"synthesize","text":"Hello there.","voice_id":"","language_hint":"en","execution_mode":"interactive"}
+{"method":"aileron.Runtime.Synthesize","more":true,"parameters":{"id":"uuid","text":"Hello there.","voice_id":"","language_hint":"en","execution_mode":"interactive"}}
 
-// response (base64 interleaved PCM, terminal event may be empty)
-{"id":"uuid","audio":"<base64 PCM>","sample_rate":24000,"channels":1,"sample_format":"s16le"}
-{"id":"uuid","audio":"<base64 PCM>"}
-{"id":"uuid","audio":"","done":true}
+// response (sealed fd containing interleaved PCM, terminal event may be empty)
+{"id":"uuid","audio":{"fd":0,"size":2400},"sample_rate":24000,"channels":1,"sample_format":"s16le"}
+{"id":"uuid","audio":{"fd":0,"size":2400}}
+{"id":"uuid","done":true}
 ```
 
 The daemon accepts `s16le`, one or two channels, sample rates from 8 kHz through 192 kHz, and at most 256 KiB decoded per chunk. Chunks must contain complete interleaved sample frames and metadata must remain stable. The public portal decodes each validated chunk into `AudioReceived.audio`; applications may tee those identical bytes to bounded playback and a WAV writer without another synthesis pass.
@@ -652,7 +661,7 @@ The daemon accepts `s16le`, one or two channels, sample rates from 8 kHz through
 
 ```jsonc
 // request
-{"id": "uuid", "type": "describe", "image": "<base64 PNG or JPEG>", "prompt": "optional per-image instructions"}
+{"method":"aileron.Runtime.Describe","more":true,"parameters":{"id":"uuid","image":{"fd":0,"size":12345},"prompt":"optional per-image instructions"}}
 
 // response (streamed)
 {"id": "uuid", "token": "A cat", "done": true}
@@ -662,20 +671,20 @@ The daemon accepts `s16le`, one or two channels, sample rates from 8 kHz through
 
 ```jsonc
 // request
-{"id": "uuid", "type": "detect", "image": "<base64 PNG or JPEG>", "prompt": "optional per-image instructions"}
+{"method":"aileron.Runtime.Detect","parameters":{"id":"uuid","image":{"fd":0,"size":12345},"prompt":"optional per-image instructions"}}
 
 // response (single line)
-{"id": "uuid", "result": "{\"detections\":[{\"label\":\"cat\",\"confidence\":0.82,\"x\":0.1,\"y\":0.2,\"width\":0.5,\"height\":0.4}]}", "done": true}
+{"id":"uuid","done":true,"detections":[{"label":"cat","confidence":0.82,"x":0.1,"y":0.2,"width":0.5,"height":0.4}]}
 ```
 
 ### Image segmentation
 
 ```jsonc
 // request
-{"id": "uuid", "type": "segment", "image": "<base64 PNG or JPEG>", "prompt": "optional per-image instructions", "points": [{"x": 0.5, "y": 0.5, "positive": true}]}
+{"method":"aileron.Runtime.Segment","parameters":{"id":"uuid","image":{"fd":0,"size":12345},"prompt":"optional per-image instructions","points":[{"x":0.5,"y":0.5,"positive":true}]}}
 
 // response (single line)
-{"id": "uuid", "result": "{\"masks\":[{\"label\":\"cat\",\"confidence\":0.82,\"x\":0.1,\"y\":0.2,\"width\":0.5,\"height\":0.4,\"mask_base64\":\"/w==\",\"mask_width\":1,\"mask_height\":1}]}", "done": true}
+{"id":"uuid","done":true,"masks":[{"label":"cat","confidence":0.82,"x":0.1,"y":0.2,"width":0.5,"height":0.4,"mask":{"fd":0,"size":68},"mask_width":1,"mask_height":1}]}
 ```
 
 ## Container lifecycle

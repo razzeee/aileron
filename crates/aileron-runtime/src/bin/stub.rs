@@ -206,7 +206,8 @@ fn handle_transcribe(req: &Request) -> Result<()> {
 }
 
 fn handle_detect(req: &Request) -> Result<()> {
-    let result = json!({
+    send(json!({
+        "id": req.id,
         "detections": [{
             "label": "stub object",
             "confidence": 1.0,
@@ -214,12 +215,7 @@ fn handle_detect(req: &Request) -> Result<()> {
             "y": 0.1,
             "width": 0.8,
             "height": 0.8,
-        }]
-    });
-
-    send(json!({
-        "id": req.id,
-        "result": serde_json::to_string(&result)?,
+        }],
         "done": true,
     }))
 }
@@ -232,7 +228,8 @@ fn handle_segment(req: &Request) -> Result<()> {
     } else {
         "stub mask"
     };
-    let result = json!({
+    send(json!({
+        "id": req.id,
         "masks": [{
             "label": label,
             "confidence": 1.0,
@@ -243,18 +240,14 @@ fn handle_segment(req: &Request) -> Result<()> {
             "mask_base64": "/w==",
             "mask_width": 1,
             "mask_height": 1,
-        }]
-    });
-
-    send(json!({
-        "id": req.id,
-        "result": serde_json::to_string(&result)?,
+        }],
         "done": true,
     }))
 }
 
 fn handle_depth(req: &Request) -> Result<()> {
-    let result = json!({
+    send(json!({
+        "id": req.id,
         "depth": {
             "width": 4,
             "height": 4,
@@ -267,12 +260,7 @@ fn handle_depth(req: &Request) -> Result<()> {
             "unit": "meter",
             "minimum": 0.5,
             "maximum": 4.0
-        }
-    });
-
-    send(json!({
-        "id": req.id,
-        "result": serde_json::to_string(&result)?,
+        },
         "done": true,
     }))
 }

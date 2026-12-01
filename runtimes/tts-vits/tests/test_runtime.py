@@ -1,5 +1,5 @@
-import base64
 import json
+import socket
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,8 +73,27 @@ class RuntimeTest(unittest.TestCase):
         chunks = events[:-1]
         self.assertGreater(len(chunks), 1)
         self.assertEqual((chunks[0]["sample_rate"], chunks[0]["channels"], chunks[0]["sample_format"]), (16000, 1, "s16le"))
-        self.assertTrue(all(len(base64.b64decode(chunk["audio"])) % 2 == 0 for chunk in chunks))
+        self.assertTrue(all(isinstance(chunk["audio"], bytes) and len(chunk["audio"]) % 2 == 0 for chunk in chunks))
         self.assertEqual(events[-1], {"id": "req-1", "audio": "", "done": True})
+
+    def test_synthesis_stream_sends_pcm_as_sealed_attachments(self):
+        client, server = socket.socketpair()
+        with client, server:
+            request = {"id": "req-1", "type": "synthesize", "text": "Hello."}
+            runtime.wire.call(client, request)
+            client.shutdown(socket.SHUT_WR)
+            runtime.serve(server, FakeAdapter())
+            audio = bytearray()
+            while True:
+                with runtime.wire.read_frame(client) as (frame, files):
+                    event = frame["parameters"]
+                    self.assertEqual(event["id"], "req-1")
+                    if not frame.get("continues"):
+                        self.assertTrue(event["done"])
+                        self.assertNotIn("audio", event)
+                        break
+                    audio.extend(files.read(event["audio"]))
+            self.assertEqual(audio, runtime.waveform_to_pcm(FakeAdapter().synthesize("Hello.")))
 
 
 if __name__ == "__main__":

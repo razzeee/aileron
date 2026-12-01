@@ -3,8 +3,8 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
-import json
 import os
+import socket
 import sys
 import tempfile
 import traceback
@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import aileron_runtime_wire as wire
 from PIL import Image
 
 
@@ -88,17 +89,17 @@ def error_response(request_id: str, code: str, reason: str) -> dict[str, Any]:
 
 
 def result_response(request_id: str, result: dict[str, Any]) -> dict[str, Any]:
-    return {"id": request_id, "result": json.dumps(result, separators=(",", ":")), "done": True}
+    return {"id": request_id, **result, "done": True}
 
 
 def decode_image(value: Any) -> DecodedImage:
-    if not isinstance(value, str) or not value:
-        raise RuntimeErrorCode("invalid_input", "image must be a non-empty base64 string")
+    if not isinstance(value, (str, bytes)) or not value:
+        raise RuntimeErrorCode("invalid_input", "image attachment is missing or empty")
     try:
-        raw = base64.b64decode(value, validate=True)
+        raw = value if isinstance(value, bytes) else base64.b64decode(value, validate=True)
         image = Image.open(io.BytesIO(raw)).convert("RGB")
     except Exception as exc:  # noqa: BLE001 - stable protocol error hides decoder details.
-        raise RuntimeErrorCode("invalid_input", "image must be valid base64 PNG or JPEG bytes") from exc
+        raise RuntimeErrorCode("invalid_input", "image attachment must contain a valid PNG or JPEG") from exc
     return DecodedImage(image=image, width=image.width, height=image.height)
 
 
@@ -384,14 +385,11 @@ def handle_request(request: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> int:
     print("[aileron-vision-foundation] ready", file=sys.stderr, flush=True)
+    channel = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
+        for request in wire.requests(channel):
             request_id = "unknown"
             try:
-                request = json.loads(line)
                 if isinstance(request, dict):
                     request_id = str(request.get("id", "unknown"))
                 else:
@@ -402,8 +400,9 @@ def main() -> int:
             except Exception as exc:  # noqa: BLE001
                 traceback.print_exc(file=sys.stderr)
                 response = error_response(request_id, "inference_failed", str(exc))
-            print(json.dumps(response, separators=(",", ":")), flush=True)
+            wire.reply(channel, response)
     finally:
+        channel.close()
         _model_cache.clear()
     return 0
 

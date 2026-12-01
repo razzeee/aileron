@@ -17,6 +17,9 @@ on:
       - "runtimes/tts-phonon/**"
       - "runtimes/stub/**"
       - "crates/aileron-runtime/**"
+      - "crates/aileron-runtime-wire/**"
+      - "runtimes/build-python-wire.sh"
+      - "runtimes/aileron_runtime_wire.py"
   workflow_dispatch:
     inputs:
       refresh_bases:

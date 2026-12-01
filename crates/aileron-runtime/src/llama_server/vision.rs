@@ -40,9 +40,13 @@ pub(super) fn image_part(image: &Value) -> Result<Value> {
     } else {
         anyhow::bail!("image must be a base64 string or byte array");
     };
-    let mime = image_mime(&bytes)?;
+    raw_image_part(&bytes)
+}
+
+pub(super) fn raw_image_part(bytes: &[u8]) -> Result<Value> {
+    let mime = image_mime(bytes)?;
     let mut url = format!("data:{mime};base64,");
-    STANDARD.encode_string(&bytes, &mut url);
+    STANDARD.encode_string(bytes, &mut url);
     Ok(url_part(url))
 }
 

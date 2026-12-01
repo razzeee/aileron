@@ -68,12 +68,12 @@ pub(super) fn convert(req: &Request) -> Result<Value> {
     let mut messages = Vec::new();
     let has_system = input.is_some_and(|input| input.iter().any(|m| m.role == "system"));
     if dedicated_vision {
-        let image = req
-            .image
-            .as_ref()
-            .ok_or_else(|| super::request_failure("invalid_image", "image is required"))?;
-        let image = super::vision::image_part(image)
-            .map_err(|err| super::request_failure("invalid_image", err.to_string()))?;
+        let image = match &req.image {
+            Some(crate::Media::Bytes(raw)) => super::vision::raw_image_part(raw),
+            Some(crate::Media::Inline(image)) => super::vision::image_part(image),
+            None => return Err(super::request_failure("invalid_image", "image is required")),
+        }
+        .map_err(|err| super::request_failure("invalid_image", err.to_string()))?;
         let mut message = json!({"role":"user"});
         message["content"] = Value::Array(vec![
             json!({"type":"text","text":super::vision::prompt(req)}),
