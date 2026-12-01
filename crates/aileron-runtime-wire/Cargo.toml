@@ -1,0 +1,24 @@
+[package]
+name = "aileron-runtime-wire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+python = ["dep:libc", "dep:pyo3", "dep:pythonize"]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+serde.workspace = true
+serde_derive = "1"
+serde_json.workspace = true
+varlink.workspace = true
+rustix = { version = "1", features = ["fs", "net"] }
+libc = { version = "0.2", optional = true }
+pyo3 = { version = "0.30", features = ["abi3-py310", "anyhow"], optional = true }
+pythonize = { version = "0.30", optional = true }
+serde_ignored = "0.1"
+
+[build-dependencies]
+varlink_generator.workspace = true

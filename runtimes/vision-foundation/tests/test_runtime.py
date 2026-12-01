@@ -1,6 +1,6 @@
 import base64
 import io
-import json
+import socket
 import sys
 import types
 import unittest
@@ -78,7 +78,7 @@ class RuntimeHelpersTest(unittest.TestCase):
 
         self.assertEqual(response["id"], "req-1")
         self.assertTrue(response["done"])
-        self.assertEqual(json.loads(response["result"]), {"detections": []})
+        self.assertEqual(response["detections"], [])
 
     def test_unknown_request_uses_stable_error(self):
         with self.assertRaises(runtime.RuntimeErrorCode) as raised:
@@ -129,7 +129,7 @@ class RuntimeHelpersTest(unittest.TestCase):
 
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("noisy detector init", stderr.getvalue())
-        self.assertEqual([d["label"] for d in json.loads(response["result"])["detections"]], ["cat"])
+        self.assertEqual([d["label"] for d in response["detections"]], ["cat"])
 
     def test_segment_passes_pixel_prompts_and_resizes_mask(self):
         calls = []
@@ -179,7 +179,7 @@ class RuntimeHelpersTest(unittest.TestCase):
         self.assertEqual(calls[1][2]["bboxes"], [1.0, 0.0, 3.0, 2.0])
         self.assertEqual(calls[1][2]["conf"], 0.0)
         self.assertTrue(calls[1][3])
-        masks = json.loads(response["result"])["masks"]
+        masks = response["masks"]
         self.assertEqual(len(masks), 1)
         self.assertEqual(masks[0]["confidence"], 0.75)
         self.assertEqual(masks[0]["mask_width"], 2)
@@ -242,7 +242,7 @@ class RuntimeHelpersTest(unittest.TestCase):
 
         self.assertEqual(calls[0], ("init", str(path / "model.pt")))
         self.assertEqual(calls[1], ("predict", (2, 2), False))
-        depth = json.loads(response["result"])["depth"]
+        depth = response["depth"]
         self.assertEqual(depth["width"], 2)
         self.assertEqual(depth["height"], 2)
         self.assertEqual(depth["values"], [0.5, 2.5, 4.0, 8.0])
@@ -519,20 +519,45 @@ class RuntimeHelpersTest(unittest.TestCase):
 
         ultralytics = types.ModuleType("ultralytics")
         ultralytics.SAM = FakeSam
-        requests = [{
-            "id": str(index), "type": "segment", "image": tiny_png_base64(),
-            "points": [{"x": 0.5, "y": 0.5}],
-        } for index in range(2)]
-        stdin = io.StringIO("\n".join(json.dumps(request) for request in requests))
-        stdout, stderr = io.StringIO(), io.StringIO()
+        client, server = socket.socketpair()
+        self.addCleanup(client.close)
+        self.addCleanup(server.close)
+        malformed = {"id": "bad", "image": {"fd": 1, "size": 1}}
+        def send(request, files=None):
+            runtime.wire.write_frame(client, {"method": "aileron.Runtime.Segment",
+                                              "parameters": request}, files)
+
+        send(malformed)
+        inline = tiny_png_base64()
+        with runtime.wire.attachments() as files:
+            sealed = files.add(base64.b64decode(inline))
+            for name, image, descriptors in [("inline", inline, None), ("first", sealed, files), ("second", sealed, files)]:
+                send({"id": name, "image": image,
+                      "points": [{"x": 0.5, "y": 0.5}]}, descriptors)
+        client.shutdown(socket.SHUT_WR)
+        stderr = io.StringIO()
         path = self.create_temp_model_dir(("model.pt",))
         with unittest.mock.patch.dict(sys.modules, {"ultralytics": ultralytics}):
             with unittest.mock.patch.object(runtime, "MODEL_DIR", path):
-                with unittest.mock.patch("sys.stdin", stdin), unittest.mock.patch("sys.stdout", stdout), unittest.mock.patch("sys.stderr", stderr):
+                with unittest.mock.patch.object(runtime.socket, "fromfd", return_value=server), unittest.mock.patch("sys.stderr", stderr):
                     self.assertEqual(runtime.main(), 0)
-        responses = [json.loads(line) for line in stdout.getvalue().splitlines()]
-        self.assertEqual([response["id"] for response in responses], ["0", "1"])
-        self.assertTrue(all(response["done"] and "result" in response for response in responses))
+        responses = []
+        with runtime.wire.read_frame(client) as (frame, _files):
+            self.assertEqual(frame["error"], "aileron.Runtime.Failed")
+            self.assertEqual(frame["parameters"], {
+                "id": "bad", "error": "invalid_input", "reason": "invalid fd index", "done": True,
+            })
+        with runtime.wire.read_frame(client) as (frame, _files):
+            event = frame["parameters"]
+            self.assertEqual((event["id"], event["error"], event["done"]), ("inline", "invalid_input", True))
+        for expected_id in ("first", "second"):
+            with runtime.wire.read_frame(client) as (frame, files):
+                mask = frame["parameters"]["masks"][0]
+                self.assertNotIn("mask_base64", mask)
+                self.assertTrue(files.read(mask["mask"]).startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(frame["parameters"]["id"], expected_id)
+                responses.append(frame["parameters"])
+        self.assertTrue(all(response["done"] and "masks" in response for response in responses))
         self.assertEqual(len(loads), 1)
         self.assertFalse(loads[0].exists())
         self.assertIn("noisy SAM", stderr.getvalue())

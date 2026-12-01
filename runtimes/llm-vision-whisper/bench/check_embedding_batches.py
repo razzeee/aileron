@@ -28,7 +28,7 @@ def main():
               for name, image in [("reference", args.reference_image), ("candidate", args.candidate_image)]}
     # Both images are servers. The reference is the pre-optimization server,
     # which evaluates the full embedding batch with the original reservation.
-    runs = {name: run_image(image, args.model_dir.resolve(), workloads, "candidate", 1, 4096, 2, args.variant)
+    runs = {name: run_image(image, args.model_dir.resolve(), workloads, name, 1, 4096, 2, args.variant)
             for name, image in images.items()}
     agreements = []
     for reference, candidate in zip(runs["reference"]["results"], runs["candidate"]["results"], strict=True):

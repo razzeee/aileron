@@ -43,18 +43,23 @@ fn handle_transcribe(
     n_threads: i32,
     req: &Request,
 ) -> Result<()> {
-    let audio_b64 = req.audio.as_deref().unwrap_or_default();
-    let raw_pcm = match STANDARD.decode(audio_b64) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return send(json!({
-                "id": req.id,
-                "error": "invalid_audio",
-                "reason": err.to_string(),
-            }));
-        }
+    let decoded;
+    let raw_pcm = match &req.audio {
+        Some(aileron_runtime::Media::Bytes(bytes)) => bytes.as_slice(),
+        Some(aileron_runtime::Media::Inline(encoded)) => match STANDARD.decode(encoded) {
+            Ok(bytes) => {
+                decoded = bytes;
+                &decoded
+            }
+            Err(error) => {
+                return send(
+                    json!({"id":req.id,"error":"invalid_audio","reason":error.to_string()}),
+                );
+            }
+        },
+        None => &[],
     };
-    let audio = match decode_pcm_f32le(&raw_pcm) {
+    let audio = match decode_pcm_f32le(raw_pcm) {
         Ok(audio) => audio,
         Err(err) => {
             return send(json!({

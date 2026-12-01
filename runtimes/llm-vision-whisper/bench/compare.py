@@ -1,4 +1,4 @@
-"""Compare two packaged runtimes over their actual JSON-lines interface.
+"""Compare two runtime images on the same model workloads.
 
 No model downloads or host service changes. Images and model directories must
 already exist. Raw events are retained so semantic outcomes can be inspected.
@@ -11,11 +11,16 @@ import json
 import math
 from pathlib import Path
 import queue
+import socket
 import statistics
 import subprocess
+import sys
 import threading
 import time
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import aileron_runtime_wire as wire
 
 
 def command_json(*args):
@@ -82,9 +87,8 @@ def check_result(events, expectation):
         if not vector or not all(type(x) in (int, float) and math.isfinite(x) for x in vector):
             raise ValueError("invalid embedding")
     elif kind == "detections":
-        value=json.loads(terminal.get("result",""))
-        detections=value.get("detections") if isinstance(value,dict) else None
-        if not isinstance(detections,list) or set(value)!={"detections"}:
+        detections = terminal.get("detections")
+        if not isinstance(detections, list):
             raise ValueError("invalid detection envelope")
         keys={"label","confidence","x","y","width","height"}
         for detection in detections:
@@ -128,18 +132,41 @@ def check_result(events, expectation):
         raise ValueError(f"unknown expectation: {kind}")
 
 
+def is_ready_line(line):
+    words = line.split()
+    if not words:
+        return False
+    name = words[0]
+    return (len(name) > 2 and name.startswith("[") and name.endswith("]")
+            and words[1:2] == ["ready"])
+
+
 class Session:
     def __init__(self, command, timeout=120, stop=None):
         self.stop = stop
         self.timeout = timeout
         self.stderr = deque(maxlen=200)
         self.output = queue.Queue()
+        self.stream_error = None
         self.ready = threading.Event()
         self.started = time.monotonic()
-        self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.channel, peer = socket.socketpair()
+        with peer:
+            stdin, pass_fds = peer, ()
+            if command[:2] == ["podman", "run"]:
+                fd = peer.fileno()
+                # Preserve the socket itself so SCM_RIGHTS reaches the entrypoint.
+                command = [*command[:2], f"--preserve-fd={fd}", "--entrypoint=/bin/sh",
+                           *command[2:], "-c", f"exec /entrypoint 0<&{fd} {fd}<&-"]
+                stdin, pass_fds = subprocess.DEVNULL, (fd,)
+            try:
+                self.process = subprocess.Popen(command, stdin=stdin, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.PIPE, text=True, bufsize=1, pass_fds=pass_fds)
+            except OSError:
+                self.channel.close()
+                raise
         self.readers = [threading.Thread(target=self._stderr, daemon=True),
-                        threading.Thread(target=self._stdout, daemon=True)]
+                        threading.Thread(target=self._replies, daemon=True)]
         for reader in self.readers:
             reader.start()
         try:
@@ -154,29 +181,33 @@ class Session:
     def _stderr(self):
         for line in self.process.stderr:
             self.stderr.append(line)
-            if line.strip().endswith("] ready"):
+            if is_ready_line(line):
                 self.ready.set()
 
-    def _stdout(self):
-        for line in self.process.stdout:
-            self.output.put((time.monotonic(), line))
-        self.output.put((time.monotonic(), None))
+    def _replies(self):
+        try:
+            while True:
+                event = wire.next_event(self.channel)
+                self.output.put((time.monotonic(), event))
+        except Exception as error:
+            self.output.put((time.monotonic(), error))
 
     def request(self, request):
+        if self.stream_error is not None:
+            raise self.stream_error
         request = {**request, "id": str(uuid.uuid4())}
         started = time.monotonic()
-        self.process.stdin.write(json.dumps(request) + "\n")
-        self.process.stdin.flush()
+        wire.call(self.channel, request)
         events = []
         first_answer = None
         while True:
             remaining = self.timeout - (time.monotonic() - started)
             if remaining <= 0:
                 raise TimeoutError("request did not terminate")
-            received, line = self.output.get(timeout=remaining)
-            if line is None:
-                raise RuntimeError("runtime closed stdout before completion")
-            event = json.loads(line)
+            received, event = self.output.get(timeout=remaining)
+            if isinstance(event, Exception):
+                self.stream_error = RuntimeError(f"runtime stream failed before completion: {event}")
+                raise self.stream_error from event
             if event.get("id") != request["id"]:
                 raise ValueError("response correlation mismatch")
             if event.get("token") and first_answer is None:
@@ -194,8 +225,7 @@ class Session:
 
     def close(self):
         started = time.monotonic()
-        if self.process.stdin and not self.process.stdin.closed:
-            self.process.stdin.close()
+        self.channel.shutdown(socket.SHUT_WR)
         try:
             self.process.wait(timeout=3)
         except subprocess.TimeoutExpired:
@@ -208,8 +238,8 @@ class Session:
                 self.stop()
             for reader in self.readers:
                 reader.join(timeout=1)
-            self.process.stdout.close()
             self.process.stderr.close()
+            self.channel.close()
         return time.monotonic() - started
 
 
@@ -296,10 +326,6 @@ class Resources:
 
 def run_image(image, model, workloads, backend, repetitions, context, threads, variant="cpu", memory="8g"):
     name = "aileron-compare-" + uuid.uuid4().hex
-    entrypoint = None
-    if backend == "reference":
-        family = "vision" if (model / "mmproj.gguf").exists() else "llm"
-        entrypoint = f"/usr/local/bin/aileron-runtime-{family}-llama-cpp"
     command = ["podman", "run", "--rm", "-i", "--name", name, "--network", "none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
                # Match Aileron's crun configuration without relabeling user model files.
@@ -314,8 +340,6 @@ def run_image(image, model, workloads, backend, repetitions, context, threads, v
         command += ["--device", "/dev/kfd"]
     if variant == "cuda":
         command += ["--device", "nvidia.com/gpu=all"]
-    if entrypoint:
-        command += ["--entrypoint", entrypoint]
     command += [image]
 
     def stop():

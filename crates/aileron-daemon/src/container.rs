@@ -1,87 +1,18 @@
-/// Runtime lifecycle management.
-///
-/// One OCI runtime process is maintained per use-case. The process receives
-/// newline-delimited JSON requests on stdin and emits newline-delimited JSON
-/// response chunks on stdout.
-///
-/// ## Protocol
-///
-/// ### Streaming text generation
-/// Request:
-///   {"id":"<uuid>","type":"generate","prompt":"...","max_tokens":512}
-/// Response (one line per token, final line has done:true):
-///   {"id":"<uuid>","token":"Hello"}
-///   {"id":"<uuid>","token":" world","done":true}
-///
-/// ### Structured output (JSON Schema constrained)
-/// Request:
-///   {"id":"<uuid>","type":"generate_structured","prompt":"...",
-///    "max_tokens":1024,
-///    "response_format":{"type":"json_schema","schema":{...}}}
-/// Response (single line, no streaming):
-///   {"id":"<uuid>","result":"{\"name\":\"Alice\",\"age\":30}","done":true}
-///
-/// ### Embeddings
-/// Request:
-///   {"id":"<uuid>","type":"embed","prompt":"text to embed"}
-/// Response (single line, no streaming):
-///   {"id":"<uuid>","embedding":[0.1,0.2,...],"done":true}
-///
-/// ### Audio transcription / translation
-/// Request:
-///   {"id":"<uuid>","type":"transcribe","audio":"<base64 PCM>","task":"transcribe","language_hint":"en"}
-/// `task` is "transcribe" (verbatim, source language) or "translate"
-/// (translate speech to English).
-/// Response (streamed tokens, same as generate):
-///   {"id":"<uuid>","token":"Hello world","done":true}
-///
-/// ### Speech synthesis
-/// Request:
-///   {"id":"<uuid>","type":"synthesize","text":"Hello","voice_id":"","language_hint":"en","execution_mode":"interactive"}
-/// Response (base64 interleaved PCM; final line is terminal only):
-///   {"id":"<uuid>","audio":"...","sample_rate":24000,"channels":1,"sample_format":"s16le"}
-///   {"id":"<uuid>","audio":"","done":true}
-///
-/// ### Image description
-/// Request:
-///   {"id":"<uuid>","type":"describe","image":"<base64 PNG/JPEG>","prompt":"optional instructions"}
-/// Response (same as generate):
-///   {"id":"<uuid>","token":"A cat sitting...","done":true}
-///
-/// ### Image OCR (text extraction)
-/// Request:
-///   {"id":"<uuid>","type":"ocr","image":"<base64 PNG/JPEG>","prompt":"optional instructions"}
-/// Response (same as generate):
-///   {"id":"<uuid>","token":"extracted text...","done":true}
-///
-/// ### Image detection
-/// Request:
-///   {"id":"<uuid>","type":"detect","image":"<base64 PNG/JPEG>","prompt":"optional instructions"}
-/// Response (single line, no streaming):
-///   {"id":"<uuid>","result":"{\"detections\":[...]}","done":true}
-///
-/// ### Image segmentation
-/// Request:
-///   {"id":"<uuid>","type":"segment","image":"<base64 PNG/JPEG>","points":[...],"boxes":[...]}
-/// Response (single line, no streaming):
-///   {"id":"<uuid>","result":"{\"masks\":[...]}","done":true}
-///
-/// ### Image depth
-/// Request:
-///   {"id":"<uuid>","type":"depth","image":"<base64 PNG/JPEG>","prompt":"optional instructions"}
-/// Response (single line, no streaming):
-///   {"id":"<uuid>","result":"{\"depth\":{...}}","done":true}
+//! Runtime lifecycle and the private `aileron.Runtime` Varlink client.
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError, TryLockResult};
 use std::thread;
 
+use aileron_runtime_wire::InputMedia;
 use anyhow::{Context, Result, bail};
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -155,8 +86,7 @@ pub struct Container {
     #[allow(dead_code)]
     runtime_options: HashMap<String, String>,
     process: Arc<RuntimeProcessHandle>,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    socket: UnixStream,
     pub last_used: std::time::Instant,
 }
 
@@ -408,27 +338,73 @@ pub struct AudioChunk {
     pub sample_format: String,
 }
 
+fn runtime_is_ready(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    words
+        .next()
+        .is_some_and(|name| name.starts_with('[') && name.ends_with(']') && name.len() > 2)
+        && words.next() == Some("ready")
+}
+
 impl Container {
+    fn call(&self, req: &ContainerRequest, media: Option<InputMedia<'_>>) -> Result<()> {
+        let (frame, files) = aileron_runtime_wire::prepare_call(serde_json::to_value(req)?, media)?;
+        aileron_runtime_wire::write_frame(&self.socket, &frame, &files)
+            .inspect_err(|_| self.process.terminate())
+    }
+
+    fn receive(&self, id: &str) -> Result<aileron_runtime_wire::RuntimeEvent> {
+        aileron_runtime_wire::read_event(&self.socket)
+            .and_then(|event| {
+                anyhow::ensure!(event.event["id"] == id, "runtime reply id mismatch");
+                Ok(event)
+            })
+            .inspect_err(|_| self.process.terminate())
+    }
+
+    fn response(&self, id: &str) -> Result<ContainerResponse> {
+        let event = self.receive(id)?;
+        let mut response: ContainerResponse =
+            serde_json::from_value(event.event).inspect_err(|_| self.process.terminate())?;
+        if let Some(pcm) = event.pcm {
+            response.audio = Some(SynthesisAudio::Pcm(pcm));
+        }
+        Ok(response)
+    }
+
+    fn unary_event(&self, id: &str) -> Result<Value> {
+        let event = self.receive(id)?.event;
+        if event["done"] != true {
+            self.process.terminate();
+            bail!("nonterminal reply to unary runtime request");
+        }
+        if event.get("error").is_some() {
+            self.check_response_error(&ContainerResponse::deserialize(&event)?)?;
+        }
+        Ok(event)
+    }
+
+    fn unary_response(&self, id: &str) -> Result<ContainerResponse> {
+        Ok(serde_json::from_value(self.unary_event(id)?)
+            .inspect_err(|_| self.process.terminate())?)
+    }
+
     pub(crate) fn stream_generation(
         &mut self,
         request: &ContainerRequest,
         mut on_event: impl FnMut(Value) -> Result<()>,
     ) -> Result<()> {
-        write_request_line(&mut self.stdin, request)?;
+        self.call(request, None)?;
         self.last_used = std::time::Instant::now();
         loop {
-            let mut line = String::new();
-            if self.stdout.read_line(&mut line)? == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let value: Value = serde_json::from_str(&line)?;
-            let response: ContainerResponse = serde_json::from_value(value.clone())?;
-            if response.id != request.id {
-                continue;
-            }
+            let value = self.receive(&request.id)?.into_json();
+            let response: ContainerResponse =
+                serde_json::from_value(value.clone()).inspect_err(|_| self.process.terminate())?;
             self.check_response_error(&response)?;
             if let Err(error) = on_event(value) {
-                self.process.terminate();
+                if response.done != Some(true) {
+                    self.process.terminate();
+                }
                 return Err(error);
             }
             if response.done.unwrap_or(false) {
@@ -510,12 +486,13 @@ impl Container {
         )?;
         let container_id = format!("aileron-{}", Uuid::new_v4());
         should_continue().map_err(anyhow::Error::msg)?;
+        let (socket, peer) = UnixStream::pair()?;
         let child = std::process::Command::new("crun")
             .args(["run", "--bundle"])
             .arg(&bundle.bundle_dir)
             .arg(&container_id)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(peer)))
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
             .with_context(|| format!("failed to spawn crun for {}", image_ref))?;
@@ -528,8 +505,6 @@ impl Container {
             before_terminate: None,
         };
 
-        let stdin = process.child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(process.child.stdout.take().expect("piped stdout"));
         let stderr = BufReader::new(process.child.stderr.take().expect("piped stderr"));
         let mut container = Self {
             #[cfg(test)]
@@ -543,8 +518,7 @@ impl Container {
             artifact_path: artifact_path.to_path_buf(),
             runtime_options: runtime_options.clone(),
             process: RuntimeProcessHandle::new(process),
-            stdin,
-            stdout,
+            socket,
             last_used: std::time::Instant::now(),
         };
 
@@ -581,8 +555,7 @@ impl Container {
                             recent.pop_front();
                         }
                         recent.push_back(l.clone());
-                        let lower = l.to_lowercase();
-                        if !signalled && lower.contains("ready") {
+                        if !signalled && runtime_is_ready(&l) {
                             let _ = ready_tx.send(Ok(()));
                             signalled = true;
                         } else if !signalled {
@@ -667,20 +640,11 @@ impl Container {
         req.input = input.map(|messages| messages.to_vec());
         req.max_tokens = Some(max_tokens);
         req.execution_mode = Some(execution_mode.to_string());
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
 
-        let mut buf = String::new();
         loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
+            let resp = self.response(&id)?;
             self.check_response_error(&resp)?;
             if let Some(token) = resp.token {
                 on_token(token);
@@ -716,26 +680,11 @@ impl Container {
             r#type: "json_schema".to_string(),
             schema: schema.clone(),
         });
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
 
-        // Structured responses arrive as a single line with `result`.
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(result) = structured_response_result(resp, schema)? {
-                return Ok(result);
-            }
-        }
+        let resp = self.unary_response(&id)?;
+        structured_response_result(resp, schema)?.context("missing structured result")
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -765,38 +714,24 @@ impl Container {
         } else {
             Some(tool_results)
         };
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
 
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(tool_calls) = resp.tool_calls {
-                return Ok(GuidedToolResponse {
-                    content: resp.result.unwrap_or_default(),
-                    tool_calls,
-                });
-            }
-            if let Some(result) = resp.result {
-                validate_json_schema(&result, schema)?;
-                return Ok(GuidedToolResponse {
-                    content: result,
-                    tool_calls: Vec::new(),
-                });
-            }
-            if resp.done.unwrap_or(false) {
-                bail!("container sent done without a result or tool_calls field");
-            }
+        let resp = self.unary_response(&id)?;
+        if let Some(tool_calls) = resp.tool_calls {
+            return Ok(GuidedToolResponse {
+                content: resp.result.unwrap_or_default(),
+                tool_calls,
+            });
         }
+        let result = resp
+            .result
+            .context("container sent done without a result or tool_calls field")?;
+        validate_json_schema(&result, schema)?;
+        Ok(GuidedToolResponse {
+            content: result,
+            tool_calls: Vec::new(),
+        })
     }
 
     /// Send a structured-output request and stream schema-valid snapshots.
@@ -834,26 +769,21 @@ impl Container {
         } else {
             Some(tool_results)
         };
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
 
-        let mut buf = String::new();
         loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
+            let resp = self.response(&id)?;
             self.check_response_error(&resp)?;
             if let Some(tool_calls) = resp.tool_calls {
                 on_event(String::new(), tool_calls, resp.done.unwrap_or(true));
             }
             if let Some(snapshot) = resp.snapshot.or(resp.result) {
-                validate_json_schema(&snapshot, schema)?;
+                validate_json_schema(&snapshot, schema).inspect_err(|_| {
+                    if resp.done != Some(true) {
+                        self.process.terminate();
+                    }
+                })?;
                 on_event(snapshot, Vec::new(), resp.done.unwrap_or(false));
             }
             if resp.done.unwrap_or(false) {
@@ -890,16 +820,10 @@ impl Container {
         on_token: impl FnMut(String),
     ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
-        write_transcribe_request(
-            &mut self.stdin,
-            &id,
-            &audio,
-            language_hint,
-            task,
-            execution_mode,
-        )?;
+        let req = transcribe_parameters(&id, language_hint, task, execution_mode);
+        self.call(&req, Some(InputMedia::Audio(&audio)))?;
         self.last_used = std::time::Instant::now();
-        read_text_stream_response(&mut self.stdout, &id, on_token, Some(&self.process))
+        read_text_stream_response(&mut &*self, &id, on_token, Some(&self.process))
     }
 
     pub fn stream_synthesize(
@@ -916,9 +840,9 @@ impl Container {
         req.voice_id = Some(voice_id.to_string());
         req.language_hint = (!language_hint.is_empty()).then(|| language_hint.to_string());
         req.execution_mode = Some(execution_mode.to_string());
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
-        read_synthesis_stream_response(&mut self.stdout, &id, on_chunk, Some(&self.process))
+        read_synthesis_stream_response(&mut &*self, &id, on_chunk, Some(&self.process))
     }
 
     /// Send a vision describe request and return the full description.
@@ -961,6 +885,18 @@ impl Container {
         self.stream_vision_text("ocr", image, instructions, execution_mode, on_token)
     }
 
+    fn vision_result<T: serde::de::DeserializeOwned>(
+        &mut self,
+        req: &ContainerRequest,
+        image: &[u8],
+        field: &str,
+        schema: &Value,
+    ) -> Result<T> {
+        self.call(req, Some(InputMedia::Image(image)))?;
+        self.last_used = std::time::Instant::now();
+        decode_vision_result(self.unary_event(&req.id)?, field, schema)
+    }
+
     /// Send a vision detect request and return normalized object boxes.
     pub fn detect(
         &mut self,
@@ -970,27 +906,8 @@ impl Container {
     ) -> Result<Vec<VisionDetection>> {
         let id = Uuid::new_v4().to_string();
         let schema = vision_detect_schema();
-        let req = vision_request(id.clone(), "detect", &image, instructions, execution_mode);
-        write_request_line(&mut self.stdin, &req)?;
-        self.last_used = std::time::Instant::now();
-
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(result) = structured_response_result(resp, &schema)? {
-                let value: VisionDetectResult = serde_json::from_str(&result)?;
-                return Ok(value.detections);
-            }
-        }
+        let req = vision_parameters(id, "detect", instructions, execution_mode);
+        self.vision_result(&req, &image, "detections", &schema)
     }
 
     /// Send a vision segment request and return normalized instance masks.
@@ -1004,33 +921,14 @@ impl Container {
     ) -> Result<Vec<VisionMask>> {
         let id = Uuid::new_v4().to_string();
         let schema = vision_segment_schema();
-        let mut req = vision_request(id.clone(), "segment", &image, instructions, execution_mode);
+        let mut req = vision_parameters(id, "segment", instructions, execution_mode);
         req.points = if points.is_empty() {
             None
         } else {
             Some(points)
         };
         req.boxes = if boxes.is_empty() { None } else { Some(boxes) };
-        write_request_line(&mut self.stdin, &req)?;
-        self.last_used = std::time::Instant::now();
-
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(result) = structured_response_result(resp, &schema)? {
-                let value: VisionSegmentResult = serde_json::from_str(&result)?;
-                return Ok(value.masks);
-            }
-        }
+        self.vision_result(&req, &image, "masks", &schema)
     }
 
     /// Send a vision depth request and return estimated distances in meters.
@@ -1042,28 +940,10 @@ impl Container {
     ) -> Result<VisionDepthMap> {
         let id = Uuid::new_v4().to_string();
         let schema = vision_depth_schema();
-        let req = vision_request(id.clone(), "depth", &image, instructions, execution_mode);
-        write_request_line(&mut self.stdin, &req)?;
-        self.last_used = std::time::Instant::now();
-
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(result) = structured_response_result(resp, &schema)? {
-                let value: VisionDepthResult = serde_json::from_str(&result)?;
-                validate_depth_map(&value.depth)?;
-                return Ok(value.depth);
-            }
-        }
+        let req = vision_parameters(id, "depth", instructions, execution_mode);
+        let depth = self.vision_result(&req, &image, "depth", &schema)?;
+        validate_depth_map(&depth)?;
+        Ok(depth)
     }
 
     /// Send an embedding request and return the embedding vector.
@@ -1072,28 +952,12 @@ impl Container {
         let mut req = ContainerRequest::new(id.clone(), "embed");
         req.prompt = Some(text.to_string());
         req.execution_mode = Some(execution_mode.to_string());
-        write_request_line(&mut self.stdin, &req)?;
+        self.call(&req, None)?;
         self.last_used = std::time::Instant::now();
 
-        let mut buf = String::new();
-        loop {
-            buf.clear();
-            let n = self.stdout.read_line(&mut buf)?;
-            if n == 0 {
-                bail!("container stdout closed unexpectedly");
-            }
-            let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-            if resp.id != id {
-                continue;
-            }
-            self.check_response_error(&resp)?;
-            if let Some(embedding) = resp.embedding {
-                return Ok(embedding);
-            }
-            if resp.done.unwrap_or(false) {
-                bail!("container completed embedding request without an embedding");
-            }
-        }
+        self.unary_response(&id)?
+            .embedding
+            .context("container completed embedding request without an embedding")
     }
 
     fn stream_vision_text(
@@ -1105,16 +969,10 @@ impl Container {
         on_token: impl FnMut(String),
     ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
-        let req = vision_request(
-            id.clone(),
-            request_type,
-            &image,
-            instructions,
-            execution_mode,
-        );
-        write_request_line(&mut self.stdin, &req)?;
+        let req = vision_parameters(id.clone(), request_type, instructions, execution_mode);
+        self.call(&req, Some(InputMedia::Image(&image)))?;
         self.last_used = std::time::Instant::now();
-        read_text_stream_response(&mut self.stdout, &id, on_token, Some(&self.process))
+        read_text_stream_response(&mut &*self, &id, on_token, Some(&self.process))
     }
 }
 
@@ -1146,28 +1004,13 @@ fn wait_for_runtime_ready(
     }
 }
 
-fn write_request_line(writer: &mut impl Write, req: &ContainerRequest) -> Result<()> {
-    let mut frame = BufWriter::new(writer);
-    let result = (|| {
-        serde_json::to_writer(&mut frame, req)?;
-        frame.write_all(b"\n")?;
-        frame.flush()?;
-        Ok(())
-    })();
-    // On a partial write, don't let Drop retry buffered request bytes.
-    let _ = frame.into_parts();
-    result
-}
-
-fn vision_request(
+fn vision_parameters(
     id: String,
     request_type: &str,
-    image: &[u8],
     instructions: &str,
     execution_mode: &str,
 ) -> ContainerRequest {
     let mut req = ContainerRequest::new(id, request_type);
-    req.image = Some(STANDARD.encode(image));
     req.execution_mode = Some(execution_mode.to_string());
     if !instructions.trim().is_empty() {
         req.prompt = Some(instructions.to_string());
@@ -1175,22 +1018,19 @@ fn vision_request(
     req
 }
 
-fn write_transcribe_request(
-    writer: &mut impl Write,
+fn transcribe_parameters(
     id: &str,
-    audio: &[u8],
     language_hint: Option<&str>,
     task: &str,
     execution_mode: &str,
-) -> Result<()> {
+) -> ContainerRequest {
     let mut req = ContainerRequest::new(id.to_string(), "transcribe");
-    req.audio = Some(STANDARD.encode(audio));
     req.task = Some(task.to_string());
     req.execution_mode = Some(execution_mode.to_string());
     req.language_hint = language_hint
         .filter(|hint| !hint.is_empty())
         .map(str::to_string);
-    write_request_line(writer, &req)
+    req
 }
 
 fn check_response_error(
@@ -1210,23 +1050,45 @@ fn check_response_error(
     Ok(())
 }
 
+trait EventReader {
+    fn matching_response(&mut self, id: &str) -> Result<ContainerResponse>;
+}
+
+impl EventReader for &Container {
+    fn matching_response(&mut self, id: &str) -> Result<ContainerResponse> {
+        self.response(id)
+    }
+}
+
+// Parser fixtures may contain events from several requests.
+impl<T> EventReader for BufReader<std::io::Cursor<T>>
+where
+    std::io::Cursor<T>: std::io::Read,
+{
+    fn matching_response(&mut self, id: &str) -> Result<ContainerResponse> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            anyhow::ensure!(
+                self.read_line(&mut line)? > 0,
+                "container stdout closed before terminal synthesis response"
+            );
+            let response: ContainerResponse = serde_json::from_str(&line)?;
+            if response.id == id {
+                return Ok(response);
+            }
+        }
+    }
+}
+
 fn read_text_stream_response(
-    reader: &mut impl BufRead,
+    reader: &mut impl EventReader,
     id: &str,
     mut on_token: impl FnMut(String),
     process: Option<&Arc<RuntimeProcessHandle>>,
 ) -> Result<()> {
-    let mut buf = String::new();
     loop {
-        buf.clear();
-        let n = reader.read_line(&mut buf)?;
-        if n == 0 {
-            bail!("container stdout closed unexpectedly");
-        }
-        let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-        if resp.id != id {
-            continue;
-        }
+        let resp = reader.matching_response(id)?;
         check_response_error(&resp, process)?;
         if let Some(token) = resp.token
             && !token.is_empty()
@@ -1241,97 +1103,110 @@ fn read_text_stream_response(
 }
 
 fn read_synthesis_stream_response(
-    reader: &mut impl BufRead,
+    reader: &mut impl EventReader,
     id: &str,
     mut on_chunk: impl FnMut(AudioChunk) -> Result<()>,
     process: Option<&Arc<RuntimeProcessHandle>>,
 ) -> Result<()> {
-    let mut buf = String::new();
     let mut metadata: Option<(i64, i64, String)> = None;
-    let mut saw_audio = false;
     loop {
-        buf.clear();
-        if reader.read_line(&mut buf)? == 0 {
-            bail!("container stdout closed before terminal synthesis response");
-        }
-        let resp: ContainerResponse = serde_json::from_str(buf.trim())?;
-        if resp.id != id {
-            continue;
-        }
+        let resp = reader.matching_response(id)?;
         check_response_error(&resp, process)?;
 
         let done = resp.done.unwrap_or(false);
-        let audio_base64 = resp
-            .audio
-            .ok_or_else(|| anyhow::anyhow!("synthesis response is missing audio"))?;
-        if audio_base64.is_empty() {
-            if !done {
-                bail!("synthesis response contains empty audio before terminal response");
+        let result = synthesis_chunk(resp, &mut metadata).and_then(|chunk| {
+            if let Some(chunk) = chunk {
+                on_chunk(chunk)?;
             }
-            if !saw_audio {
-                bail!("container completed synthesis without audio output");
+            Ok(())
+        });
+        if let Err(error) = result {
+            if !done && let Some(process) = process {
+                process.terminate();
             }
-            if let Some(expected) = &metadata {
-                validate_stable_audio_metadata(
-                    expected,
-                    resp.sample_rate,
-                    resp.channels,
-                    resp.sample_format.as_deref(),
-                )?;
-            }
-            break;
+            return Err(error);
         }
         if done {
-            bail!("terminal synthesis response must not contain audio");
+            return Ok(());
         }
-        if audio_base64.len() > MAX_AUDIO_CHUNK_DECODED_BYTES.div_ceil(3) * 4 {
-            bail!(
-                "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
-            );
-        }
-        let audio = base64::engine::general_purpose::STANDARD
-            .decode(&audio_base64)
-            .context("synthesis audio is not valid base64")?;
-        if audio.is_empty() {
-            bail!("synthesis response contains empty decoded audio");
-        }
-        if audio.len() > MAX_AUDIO_CHUNK_DECODED_BYTES {
-            bail!(
-                "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
-            );
-        }
+    }
+}
 
-        let current = match &metadata {
-            None => validate_initial_audio_metadata(
-                resp.sample_rate,
-                resp.channels,
-                resp.sample_format.as_deref(),
-            )?,
-            Some(expected) => validate_stable_audio_metadata(
+fn synthesis_chunk(
+    resp: ContainerResponse,
+    metadata: &mut Option<(i64, i64, String)>,
+) -> Result<Option<AudioChunk>> {
+    let done = resp.done.unwrap_or(false);
+    let audio = resp
+        .audio
+        .unwrap_or_else(|| SynthesisAudio::Inline(String::new()));
+    if matches!(&audio, SynthesisAudio::Inline(data) if data.is_empty()) {
+        if !done {
+            bail!("synthesis response contains empty audio before terminal response");
+        }
+        if metadata.is_none() {
+            bail!("container completed synthesis without audio output");
+        }
+        if let Some(expected) = metadata.as_ref() {
+            validate_stable_audio_metadata(
                 expected,
                 resp.sample_rate,
                 resp.channels,
                 resp.sample_format.as_deref(),
-            )?,
-        };
-        let frame_bytes = usize::try_from(current.1)? * size_of::<i16>();
-        if audio.len() % frame_bytes != 0 {
-            bail!(
-                "synthesis audio chunk length {} is not a complete {}-byte sample frame",
-                audio.len(),
-                frame_bytes
-            );
+            )?;
         }
-        metadata.get_or_insert_with(|| current.clone());
-        saw_audio = true;
-        on_chunk(AudioChunk {
-            audio_base64,
-            sample_rate: current.0,
-            channels: current.1,
-            sample_format: current.2,
-        })?;
+        return Ok(None);
     }
-    Ok(())
+    let audio = match audio {
+        SynthesisAudio::Pcm(pcm) => pcm,
+        SynthesisAudio::Inline(audio_base64) => {
+            if audio_base64.len() > MAX_AUDIO_CHUNK_DECODED_BYTES.div_ceil(3) * 4 {
+                bail!(
+                    "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
+                );
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(&audio_base64)
+                .context("synthesis audio is not valid base64")?
+        }
+    };
+    if audio.is_empty() {
+        bail!("synthesis response contains empty decoded audio");
+    }
+    if audio.len() > MAX_AUDIO_CHUNK_DECODED_BYTES {
+        bail!(
+            "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
+        );
+    }
+
+    let current = match metadata.as_ref() {
+        None => validate_initial_audio_metadata(
+            resp.sample_rate,
+            resp.channels,
+            resp.sample_format.as_deref(),
+        )?,
+        Some(expected) => validate_stable_audio_metadata(
+            expected,
+            resp.sample_rate,
+            resp.channels,
+            resp.sample_format.as_deref(),
+        )?,
+    };
+    let frame_bytes = usize::try_from(current.1)? * size_of::<i16>();
+    if audio.len() % frame_bytes != 0 {
+        bail!(
+            "synthesis audio chunk length {} is not a complete {}-byte sample frame",
+            audio.len(),
+            frame_bytes
+        );
+    }
+    metadata.get_or_insert_with(|| current.clone());
+    Ok(Some(AudioChunk {
+        audio_base64: base64::engine::general_purpose::STANDARD.encode(audio),
+        sample_rate: current.0,
+        channels: current.1,
+        sample_format: current.2,
+    }))
 }
 
 fn validate_initial_audio_metadata(
@@ -1403,32 +1278,29 @@ pub fn benchmark_read_response_for_use_case(use_case: &str, input: &[u8]) -> Res
             Ok(resp.embedding.unwrap_or_default().len())
         }
         "vision.detect" => {
-            let schema = vision_detect_schema();
-            let resp = read_matching_response(&mut reader, "request-1")?;
-            let Some(result) = structured_response_result(resp, &schema)? else {
-                return Ok(0);
-            };
-            let value: VisionDetectResult = serde_json::from_str(&result)?;
-            Ok(value.detections.len())
+            let detections: Vec<VisionDetection> = decode_vision_result(
+                serde_json::from_slice(input)?,
+                "detections",
+                &vision_detect_schema(),
+            )?;
+            Ok(detections.len())
         }
         "vision.segment" => {
-            let schema = vision_segment_schema();
-            let resp = read_matching_response(&mut reader, "request-1")?;
-            let Some(result) = structured_response_result(resp, &schema)? else {
-                return Ok(0);
-            };
-            let value: VisionSegmentResult = serde_json::from_str(&result)?;
-            Ok(value.masks.len())
+            let masks: Vec<VisionMask> = decode_vision_result(
+                serde_json::from_slice(input)?,
+                "masks",
+                &vision_segment_schema(),
+            )?;
+            Ok(masks.len())
         }
         "vision.depth" => {
-            let schema = vision_depth_schema();
-            let resp = read_matching_response(&mut reader, "request-1")?;
-            let Some(result) = structured_response_result(resp, &schema)? else {
-                return Ok(0);
-            };
-            let value: VisionDepthResult = serde_json::from_str(&result)?;
-            validate_depth_map(&value.depth)?;
-            Ok(value.depth.values.len())
+            let depth = decode_vision_result(
+                serde_json::from_slice(input)?,
+                "depth",
+                &vision_depth_schema(),
+            )?;
+            validate_depth_map(&depth)?;
+            Ok(depth.values.len())
         }
         other => bail!("unsupported benchmark use-case: {other}"),
     }
@@ -1454,8 +1326,8 @@ pub fn benchmark_write_request_for_use_case(
     use_case: &str,
     input: &[InputMessage],
 ) -> Result<usize> {
-    let mut output = Vec::new();
-    match use_case {
+    let mut media = None;
+    let req = match use_case {
         "language.generate" => {
             let mut req = ContainerRequest::new("request-1".to_string(), "generate");
             req.system = Some("system instructions".to_string());
@@ -1463,7 +1335,7 @@ pub fn benchmark_write_request_for_use_case(
             req.input = Some(input.to_vec());
             req.max_tokens = Some(256);
             req.execution_mode = Some("interactive".to_string());
-            write_request_line(&mut output, &req)?;
+            req
         }
         "language.structured" => {
             let mut req =
@@ -1481,7 +1353,7 @@ pub fn benchmark_write_request_for_use_case(
                     "properties": { "summary": { "type": "string" } }
                 }),
             });
-            write_request_line(&mut output, &req)?;
+            req
         }
         "language.tool" => {
             let mut req = ContainerRequest::new("request-1".to_string(), "generate_structured");
@@ -1507,59 +1379,50 @@ pub fn benchmark_write_request_for_use_case(
                 content: "result".to_string(),
                 content_json: r#"{"result":"ok"}"#.to_string(),
             }]);
-            write_request_line(&mut output, &req)?;
+            req
         }
         "language.embed" => {
             let mut req = ContainerRequest::new("request-1".to_string(), "embed");
             req.prompt = Some("text to embed".to_string());
             req.execution_mode = Some("interactive".to_string());
-            write_request_line(&mut output, &req)?;
+            req
         }
         "speech.transcribe" => {
-            write_transcribe_request(
-                &mut output,
-                "request-1",
-                b"fake-pcm-audio",
-                Some("en"),
-                "transcribe",
-                "interactive",
-            )?;
+            media = Some(InputMedia::Audio(b"fake-pcm-audio".as_slice()));
+            transcribe_parameters("request-1", Some("en"), "transcribe", "interactive")
         }
         "vision.describe" => {
-            let req = vision_request(
+            media = Some(InputMedia::Image(b"fake-image-bytes".as_slice()));
+            vision_parameters(
                 "request-1".to_string(),
                 "describe",
-                b"fake-image-bytes",
                 "describe the image",
                 "interactive",
-            );
-            write_request_line(&mut output, &req)?;
+            )
         }
         "vision.ocr" => {
-            let req = vision_request(
+            media = Some(InputMedia::Image(b"fake-image-bytes".as_slice()));
+            vision_parameters(
                 "request-1".to_string(),
                 "ocr",
-                b"fake-image-bytes",
                 "extract text",
                 "interactive",
-            );
-            write_request_line(&mut output, &req)?;
+            )
         }
         "vision.detect" => {
-            let req = vision_request(
+            media = Some(InputMedia::Image(b"fake-image-bytes".as_slice()));
+            vision_parameters(
                 "request-1".to_string(),
                 "detect",
-                b"fake-image-bytes",
                 "detect objects",
                 "interactive",
-            );
-            write_request_line(&mut output, &req)?;
+            )
         }
         "vision.segment" => {
-            let mut req = vision_request(
+            media = Some(InputMedia::Image(b"fake-image-bytes".as_slice()));
+            let mut req = vision_parameters(
                 "request-1".to_string(),
                 "segment",
-                b"fake-image-bytes",
                 "segment selected objects",
                 "interactive",
             );
@@ -1568,21 +1431,21 @@ pub fn benchmark_write_request_for_use_case(
                 y: 0.5,
                 positive: true,
             }]);
-            write_request_line(&mut output, &req)?;
+            req
         }
         "vision.depth" => {
-            let req = vision_request(
+            media = Some(InputMedia::Image(b"fake-image-bytes".as_slice()));
+            vision_parameters(
                 "request-1".to_string(),
                 "depth",
-                b"fake-image-bytes",
                 "estimate depth",
                 "interactive",
-            );
-            write_request_line(&mut output, &req)?;
+            )
         }
         other => bail!("unsupported benchmark use-case: {other}"),
-    }
-    Ok(output.len())
+    };
+    let (frame, _files) = aileron_runtime_wire::prepare_call(serde_json::to_value(req)?, media)?;
+    Ok(serde_json::to_vec(&frame)?.len() + 1)
 }
 
 fn structured_response_result(resp: ContainerResponse, schema: &Value) -> Result<Option<String>> {
@@ -1613,19 +1476,17 @@ fn response_error(resp: &ContainerResponse) -> Option<(String, String)> {
     Some((error.clone(), reason))
 }
 
-#[derive(Deserialize)]
-struct VisionDetectResult {
-    detections: Vec<VisionDetection>,
-}
-
-#[derive(Deserialize)]
-struct VisionSegmentResult {
-    masks: Vec<VisionMask>,
-}
-
-#[derive(Deserialize)]
-struct VisionDepthResult {
-    depth: VisionDepthMap,
+fn decode_vision_result<T: serde::de::DeserializeOwned>(
+    mut event: Value,
+    field: &str,
+    schema: &Value,
+) -> Result<T> {
+    let result = event
+        .get_mut(field)
+        .with_context(|| format!("missing vision result: {field}"))?
+        .take();
+    validate_value(&result, &schema["properties"][field], field)?;
+    Ok(serde_json::from_value(result)?)
 }
 
 fn vision_detect_schema() -> Value {
@@ -3264,14 +3125,10 @@ pub(crate) struct ContainerRequest {
     pub(crate) reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) include_reasoning: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    audio: Option<String>,
     /// Present only for `transcribe` requests: "transcribe" (verbatim) or
     /// "translate" (translate speech to English).
     #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     points: Option<Vec<VisionPointPrompt>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3307,9 +3164,7 @@ impl ContainerRequest {
             input: None,
             max_tokens: None,
             temperature: None,
-            audio: None,
             task: None,
-            image: None,
             points: None,
             boxes: None,
             language_hint: None,
@@ -3349,6 +3204,14 @@ pub(crate) struct ResponseFormat {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum SynthesisAudio {
+    Inline(String),
+    #[serde(skip)]
+    Pcm(Vec<u8>),
+}
+
+#[derive(Deserialize)]
 struct ContainerResponse {
     id: String,
     /// Present in streaming token responses.
@@ -3361,8 +3224,7 @@ struct ContainerResponse {
     tool_calls: Option<Vec<ToolCall>>,
     /// Present in embedding responses.
     embedding: Option<Vec<f32>>,
-    /// Present in synthesis responses as base64 interleaved PCM.
-    audio: Option<String>,
+    audio: Option<SynthesisAudio>,
     sample_rate: Option<i64>,
     channels: Option<i64>,
     sample_format: Option<String>,
@@ -3380,6 +3242,13 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn readiness_ignores_progress_logs() {
+        assert!(!runtime_is_ready("[model] weights not ready yet"));
+        assert!(!runtime_is_ready("[] ready"));
+        assert!(runtime_is_ready("[adapter] ready model=test"));
+    }
 
     #[test]
     fn metric_depth_schema_accepts_values_above_one_and_requires_meter_unit() {
@@ -3441,6 +3310,29 @@ mod tests {
         assert_eq!(chunks[0].audio_base64, "AQACAAMABAA=");
         assert_eq!(chunks[1].audio_base64, "BQAGAA==");
         assert!(chunks.iter().all(|chunk| chunk.sample_rate == 24_000));
+    }
+
+    #[test]
+    fn synthesis_parser_delivers_the_final_pcm_chunk() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        container.socket = socket;
+        aileron_runtime_wire::reply_with_audio(&peer,
+            serde_json::json!({"id":"request-1","sample_rate":24000,"channels":1,"sample_format":"s16le","done":true}),
+            Some(&[1, 0, 2, 0])).unwrap();
+        drop(peer);
+        let mut chunks = Vec::new();
+        read_synthesis_stream_response(
+            &mut &container,
+            "request-1",
+            |chunk| {
+                chunks.push(chunk.audio_base64);
+                Ok(())
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(chunks, ["AQACAA=="]);
     }
 
     #[test]
@@ -4313,91 +4205,27 @@ mod tests {
     }
 
     #[hegel::test]
-    fn base64_encoding_uses_expected_length_alphabet_and_padding(tc: TestCase) {
+    fn vision_request_transfers_the_original_bytes(tc: TestCase) {
         let data = tc.draw(gs::binary().max_size(128));
-        let request = vision_request("test".into(), "describe", &data, "", "interactive");
-        let encoded = request.image.unwrap();
-
-        assert_eq!(STANDARD.decode(&encoded).unwrap(), data);
-        assert_eq!(encoded.len(), data.len().div_ceil(3) * 4);
-        assert!(
-            encoded
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '+' || ch == '/' || ch == '=')
-        );
-        match data.len() % 3 {
-            0 => assert!(!encoded.ends_with('=')),
-            1 => assert!(encoded.ends_with("==")),
-            2 => assert!(encoded.ends_with('=')),
-            _ => unreachable!(),
-        }
-    }
-
-    #[test]
-    fn small_request_is_one_pipe_write_and_failed_writes_are_not_retried() {
-        #[derive(Default)]
-        struct Pipe {
-            writes: usize,
-            flushes: usize,
-            fail: bool,
-            data: Vec<u8>,
-        }
-        impl Write for Pipe {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.writes += 1;
-                if self.fail {
-                    return Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
-                }
-                self.data.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                self.flushes += 1;
-                Ok(())
-            }
-        }
-        let mut request = ContainerRequest::new("test".into(), "generate");
-        request.prompt = Some("first\nsecond".into());
-        let mut pipe = Pipe::default();
-        write_request_line(&mut pipe, &request).unwrap();
-        assert_eq!(pipe.writes, 1);
-        assert_eq!(pipe.flushes, 1);
-        assert_eq!(pipe.data.iter().filter(|b| **b == b'\n').count(), 1);
-        assert_eq!(
-            serde_json::from_slice::<Value>(&pipe.data).unwrap()["prompt"],
-            "first\nsecond"
-        );
-        let mut broken = Pipe {
-            fail: true,
-            ..Default::default()
-        };
-        assert!(write_request_line(&mut broken, &request).is_err());
-        assert_eq!(broken.writes, 1);
-    }
-
-    #[test]
-    #[ignore = "benchmark media preparation on realistic payload sizes"]
-    fn benchmark_vision_request_preparation() {
-        for size in [1024 * 1024, 16 * 1024 * 1024] {
-            let image = vec![0x93; size];
-            for _ in 0..6 {
-                let start = std::time::Instant::now();
-                let request = vision_request("bench".into(), "describe", &image, "", "interactive");
-                std::hint::black_box(&request);
-                println!(
-                    "image_bytes={size} preparation_us={}",
-                    start.elapsed().as_micros()
-                );
-            }
-        }
+        let request = vision_parameters("test".into(), "describe", "", "interactive");
+        let (client, server) = UnixStream::pair().unwrap();
+        aileron_runtime_wire::call(
+            &client,
+            serde_json::to_value(request).unwrap(),
+            Some(InputMedia::Image(&data)),
+        )
+        .unwrap();
+        let (request, files) = aileron_runtime_wire::next_request(&server)
+            .unwrap()
+            .unwrap();
+        assert_eq!(files.read(&request["image"], 128).unwrap(), data);
     }
 
     #[test]
     fn vision_request_includes_nonempty_instructions_as_prompt() {
-        let request = vision_request(
+        let request = vision_parameters(
             "request-id".to_string(),
             "describe",
-            b"image bytes",
             "focus on text labels",
             "interactive",
         );
@@ -4405,18 +4233,11 @@ mod tests {
 
         assert_eq!(value["type"], "describe");
         assert_eq!(value["prompt"], "focus on text labels");
-        assert!(value.get("image").and_then(Value::as_str).is_some());
     }
 
     #[test]
     fn vision_request_omits_empty_instructions_prompt() {
-        let request = vision_request(
-            "request-id".to_string(),
-            "ocr",
-            b"image bytes",
-            "  ",
-            "interactive",
-        );
+        let request = vision_parameters("request-id".to_string(), "ocr", "  ", "interactive");
         let value = serde_json::to_value(request).expect("request should serialize");
 
         assert_eq!(value["type"], "ocr");
@@ -4545,23 +4366,23 @@ mod tests {
         image_ref: &str,
         artifact_path: &Path,
     ) -> Container {
+        let (socket, peer) = UnixStream::pair().unwrap();
         let child = std::process::Command::new("sleep")
             .arg("60")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(OwnedFd::from(peer)))
             .stdout(Stdio::piped())
             .spawn()
             .expect("spawn inert test process");
-        test_container_with_child(variant, image_ref, artifact_path, child)
+        test_container_with_child(variant, image_ref, artifact_path, child, socket)
     }
 
     fn test_container_with_child(
         variant: Variant,
         image_ref: &str,
         artifact_path: &Path,
-        mut child: Child,
+        child: Child,
+        socket: UnixStream,
     ) -> Container {
-        let stdin = child.stdin.take().expect("piped stdin");
-        let stdout = BufReader::new(child.stdout.take().expect("piped stdout"));
         Container {
             container_id: None,
             runtime_metadata: None,
@@ -4578,35 +4399,76 @@ mod tests {
                 container_id: None,
                 before_terminate: None,
             }),
-            stdin,
-            stdout,
+            socket,
             last_used: std::time::Instant::now(),
         }
+    }
+
+    #[test]
+    fn nonterminal_embedding_retires_the_runtime() {
+        let (socket, peer) = UnixStream::pair().unwrap();
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut container =
+            test_container_with_child(Variant::Cpu, "test:cpu", Path::new("/model"), child, socket);
+        let runtime = std::thread::spawn(move || {
+            let (request, _) = aileron_runtime_wire::next_request(&peer).unwrap().unwrap();
+            aileron_runtime_wire::reply(
+                &peer,
+                serde_json::json!({"id":request["id"], "embedding":[1.0]}),
+            )
+            .unwrap();
+        });
+        assert!(
+            container
+                .embed("text", "interactive")
+                .unwrap_err()
+                .to_string()
+                .contains("nonterminal")
+        );
+        runtime.join().unwrap();
+        let handle = ContainerHandle::new(container);
+        assert!(handle.is_terminating());
+        handle.process.wait_terminated_blocking();
     }
 
     #[test]
     fn shared_readers_retire_fatal_responses_before_child_exit() {
         for operation in ["describe", "ocr", "detect", "transcribe", "synthesize"] {
             for (code, fatal) in [("inference_failed", true), ("invalid_input", false)] {
+                let (socket, peer) = UnixStream::pair().unwrap();
                 let child = std::process::Command::new("python3")
                     .args([
                         "-u",
                         "-c",
                         r#"
-import json, sys
-for line in sys.stdin:
-    request = json.loads(line)
-    print(json.dumps({"id": request["id"], "error": sys.argv[1],
-                      "reason": "fixture", "done": True}), flush=True)
+import json, socket, sys
+s = socket.socket(fileno=0)
+while True:
+    data = b""
+    while not data.endswith(b"\0"):
+        part = s.recv(8192)
+        if not part: sys.exit()
+        data += part
+    request = json.loads(data[:-1])["parameters"]
+    event = {"id":request["id"], "error":sys.argv[1], "reason":"fixture", "done":True}
+    s.sendall(json.dumps({"error":"aileron.Runtime.Failed","parameters":event}).encode() + b"\0")
 "#,
                         code,
                     ])
-                    .stdin(Stdio::piped())
+                    .stdin(Stdio::from(OwnedFd::from(peer)))
                     .stdout(Stdio::piped())
                     .spawn()
                     .unwrap();
-                let mut container =
-                    test_container_with_child(Variant::Cpu, "test:cpu", Path::new("/model"), child);
+                let mut container = test_container_with_child(
+                    Variant::Cpu,
+                    "test:cpu",
+                    Path::new("/model"),
+                    child,
+                    socket,
+                );
                 let result = match operation {
                     "describe" => container.describe(Vec::new(), "").map(|_| ()),
                     "ocr" => container.ocr(Vec::new(), "").map(|_| ()),
@@ -5107,23 +4969,18 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn transcribe_request_matches_existing_container_shape() {
-        let mut output = Vec::new();
-
-        write_transcribe_request(
-            &mut output,
-            "request-1",
-            b"pcm",
-            Some("en"),
-            "translate",
-            "interactive",
+    fn transcribe_request_includes_language_and_task() {
+        let req = transcribe_parameters("request-1", Some("en"), "translate", "interactive");
+        let (frame, files) = aileron_runtime_wire::prepare_call(
+            serde_json::to_value(req).unwrap(),
+            Some(InputMedia::Audio(b"pcm")),
         )
-        .expect("request should serialize");
-        let value: Value = serde_json::from_slice(&output).expect("request should be JSON");
-
+        .unwrap();
+        let value = &frame["parameters"];
         assert_eq!(value["id"], "request-1");
-        assert_eq!(value["type"], "transcribe");
-        assert_eq!(value["audio"], "cGNt");
+        assert_eq!(frame["method"], "aileron.Runtime.Transcribe");
+        assert!(value.get("type").is_none());
+        assert_eq!(files.read(&value["audio"], 3).unwrap(), b"pcm");
         assert_eq!(value["task"], "translate");
         assert_eq!(value["language_hint"], "en");
     }
@@ -5417,11 +5274,9 @@ for line in sys.stdin:
         let mut limited = ContainerRequest::new("one-token".into(), "generate");
         limited.prompt = Some("Write a very long story about a journey.".into());
         limited.max_tokens = Some(1);
-        write_request_line(&mut container.stdin, &limited).unwrap();
+        container.call(&limited, None).unwrap();
         loop {
-            let mut line = String::new();
-            assert!(container.stdout.read_line(&mut line).unwrap() > 0);
-            let response: Value = serde_json::from_str(&line).unwrap();
+            let response = aileron_runtime_wire::next_event(&container.socket).unwrap();
             assert!(response.get("error").is_none(), "{response}");
             if response["done"] == true {
                 assert_eq!(response["finish_reason"], "length");
@@ -5638,8 +5493,45 @@ for line in sys.stdin:
             .expect("depth through container wrapper");
         assert!(!depth.values.is_empty());
 
-        // The stub blocks on stdin between requests, just like a warm runtime.
-        // Killing only its crun monitor leaves stdout open and fails this test.
+        // A consumer can stop accepting chunks before the runtime finishes.
+        // The next request must get a fresh stream from the pool.
+        let mut pool = ContainerPool::new();
+        pool.oci_store = oci_store.clone();
+        let acquire = |pool: &mut ContainerPool| {
+            pool.get_or_spawn(
+                "speech",
+                Variant::Cpu,
+                &image_ref,
+                &artifact_path,
+                &HashMap::new(),
+                |_| {},
+            )
+            .unwrap()
+        };
+        let speech = acquire(&mut pool);
+        let error = speech
+            .lock()
+            .unwrap()
+            .stream_synthesize("Hello from the stub.", "", "en", "interactive", |_| {
+                bail!("consumer closed")
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "consumer closed");
+        assert!(speech.is_terminating());
+        let replacement = acquire(&mut pool);
+        assert!(!Arc::ptr_eq(&speech.inner, &replacement.inner));
+        assert!(
+            !replacement
+                .lock()
+                .unwrap()
+                .embed("next request", "interactive")
+                .unwrap()
+                .is_empty()
+        );
+        replacement.terminate();
+        replacement.process.wait_terminated_blocking();
+
+        // Killing only the crun monitor leaves the payload's socket open.
         let container_id = container.container_id.clone().unwrap();
         let bundle_dir = container
             .process
@@ -5657,14 +5549,15 @@ for line in sys.stdin:
         let reader = handle.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let reader_thread = thread::spawn(move || {
-            let result = reader.lock().unwrap().stdout.read_line(&mut String::new());
+            let result = aileron_runtime_wire::read_frame(&reader.lock().unwrap().socket)
+                .map(|frame| usize::from(frame.is_some()));
             let _ = done_tx.send(result);
         });
         handle.terminate();
         assert_eq!(
             done_rx
                 .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("termination must close the container's stdout")
+                .expect("termination must close the runtime socket")
                 .unwrap(),
             0
         );

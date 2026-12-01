@@ -176,7 +176,7 @@ Aileron generates OCI bundles directly and starts them with `crun`.
 The generated bundles:
 
 - mount the selected model artifact directory at `/model` read-only
-- run the runtime entrypoint with stdin/stdout JSON protocol
+- run the runtime entrypoint with a connected Unix stream on fd 0 implementing the [runtime Varlink protocol](runtime-protocol.md)
 - do not expose a network service
 - configure PID, IPC, UTS, mount, network, and cgroup namespaces for `crun`
 - drop Linux capabilities

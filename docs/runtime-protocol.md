@@ -1,13 +1,21 @@
-# Runtime Stdio Protocol
+# Runtime Varlink Protocol
 
-Aileron runtimes are OCI containers that speak newline-delimited JSON over stdin and stdout. The daemon owns container lifecycle, model artifact mounting, permissions, and app-facing IPC. Runtime containers only implement inference for the mounted model.
+Aileron runtimes implement the private [aileron.Runtime Varlink interface](../crates/aileron-runtime-wire/aileron.Runtime.varlink). The daemon passes one connected `AF_UNIX/SOCK_STREAM` socket as file descriptor 0 through crun. Read requests and send replies on that same socket. There is no listener or socket path. Stderr is for logs and startup status.
 
-The daemon starts containers with stdin, stdout, and stderr attached. A runtime must write a line containing `ready` to stderr after it has loaded enough state to accept requests. Other stderr lines are treated as human-readable loading status.
+Once initialized, write `[runtime-name] ready` to stderr.
+
+The daemon and all shipped runtimes use the same Rust implementation in
+`aileron-runtime-wire`. The vision and VITS images include its CPython
+extension. To run their adapters or benchmark clients from a source checkout,
+add `$(sh runtimes/build-python-wire.sh)` to `PYTHONPATH`.
 
 ## Container Contract
 
-- Read exactly one JSON request per stdin line.
-- Write exactly one JSON response object per stdout line.
+- Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
+- Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data. Return errors using the `aileron.Runtime.Failed` error with the error fields in `parameters`.
+- Send media bytes using `SCM_RIGHTS` with the frame. Replace `audio` and `image` inputs, including multimodal parts, with `{"fd":0,"size":12345}` (zero-based fd index, exact byte length). Nonempty PCM replies also use this shape. A large structured-generation `result` can instead be carried in `result_fd` as a UTF-8 attachment; the decoded result retains its operation-specific schema.
+- A file must be sealed against writes, growth and shrinkage. Read from offset zero without changing the sender's offset. Limit each attachment to 64 MiB (256 KiB for synthesized PCM), total attachments to 512 MiB and 253 fds per frame, and the control frame to 128 MiB. Close received descriptors including on errors. No path supplied by a runtime is opened on the host.
+- Requests with more than 253 media parts may pack several parts into one sealed file. A reference with `offset` names the byte range `[offset, offset + size)` within that file. Validate the range before reading; references without `offset` must match the entire file.
 - Preserve the request `id` in every response.
 - Send `done: true` on the final response for every request.
 - Send errors as `{"id":"...","error":"code","reason":"human-readable detail","done":true}`.
@@ -23,14 +31,14 @@ Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference
 - `generation_pass` reports llama-server's prompt evaluation and token decoding times and token counts. `first_reasoning_ms`, `last_reasoning_ms`, and `first_content_ms` are offsets from the start of that server call. A tool request can have separate selection and answer passes. Missing fields mean the runtime didn't report the measurement or that kind of output wasn't produced.
 - `generation_finished` reports execution time. For streaming calls, `first_visible_ms` measures time until the daemon first sends answer text, requested reasoning text, a validated snapshot, or tool calls. For non-streaming calls, it measures time until the daemon sends the aggregate reply containing that output. It does not measure UI rendering. Timings contain no prompt, reply, or reasoning text.
 
-The daemon can include `prompt_cache_session` on a generation request. The llama-server adapter may reuse an already evaluated text prefix from the last successful generation in the same session. It uses the existing single model slot without a separate prompt archive. Applications still submit the full input each time. Missing session IDs, a switch of session, image inputs, and intervening embedding requests do not reuse the prefix. Older runtimes can ignore the field.
+The daemon can include `prompt_cache_session` on a generation request. The llama-server adapter may reuse an already evaluated text prefix from the last successful generation in the same session. It uses the existing single model slot without a separate prompt archive. Applications still submit the full input each time. Missing session IDs, a switch of session, image inputs, and intervening embedding requests do not reuse the prefix.
 
 ## Common Fields
 
-Every request contains:
+Every call includes an `id` in its parameters:
 
 ```json
-{"id":"request-id","type":"request_type"}
+{"method":"aileron.Runtime.Capabilities","parameters":{"id":"request-id"}}
 ```
 
 Every response contains:
@@ -47,21 +55,34 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "generate",
-  "system": "Stable system instructions",
-  "prompt": "User prompt",
-  "input": [
-    {
-      "role": "user",
-      "content": [
-        {"type": "input_text", "text": "Describe this image."},
-        {"type": "input_image", "image": "base64-encoded-png", "mime_type": "image/png"}
-      ]
-    }
-  ],
-  "max_tokens": 512,
-  "execution_mode": "interactive"
+  "method": "aileron.Runtime.Generate",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "system": "Stable system instructions",
+    "prompt": "User prompt",
+    "input": [
+      {
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Describe this image."
+          },
+          {
+            "type": "input_image",
+            "image": {
+              "fd": 0,
+              "size": 12345
+            },
+            "mime_type": "image/png"
+          }
+        ]
+      }
+    ],
+    "max_tokens": 512,
+    "execution_mode": "interactive"
+  }
 }
 ```
 
@@ -111,7 +132,7 @@ default false). Unsupported settings are rejected. Only answer content enters
 Discover verified model/template controls with a capabilities request:
 
 ```json
-{"id":"capabilities-id","type":"capabilities"}
+{"method":"aileron.Runtime.Capabilities","parameters":{"id":"capabilities-id"}}
 {"id":"capabilities-id","capabilities":{"thinking_modes":["auto","on","off"],"reasoning_efforts":[],"reasoning_output":true},"done":true}
 ```
 
@@ -144,7 +165,7 @@ initial generation request. Presence of `response_format` selects structured
 generation semantics. It must not generate tokens or mutate conversation state.
 
 ```json
-{"id":"measure-id","type":"measure_request","system":"Be concise","prompt":"Summarize this document","max_tokens":512}
+{"method":"aileron.Runtime.MeasureRequest","parameters":{"id":"measure-id","system":"Be concise","prompt":"Summarize this document","max_tokens":512}}
 {"id":"measure-id","measurement":{"input_tokens":24,"context_window_tokens":4096,"requested_output_tokens":512,"measurement_kind":"exact"},"done":true}
 ```
 
@@ -175,19 +196,26 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "generate_structured",
-  "system": "Stable system instructions",
-  "prompt": "Extract a contact record",
-  "max_tokens": 1024,
-  "execution_mode": "interactive",
-  "response_format": {
-    "type": "json_schema",
-    "schema": {
-      "type": "object",
-      "required": ["name"],
-      "properties": {
-        "name": {"type": "string"}
+  "method": "aileron.Runtime.GenerateStructured",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "system": "Stable system instructions",
+    "prompt": "Extract a contact record",
+    "max_tokens": 1024,
+    "execution_mode": "interactive",
+    "response_format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
       }
     }
   }
@@ -210,19 +238,26 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "generate_structured_stream",
-  "system": "Stable system instructions",
-  "prompt": "Extract a contact record",
-  "max_tokens": 1024,
-  "execution_mode": "interactive",
-  "response_format": {
-    "type": "json_schema",
-    "schema": {
-      "type": "object",
-      "required": ["name"],
-      "properties": {
-        "name": {"type": "string"}
+  "method": "aileron.Runtime.GenerateStructuredStream",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "system": "Stable system instructions",
+    "prompt": "Extract a contact record",
+    "max_tokens": 1024,
+    "execution_mode": "interactive",
+    "response_format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
       }
     }
   }
@@ -246,22 +281,32 @@ Initial guided request with tools:
 
 ```json
 {
-  "id": "request-id",
-  "type": "generate_structured",
-  "system": "Stable system instructions",
-  "prompt": "What is on my calendar?",
-  "max_tokens": 512,
-  "response_format": {
-    "type": "json_schema",
-    "schema": {"type":"object","properties":{"answer":{"type":"string"}}}
-  },
-  "tools": [
-    {
-      "name": "calendar_lookup",
-      "description": "Look up calendar events",
-      "schema_json": "{\"type\":\"object\",\"required\":[\"date\"],\"properties\":{\"date\":{\"type\":\"string\"}}}"
-    }
-  ]
+  "method": "aileron.Runtime.GenerateStructured",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "system": "Stable system instructions",
+    "prompt": "What is on my calendar?",
+    "max_tokens": 512,
+    "response_format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tools": [
+      {
+        "name": "calendar_lookup",
+        "description": "Look up calendar events",
+        "schema_json": "{\"type\":\"object\",\"required\":[\"date\"],\"properties\":{\"date\":{\"type\":\"string\"}}}"
+      }
+    ]
+  }
 }
 ```
 
@@ -277,17 +322,31 @@ Continuation request with app-provided results:
 
 ```json
 {
-  "id": "request-id",
-  "type": "generate_structured",
-  "prompt": "What is on my calendar? Use the tool result to answer.",
-  "max_tokens": 512,
-  "response_format": {
-    "type": "json_schema",
-    "schema": {"type":"object","properties":{"answer":{"type":"string"}}}
-  },
-  "tool_results": [
-    {"id":"call-1","content":"Team sync at 10:00","content_json":""}
-  ]
+  "method": "aileron.Runtime.GenerateStructured",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "prompt": "What is on my calendar? Use the tool result to answer.",
+    "max_tokens": 512,
+    "response_format": {
+      "type": "json_schema",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "tool_results": [
+      {
+        "id": "call-1",
+        "content": "Team sync at 10:00",
+        "content_json": ""
+      }
+    ]
+  }
 }
 ```
 
@@ -305,20 +364,22 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "embed",
-  "prompt": "text to embed",
-  "execution_mode": "interactive"
+  "method": "aileron.Runtime.Embed",
+  "parameters": {
+    "id": "request-id",
+    "prompt": "text to embed",
+    "execution_mode": "interactive"
+  }
 }
 ```
 
 Response (single event):
 
 ```json
-{"id":"request-id","embedding":[0.012,-0.044,0.031],"embedding_pipeline_id":"profile-id","done":true}
+{"id":"request-id","embedding":[0.012,-0.044,0.031],"done":true}
 ```
 
-`embedding` is a flat array of floats. `embedding_pipeline_id` is the compatibility boundary for vector search; apps that persist vectors should store it and only compare vectors whose pipeline ids match. The pipeline id is derived from the assigned profile's model, runtime, artifact, runtime image, and runtime option metadata.
+`embedding` is a flat array of floats. The daemon supplies `embedding_pipeline_id` to applications as the compatibility boundary for vector search; apps that persist vectors should store it and only compare vectors whose pipeline ids match. The pipeline id is derived from the assigned profile's model, runtime, artifact, runtime image, and runtime option metadata.
 
 ## Audio Transcription And Translation
 
@@ -326,16 +387,22 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "transcribe",
-  "audio": "base64-encoded-audio",
-  "task": "transcribe",
-  "language_hint": "en",
-  "execution_mode": "interactive"
+  "method": "aileron.Runtime.Transcribe",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "audio": {
+      "fd": 0,
+      "size": 64000
+    },
+    "task": "transcribe",
+    "language_hint": "en",
+    "execution_mode": "interactive"
+  }
 }
 ```
 
-Audio is raw PCM bytes encoded as base64. The current portal-facing API documents 16 kHz mono `f32le` input. `language_hint` is an optional source-language hint and is omitted when the caller leaves the hint unspecified. `task` is `transcribe` for a verbatim transcript in the source language (the default when omitted) or `translate` to translate the speech to English.
+The audio descriptor contains raw PCM bytes. The current portal-facing API documents 16 kHz mono `f32le` input. `language_hint` is an optional source-language hint and is omitted when the caller leaves the hint unspecified. `task` is `transcribe` for a verbatim transcript in the source language (the default when omitted) or `translate` to translate the speech to English.
 
 Response uses the same token stream shape as text generation. ASR runtimes may emit one `token` per recognized segment; the daemon forwards those tokens progressively through `StreamTranscribe` without changing this container protocol.
 
@@ -350,26 +417,29 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "synthesize",
-  "text": "Hello there,",
-  "voice_id": "",
-  "language_hint": "en",
-  "execution_mode": "interactive"
+  "method": "aileron.Runtime.Synthesize",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "text": "Hello there,",
+    "voice_id": "",
+    "language_hint": "en",
+    "execution_mode": "interactive"
+  }
 }
 ```
 
 `text` must be non-empty and is limited to 16 KiB of UTF-8. `voice_id` and `language_hint` may be empty to select the profile defaults. The initial protocol supports `interactive` and `background` execution modes.
 
-Response is base64-encoded interleaved PCM. The first non-empty event declares the format; later events may omit unchanged metadata. A successful request emits at least one non-empty chunk and a terminal `done=true` event.
+The response descriptor contains interleaved PCM. The first non-empty event declares the format; later events may omit unchanged metadata. A successful request emits at least one non-empty chunk. The last chunk may include `done=true`, or the runtime may send a separate empty terminal event.
 
 ```json
-{"id":"request-id","audio":"<base64 PCM>","sample_rate":24000,"channels":1,"sample_format":"s16le"}
-{"id":"request-id","audio":"<base64 PCM>"}
-{"id":"request-id","audio":"","done":true}
+{"id":"request-id","audio":{"fd":0,"size":2400},"sample_rate":24000,"channels":1,"sample_format":"s16le"}
+{"id":"request-id","audio":{"fd":0,"size":2400}}
+{"id":"request-id","done":true}
 ```
 
-The first version accepts `s16le`, one or two channels, sample rates from 8 kHz through 192 kHz, and at most 256 KiB of decoded PCM per event. Every chunk must end on a complete interleaved sample frame. Metadata changes, malformed base64, oversized chunks, empty successful output, and EOF before the terminal event are runtime failures and are not forwarded to applications.
+The first version accepts `s16le`, one or two channels, sample rates from 8 kHz through 192 kHz, and at most 256 KiB of PCM per event. Every chunk must end on a complete interleaved sample frame. Metadata changes, inline PCM, oversized chunks, empty successful output, and EOF before the terminal event are runtime failures and are not forwarded to applications.
 
 ## Image Description
 
@@ -377,10 +447,16 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "describe",
-  "image": "base64-encoded-png-or-jpeg",
-  "prompt": "optional per-image instructions"
+  "method": "aileron.Runtime.Describe",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "image": {
+      "fd": 0,
+      "size": 12345
+    },
+    "prompt": "optional per-image instructions"
+  }
 }
 ```
 
@@ -398,10 +474,16 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "ocr",
-  "image": "base64-encoded-png-or-jpeg",
-  "prompt": "optional per-image instructions"
+  "method": "aileron.Runtime.Ocr",
+  "more": true,
+  "parameters": {
+    "id": "request-id",
+    "image": {
+      "fd": 0,
+      "size": 12345
+    },
+    "prompt": "optional per-image instructions"
+  }
 }
 ```
 
@@ -419,22 +501,27 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "detect",
-  "image": "base64-encoded-png-or-jpeg",
-  "prompt": "optional per-image instructions"
+  "method": "aileron.Runtime.Detect",
+  "parameters": {
+    "id": "request-id",
+    "image": {
+      "fd": 0,
+      "size": 12345
+    },
+    "prompt": "optional per-image instructions"
+  }
 }
 ```
 
 `prompt` is omitted when the caller leaves per-image instructions empty.
 
-Response is a single line containing a JSON string of normalized object boxes:
+Response parameters contain normalized object boxes:
 
 ```json
-{"id":"request-id","result":"{\"detections\":[{\"label\":\"cat\",\"confidence\":0.9,\"x\":0.1,\"y\":0.1,\"width\":0.5,\"height\":0.6}]}","done":true}
+{"id":"request-id","done":true,"detections":[{"label":"cat","confidence":0.9,"x":0.1,"y":0.1,"width":0.5,"height":0.6}]}
 ```
 
-`result` is a string containing JSON. Coordinates are normalized to `0.0..1.0` relative to the image dimensions, where `x` and `y` are the top-left corner.
+Coordinates are normalized to `0.0..1.0` relative to the image dimensions, where `x` and `y` are the top-left corner.
 
 ## Image Segmentation
 
@@ -442,19 +529,37 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "segment",
-  "image": "base64-encoded-png-or-jpeg",
-  "prompt": "optional per-image instructions",
-  "points": [{"x": 0.5, "y": 0.5, "positive": true}],
-  "boxes": [{"x": 0.1, "y": 0.1, "width": 0.8, "height": 0.8}]
+  "method": "aileron.Runtime.Segment",
+  "parameters": {
+    "id": "request-id",
+    "image": {
+      "fd": 0,
+      "size": 12345
+    },
+    "prompt": "optional per-image instructions",
+    "points": [
+      {
+        "x": 0.5,
+        "y": 0.5,
+        "positive": true
+      }
+    ],
+    "boxes": [
+      {
+        "x": 0.1,
+        "y": 0.1,
+        "width": 0.8,
+        "height": 0.8
+      }
+    ]
+  }
 }
 ```
 
-Response is a single line containing a JSON string of promptable masks:
+Response parameters contain promptable masks. Each `mask` references a sealed attachment containing the cropped PNG:
 
 ```json
-{"id":"request-id","result":"{\"masks\":[{\"label\":\"cat\",\"confidence\":0.9,\"x\":0.1,\"y\":0.1,\"width\":0.5,\"height\":0.6,\"mask_base64\":\"/w==\",\"mask_width\":1,\"mask_height\":1}]}","done":true}
+{"id":"request-id","done":true,"masks":[{"label":"cat","confidence":0.9,"x":0.1,"y":0.1,"width":0.5,"height":0.6,"mask":{"fd":0,"size":68},"mask_width":1,"mask_height":1}]}
 ```
 
 ## Image Depth
@@ -463,17 +568,22 @@ Request:
 
 ```json
 {
-  "id": "request-id",
-  "type": "depth",
-  "image": "base64-encoded-png-or-jpeg",
-  "prompt": "optional per-image instructions"
+  "method": "aileron.Runtime.Depth",
+  "parameters": {
+    "id": "request-id",
+    "image": {
+      "fd": 0,
+      "size": 12345
+    },
+    "prompt": "optional per-image instructions"
+  }
 }
 ```
 
-Response is a single line containing a JSON string of row-major, nonnegative estimated distances. `unit` is currently always `"meter"`; `minimum` and `maximum` are the extrema of the emitted values, including after any runtime downsampling. Smaller values are nearer and larger values are farther.
+Response parameters contain row-major, nonnegative estimated distances. `unit` is currently always `"meter"`; `minimum` and `maximum` are the extrema of the emitted values, including after any runtime downsampling. Smaller values are nearer and larger values are farther.
 
 ```json
-{"id":"request-id","result":"{\"depth\":{\"width\":2,\"height\":2,\"values\":[0.5,1.5,3.0,7.0],\"unit\":\"meter\",\"minimum\":0.5,\"maximum\":7.0}}","done":true}
+{"id":"request-id","done":true,"depth":{"width":2,"height":2,"values":[0.5,1.5,3.0,7.0],"unit":"meter","minimum":0.5,"maximum":7.0}}
 ```
 
 ## Error Responses
@@ -489,7 +599,7 @@ Runtimes should use stable, machine-readable `error` codes and put details in `r
 }
 ```
 
-The daemon maps these runtime error codes to specific app-facing inference errors when possible: `context_window_exceeded`, `unsupported_language`, `safety_refusal`, `request_cancelled`, and `invalid_input`. Unknown runtime codes are surfaced as generic inference failures. A runtime should prefer a clear error over malformed JSON, closed stdout, or hanging forever.
+The daemon maps these runtime error codes to specific app-facing inference errors when possible: `context_window_exceeded`, `unsupported_language`, `safety_refusal`, `request_cancelled`, and `invalid_input`. Unknown runtime codes are surfaced as generic inference failures. A runtime should prefer a clear error over malformed JSON, a closed socket, or hanging forever.
 
 For `context_window_exceeded`, runtimes should include count-only context telemetry when available:
 

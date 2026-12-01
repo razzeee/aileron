@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-import base64
 import contextlib
 import json
 import os
+import socket
 import sys
 import time
 import traceback
@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import aileron_runtime_wire as wire
 import pycountry
 
 
@@ -153,7 +154,7 @@ def audio_events(request_id: str, pcm: bytes, sample_rate: int) -> list[dict[str
     for offset in range(0, len(pcm), bytes_per_chunk):
         event: dict[str, Any] = {
             "id": request_id,
-            "audio": base64.b64encode(pcm[offset : offset + bytes_per_chunk]).decode("ascii"),
+            "audio": pcm[offset : offset + bytes_per_chunk],
         }
         if not events:
             event.update(sample_rate=sample_rate, channels=1, sample_format="s16le")
@@ -190,12 +191,15 @@ def main() -> int:
         file=sys.stderr,
         flush=True,
     )
-    for line in sys.stdin:
-        if not line.strip():
-            continue
+    with socket.fromfd(0, socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        serve(channel, adapter)
+    return 0
+
+
+def serve(channel, adapter):
+    for request in wire.requests(channel):
         request_id = "unknown"
         try:
-            request = json.loads(line)
             if not isinstance(request, dict):
                 raise RuntimeErrorCode("invalid_input", "request must be a JSON object")
             request_id = str(request.get("id", "unknown"))
@@ -206,8 +210,7 @@ def main() -> int:
             traceback.print_exc(file=sys.stderr)
             responses = [error_response(request_id, RuntimeErrorCode("inference_failed", str(exc)))]
         for response in responses:
-            print(json.dumps(response, separators=(",", ":")), flush=True)
-    return 0
+            wire.reply(channel, response)
 
 
 if __name__ == "__main__":

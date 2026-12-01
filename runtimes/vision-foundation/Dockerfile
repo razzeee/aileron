@@ -13,8 +13,17 @@ RUN numpy_version=$(python -c 'from importlib.metadata import version; print(ver
     && pip check \
     && python -c 'from ultralytics import SAM, YOLO; from torchvision.ops import nms'
 
+FROM rust:1-bookworm AS wire-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY runtimes/build-python-wire.sh runtimes/
+RUN sh runtimes/build-python-wire.sh
+
 FROM ${PREPARED_BASE}
 WORKDIR /app
+COPY --from=wire-builder /src/target/python/_aileron_runtime_wire.abi3.so ./
+COPY runtimes/aileron_runtime_wire.py ./
 COPY runtimes/vision-foundation/vision_foundation ./vision_foundation
 COPY runtimes/vision-foundation/entrypoint.sh /entrypoint
 RUN chmod 0755 /entrypoint

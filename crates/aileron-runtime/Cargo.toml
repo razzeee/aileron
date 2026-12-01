@@ -14,6 +14,7 @@ whisper-rocm = ["whisper", "whisper-rs/hipblas"]
 whisper-vulkan = ["whisper", "whisper-rs/vulkan"]
 
 [dependencies]
+aileron-runtime-wire = { path = "../aileron-runtime-wire" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

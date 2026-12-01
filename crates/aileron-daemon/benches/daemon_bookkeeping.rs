@@ -2,9 +2,11 @@ use aileron_daemon::container::{InputMessage, InputPart};
 use aileron_daemon::manifests::{RuntimeManifestStore, parse_model_manifest_json};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 fn model_manifest_json() -> String {
     serde_json::json!({
@@ -120,17 +122,17 @@ fn response_fixture(use_case: &str) -> Vec<u8> {
         }),
         "vision.detect" => serde_json::json!({
             "id": "request-1",
-            "result": r#"{"detections":[{"label":"object","confidence":0.9,"x":0.1,"y":0.2,"width":0.3,"height":0.4}]}"#,
+            "detections":[{"label":"object","confidence":0.9,"x":0.1,"y":0.2,"width":0.3,"height":0.4}],
             "done": true,
         }),
         "vision.segment" => serde_json::json!({
             "id": "request-1",
-            "result": r#"{"masks":[{"label":"object","confidence":0.9,"x":0.1,"y":0.2,"width":0.3,"height":0.4,"mask_base64":"/w==","mask_width":1,"mask_height":1}]}"#,
+            "masks":[{"label":"object","confidence":0.9,"x":0.1,"y":0.2,"width":0.3,"height":0.4,"mask_base64":"/w==","mask_width":1,"mask_height":1}],
             "done": true,
         }),
         "vision.depth" => serde_json::json!({
             "id": "request-1",
-            "result": r#"{"depth":{"width":2,"height":2,"values":[0.5,1.5,3.0,7.0],"unit":"meter","minimum":0.5,"maximum":7.0}}"#,
+            "depth":{"width":2,"height":2,"values":[0.5,1.5,3.0,7.0],"unit":"meter","minimum":0.5,"maximum":7.0},
             "done": true,
         }),
         other => panic!("unsupported benchmark use-case: {other}"),
@@ -217,8 +219,7 @@ fn runtime_stub_binary() -> Option<PathBuf> {
 
 struct StubRuntimeProcess {
     child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    socket: UnixStream,
 }
 
 impl Drop for StubRuntimeProcess {
@@ -229,24 +230,39 @@ impl Drop for StubRuntimeProcess {
 }
 
 fn spawn_stub_runtime(binary: &Path) -> StubRuntimeProcess {
-    let mut child = Command::new(binary)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+    let (socket, peer) = UnixStream::pair().unwrap();
+    let child = Command::new(binary)
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::null())
         .spawn()
         .expect("spawn stub runtime");
-    let stdin = child.stdin.take().expect("stub stdin");
-    let stdout = BufReader::new(child.stdout.take().expect("stub stdout"));
-    let stderr = child.stderr.take().expect("stub stderr");
-    let mut stderr = BufReader::new(stderr);
-    let mut ready = String::new();
-    stderr.read_line(&mut ready).expect("read stub ready line");
-    assert!(ready.contains("ready"));
-    StubRuntimeProcess {
-        child,
-        stdin,
-        stdout,
-    }
+    let runtime = StubRuntimeProcess { child, socket };
+    runtime
+        .socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    check_stub_interface(&runtime.socket).unwrap_or_else(|error| {
+        panic!(
+            "Varlink discovery failed for {}: {error:#}; rebuild or replace the stub binary",
+            binary.display()
+        )
+    });
+    runtime
+}
+
+fn check_stub_interface(socket: &UnixStream) -> anyhow::Result<()> {
+    let call = serde_json::json!({"method":"org.varlink.service.GetInterfaceDescription",
+                                  "parameters":{"interface":"aileron.Runtime"}});
+    aileron_runtime_wire::write_frame(socket, &call, &Default::default())?;
+    let (reply, _) = aileron_runtime_wire::read_frame(socket)?
+        .ok_or_else(|| anyhow::anyhow!("stub closed its socket"))?;
+    anyhow::ensure!(
+        reply["parameters"]["description"]
+            .as_str()
+            .is_some_and(|idl| idl.contains("method Embed(")),
+        "stub does not advertise aileron.Runtime.Embed"
+    );
+    Ok(())
 }
 
 fn stub_request(use_case: &str, id: &str) -> serde_json::Value {
@@ -279,7 +295,7 @@ fn stub_request(use_case: &str, id: &str) -> serde_json::Value {
             "tools": [{
                 "name": "lookup",
                 "description": "Look up a fact",
-                "schema": {"type":"object"}
+                "schema_json": r#"{"type":"object"}"#
             }],
             "response_format": {
                 "type": "json_schema",
@@ -346,33 +362,24 @@ fn stub_request(use_case: &str, id: &str) -> serde_json::Value {
 
 fn stub_roundtrip(runtime: &mut StubRuntimeProcess, use_case: &str, id: &str) -> usize {
     let request = stub_request(use_case, id);
-    serde_json::to_writer(&mut runtime.stdin, &request).expect("write stub request");
-    runtime
-        .stdin
-        .write_all(b"\n")
-        .expect("write request newline");
-    runtime.stdin.flush().expect("flush stub request");
+    aileron_runtime_wire::call(&runtime.socket, request, None).expect("write stub request");
 
     let mut lines = 0;
-    let mut buf = String::new();
     loop {
-        buf.clear();
-        let n = runtime
-            .stdout
-            .read_line(&mut buf)
-            .expect("read stub response");
-        assert!(n > 0, "stub runtime stdout closed");
-        let response: serde_json::Value =
-            serde_json::from_str(buf.trim()).expect("stub response json");
+        let response = aileron_runtime_wire::next_event(&runtime.socket).expect("read stub event");
         if response.get("id").and_then(serde_json::Value::as_str) != Some(id) {
             continue;
         }
+        assert!(response.get("error").is_none(), "{response}");
         lines += 1;
         if response
             .get("done")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false)
         {
+            if use_case == "language.tool" {
+                assert_eq!(response["tool_calls"][0]["name"], "lookup");
+            }
             return lines;
         }
     }

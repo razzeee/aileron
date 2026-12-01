@@ -1,0 +1,179 @@
+interface aileron.Runtime
+
+# Index into the SCM_RIGHTS descriptors on this frame. Size and offset are bytes.
+type Attachment (fd: int, size: int, offset: ?int)
+type ContentPart (type: string, text: ?string, image: ?Attachment, audio: ?Attachment, mime_type: ?string)
+type Message (role: string, content: []ContentPart)
+type ResponseFormat (type: string, schema: object)
+type ToolDefinition (name: string, description: string, schema_json: string)
+type ToolCall (id: string, name: string, arguments_json: string, reasoning: ?string)
+type ToolResult (id: string, content: string, content_json: string)
+type Followup (prompt: string, input: ?[]Message)
+type ToolRound (calls: []ToolCall, results: []ToolResult, followup: ?Followup)
+type ToolContext (prompt: string, input: ?[]Message, rounds: []ToolRound)
+type ReasoningCapabilities (thinking_modes: []string, reasoning_efforts: []string, reasoning_output: bool)
+type Measurement (input_tokens: int, context_window_tokens: int, requested_output_tokens: int, measurement_kind: string)
+type EngineTiming (prompt_ms: ?float, decode_ms: ?float, prompt_evaluated_tokens: ?int, cached_tokens: ?int, decoded_tokens: ?int)
+type TimingPass (first_reasoning_ms: ?int, last_reasoning_ms: ?int, first_content_ms: ?int, engine: ?EngineTiming, elapsed_ms: int)
+type Point (x: float, y: float, positive: ?bool)
+type BoxPrompt (x: float, y: float, width: float, height: float)
+type Detection (label: string, confidence: float, x: float, y: float, width: float, height: float)
+type Mask (label: string, confidence: float, x: float, y: float, width: float, height: float, mask: Attachment, mask_width: int, mask_height: int)
+type DepthMap (width: int, height: int, values: []float, unit: string, minimum: float, maximum: float)
+
+method Capabilities(id: string) -> (id: string, capabilities: ReasoningCapabilities, done: bool)
+
+method MeasureRequest(
+  prompt_cache_session: ?string,
+  id: string,
+  system: ?string,
+  prompt: ?string,
+  input: ?[]Message,
+  max_tokens: ?int,
+  temperature: ?float,
+  execution_mode: ?string,
+  thinking: ?string,
+  reasoning_effort: ?string,
+  include_reasoning: ?bool,
+  response_format: ?ResponseFormat,
+  tools: ?[]ToolDefinition
+) -> (id: string, measurement: Measurement, done: bool)
+
+# Streaming call; set more to true.
+method Generate(
+  tools: ?[]ToolDefinition,
+  id: string,
+  system: ?string,
+  prompt: ?string,
+  input: ?[]Message,
+  max_tokens: ?int,
+  temperature: ?float,
+  execution_mode: ?string,
+  thinking: ?string,
+  reasoning_effort: ?string,
+  include_reasoning: ?bool,
+  prompt_cache_session: ?string
+) -> (
+  id: string,
+  token: ?string,
+  done: ?bool,
+  reasoning: ?string,
+  tool_calls: ?[]ToolCall,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+# Streaming call; set more to true.
+method GenerateStructured(
+  id: string,
+  system: ?string,
+  prompt: ?string,
+  input: ?[]Message,
+  max_tokens: ?int,
+  temperature: ?float,
+  execution_mode: ?string,
+  thinking: ?string,
+  reasoning_effort: ?string,
+  include_reasoning: ?bool,
+  prompt_cache_session: ?string,
+  response_format: ResponseFormat,
+  tools: ?[]ToolDefinition,
+  tool_results: ?[]ToolResult,
+  tool_context: ?ToolContext
+) -> (
+  id: string,
+  reasoning: ?string,
+  result: ?string,
+  result_fd: ?Attachment,
+  tool_calls: ?[]ToolCall,
+  done: ?bool,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+# Streaming call; set more to true.
+method GenerateStructuredStream(
+  id: string,
+  system: ?string,
+  prompt: ?string,
+  input: ?[]Message,
+  max_tokens: ?int,
+  temperature: ?float,
+  execution_mode: ?string,
+  thinking: ?string,
+  reasoning_effort: ?string,
+  include_reasoning: ?bool,
+  prompt_cache_session: ?string,
+  response_format: ResponseFormat,
+  tools: ?[]ToolDefinition,
+  tool_results: ?[]ToolResult,
+  tool_context: ?ToolContext
+) -> (
+  id: string,
+  reasoning: ?string,
+  snapshot: ?string,
+  tool_calls: ?[]ToolCall,
+  done: ?bool,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+method Embed(id: string, prompt: string, execution_mode: ?string) -> (id: string, embedding: []float, done: bool)
+
+# Streaming call; set more to true.
+method Transcribe(id: string, audio: Attachment, task: ?string, language_hint: ?string, execution_mode: ?string) -> (id: string, token: ?string, done: ?bool)
+
+# Streaming call; set more to true.
+method Synthesize(id: string, text: string, voice_id: ?string, language_hint: ?string, execution_mode: ?string) -> (
+  id: string,
+  audio: ?Attachment,
+  sample_rate: ?int,
+  channels: ?int,
+  sample_format: ?string,
+  done: ?bool
+)
+
+# Streaming call; set more to true.
+method Describe(id: string, image: Attachment, prompt: ?string, execution_mode: ?string, max_tokens: ?int) -> (
+  id: string,
+  token: ?string,
+  done: ?bool,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+# Streaming call; set more to true.
+method Ocr(id: string, image: Attachment, prompt: ?string, execution_mode: ?string, max_tokens: ?int) -> (
+  id: string,
+  token: ?string,
+  done: ?bool,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+method Detect(id: string, image: Attachment, prompt: ?string, execution_mode: ?string, max_tokens: ?int) -> (
+  id: string,
+  detections: []Detection,
+  done: bool,
+  finish_reason: ?string,
+  usage: ?object,
+  timing_passes: ?[]TimingPass
+)
+
+method Segment(
+  id: string,
+  image: Attachment,
+  prompt: ?string,
+  execution_mode: ?string,
+  points: ?[]Point,
+  boxes: ?[]BoxPrompt
+) -> (id: string, masks: []Mask, done: bool)
+
+method Depth(id: string, image: Attachment, prompt: ?string, execution_mode: ?string) -> (id: string, depth: DepthMap, done: bool)
+
+error Failed(id: string, error: string, reason: ?string, done: bool, prompt_tokens: ?int, max_tokens: ?int, context_tokens: ?int, operation: ?string)
