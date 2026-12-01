@@ -1,4 +1,3 @@
-/// OCI runtimes page — list and clean up Aileron-owned OCI runtime images.
 use std::collections::HashMap;
 
 use aileron_varlink::aileron_Models::{InstallStatus, OciRuntimeImage};

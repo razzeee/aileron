@@ -109,7 +109,6 @@ def main():
                     with benchmark_session(args) as fresh:
                         runs.append(timed_generation(args.socket, fresh["session_id"], prompt, options))
         finally:
-            # A failed repetition must not discard earlier measurements.
             print(json.dumps(report, indent=2))
 
 

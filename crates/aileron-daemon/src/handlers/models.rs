@@ -1,4 +1,3 @@
-/// Varlink handler for `aileron.Models`.
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -38,7 +37,6 @@ mod blob_cache;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
 
-// Do not acquire new image references between a removal's usage check and deletion.
 static RUNTIME_REMOVAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn io_err(_msg: impl std::fmt::Display) -> varlink::Error {
@@ -2451,7 +2449,6 @@ async fn set_install_bytes(
     if install.bytes_pulled == bytes {
         return Ok(());
     }
-    // A reused prefix or a restart is not a network transfer rate sample.
     install.bytes_pulled = bytes;
     install.samples.clear();
     install.samples.push_back(InstallSample {
@@ -2638,7 +2635,6 @@ fn finish_runtime_pull_cleanup(
     mut result: anyhow::Result<()>,
     paths: &[&Path],
 ) -> anyhow::Result<()> {
-    // Try every staging directory, even if the pull or an earlier cleanup failed.
     for path in paths {
         if let Err(error) = remove_runtime_tree(path) {
             let message = format!(
@@ -2774,8 +2770,6 @@ fn copy_image_to_oci_layout(
         .write(true)
         .open(oci_layout.join("copy.lock"))?;
     lease.lock_shared()?;
-    // Keep this private layout alive if Skopeo outlives the daemon. Other images
-    // can be recovered and served without waiting for its registry connection.
     let mut child = std::process::Command::new("skopeo")
         .stdin(Stdio::from(lease))
         .args([
@@ -2975,8 +2969,6 @@ fn sample_runtime_blob_bytes(layout: &Path, manifest: Option<&OciManifest>) -> a
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error.into()),
     }
-    // The destination manifest also identifies transformed blobs, without counting
-    // the manifest or index themselves as transfer payload.
     let destination = read_selected_manifest(layout).ok();
     for manifest in manifest.into_iter().chain(destination.as_ref()) {
         for descriptor in manifest.blobs() {
@@ -3254,7 +3246,6 @@ fn artifact_install_lock(target_dir: &Path) -> anyhow::Result<Arc<tokio::sync::M
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
-    // Identify the directory entry being replaced, not a profile or a stripped model name.
     let key = parent.canonicalize()?.join(
         target_dir
             .file_name()
@@ -3289,7 +3280,6 @@ impl ArtifactStagingDir {
 
 impl Drop for ArtifactStagingDir {
     fn drop(&mut self) {
-        // Only remove the directory this install created, including on future cancellation.
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
@@ -3411,7 +3401,6 @@ async fn install_model_files(
     tokio::pin!(acquire);
     let _guard = loop {
         ensure_install_not_cancelled(state, profile_id).await?;
-        // Keep our queue position while polling the CancelInstall flag.
         tokio::select! {
             guard = &mut acquire => break guard,
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -3574,8 +3563,6 @@ async fn download_artifacts_to_temp(
     partials: &[WeightPartial<'_>],
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder().build()?;
-    // Claim the entire manifest's saved files under the target lock. Cancellation
-    // then drops them with staging, even if it interrupts the first artifact.
     for weight in partials {
         let artifact = weight.artifact;
         let partial = &weight.path;
@@ -3634,7 +3621,6 @@ struct IncompleteWeight {
     received: u64,
 }
 
-// An open-ended request must cover the entire remaining suffix.
 fn resumed_weight_size(response: &reqwest::Response, offset: u64, size: u64) -> Option<u64> {
     use reqwest::header::CONTENT_RANGE;
     let mut headers = response.headers().get_all(CONTENT_RANGE).iter();
@@ -3859,7 +3845,6 @@ mod tests {
             failed_path = failed.0.clone();
             assert_ne!(failed.0, survivor.0);
             std::fs::write(failed.0.join("partial"), b"partial").unwrap();
-            // A nonempty target rejects publication; dropping still cleans the staging dir.
             assert!(std::fs::rename(&failed.0, &target).is_err());
         }
         assert!(!failed_path.exists());
@@ -4121,7 +4106,6 @@ mod tests {
             .remove(0)
             .path;
         std::fs::write(&other, b"old").unwrap();
-        // The first file already has an interrupted prefix from an earlier install.
         let artifacts = [model, projector];
         let paths = prepare_weight_partials(&target, &artifacts).unwrap();
         std::fs::write(&paths[0].path, b"abc").unwrap();
@@ -5815,7 +5799,6 @@ mod tests {
         std::fs::write(old.join("entrypoint"), "old").unwrap();
         std::fs::write(new.join("entrypoint"), "new").unwrap();
         let result = replace_runtime_rootfs(store.path(), "runtime", &new, || {
-            // Emulate a cleanup failure after the image and metadata are committed.
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
             Ok(())
         });
@@ -5880,7 +5863,6 @@ mod tests {
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .collect();
-        // Allow fixture cleanup even when the regression leaves a read-only image.
         for path in &leftovers {
             std::fs::set_permissions(path.join("usr/bin"), std::fs::Permissions::from_mode(0o755))
                 .unwrap();

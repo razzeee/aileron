@@ -1,4 +1,3 @@
-//! Read only model identity metadata, without loading tensor data or a second engine.
 use anyhow::{Result, ensure};
 use std::{
     fs::File,

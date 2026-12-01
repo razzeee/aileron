@@ -1,4 +1,5 @@
 //! Private daemon/runtime Varlink interface on a connected Unix stream.
+
 #[cfg(feature = "python")]
 mod python;
 
@@ -261,7 +262,6 @@ const fn method<T: serde::de::DeserializeOwned>(
     }
 }
 
-// Model adapters use local operation names. The socket carries only IDL methods.
 const METHODS: &[Method] = &[
     method::<idl::Capabilities_Args>("capabilities", "aileron.Runtime.Capabilities", false),
     method::<idl::MeasureRequest_Args>("measure_request", "aileron.Runtime.MeasureRequest", false),
@@ -303,7 +303,6 @@ fn call_frame(mut request: Value) -> Result<Value> {
     Ok(frame)
 }
 
-// More than SCM_MAX_FD references can share bounded, sealed backing files.
 fn attach_bytes(
     files: &mut Attachments,
     packed: Option<&mut Vec<u8>>,

@@ -10,9 +10,6 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  # ── Core crates (no GTK) ────────────────────────────────────────────────────
-  # Runs on a plain ubuntu runner; builds and tests everything except the two
-  # GTK binaries.  This is the fast path that catches most regressions.
   core:
     name: Core — check / test / clippy / fmt
     runs-on: ubuntu-24.04
@@ -95,7 +92,6 @@ jobs:
           python3 -m pip install --user numpy==2.3.1 pillow==11.3.0
           PYTHONPATH=target/python:runtimes/vision-foundation python3 -m unittest discover -s runtimes/vision-foundation/tests
 
-  # ── GTK crates ──────────────────────────────────────────────────────────────
   # Runs inside Fedora because Ubuntu 24.04 only ships libadwaita 1.5, while the
   # UI uses newer libadwaita APIs. Current unit tests do not need a display.
   gtk:
@@ -245,7 +241,6 @@ jobs:
           cache-to: type=gha,mode=max,scope=aileron-llama-server-ci-${{ matrix.variant }}
 
       - name: Check packaged server without network or writable rootfs
-        # CUDA/ROCm inference checks need a host with the corresponding drivers.
         if: matrix.variant == 'cpu' || matrix.variant == 'vulkan'
         run: >
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop=ALL
@@ -260,9 +255,6 @@ jobs:
           test ! -e /usr/local/bin/aileron-runtime-llm-llama-cpp;
           test ! -e /usr/local/bin/aileron-runtime-vision-llama-cpp'
 
-  # ── Stub container image ────────────────────────────────────────────────────
-  # Verifies the stub Dockerfile builds successfully, then smoke-tests the
-  # daemon container wrapper and the protocol through its inherited Unix socket.
   stub-image:
     name: Stub container — build + protocol smoke test
     runs-on: ubuntu-24.04

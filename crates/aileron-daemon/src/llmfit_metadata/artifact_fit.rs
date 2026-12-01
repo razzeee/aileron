@@ -184,7 +184,6 @@ impl ArtifactFit {
             }
             Variant::Cpu => false,
         };
-        // Per-card probes do not identify the device selected by these overrides.
         let gpu = Self::gpu(system, variant).filter(|_| !device_filter);
         let gpu_pool = gpu.and_then(|g| {
             let total = g.vram_gb?;
@@ -194,7 +193,6 @@ impl ArtifactFit {
                 Self::free_on_one_card(g)?.min(total)
             })
         });
-        // Every accelerator backend requests full offload on its first attempt.
         let layers = layers.unwrap_or(-1);
         if variant != Variant::Cpu && layers != 0 && gpu_pool.is_none() {
             return None;

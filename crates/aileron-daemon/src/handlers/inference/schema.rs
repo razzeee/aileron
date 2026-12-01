@@ -1,4 +1,3 @@
-//! The public structured-output subset is deliberately smaller than JSON Schema.
 use super::*;
 
 pub(super) fn response_schema(

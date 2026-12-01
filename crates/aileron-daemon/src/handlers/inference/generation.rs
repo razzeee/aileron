@@ -308,7 +308,6 @@ async fn generate(
                     .collect(),
             );
             if measure {
-                // Do not start/replace a tool conversation or retain any input.
                 let mut measurement = None;
                 container
                     .stream_generation(&runtime, |value| {

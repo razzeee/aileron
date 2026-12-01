@@ -1,4 +1,3 @@
-/// Varlink handler for `aileron.Sessions`.
 use crate::observability;
 use crate::request_execution;
 use crate::state::SharedState;

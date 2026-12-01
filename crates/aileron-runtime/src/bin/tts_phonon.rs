@@ -101,7 +101,6 @@ fn stream_audio(
     );
     let mut sent_audio = false;
     for samples in stream {
-        // The protocol limits decoded chunks to 256 KiB of whole PCM frames.
         for frames in samples?.chunks(128 * 1024) {
             let mut pcm = Vec::with_capacity(2 * frames.len());
             ensure!(

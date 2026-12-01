@@ -215,7 +215,6 @@ class Session:
             events.append(event)
             if event.get("done"):
                 usage = event.get("usage", {})
-                # Chunk counts are not token counts. Missing native usage stays missing.
                 tokens = usage.get("completion_tokens")
                 elapsed = received - started
                 return {"seconds": elapsed, "first_answer_seconds": first_answer,
@@ -328,7 +327,6 @@ def run_image(image, model, workloads, backend, repetitions, context, threads, v
     name = "aileron-compare-" + uuid.uuid4().hex
     command = ["podman", "run", "--rm", "-i", "--name", name, "--network", "none",
                "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
-               # Match Aileron's crun configuration without relabeling user model files.
                "--security-opt=label=disable",
                "--pids-limit=256", f"--memory={memory}", "--tmpfs", "/tmp:rw,nosuid,nodev,noexec,size=256m",
                "--mount", f"type=bind,source={model},destination=/model,ro=true",

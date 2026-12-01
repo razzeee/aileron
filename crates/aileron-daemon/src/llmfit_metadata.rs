@@ -1,5 +1,3 @@
-//! Combine llmfit model metadata with Aileron's selected downloads and runtime budgets.
-
 use std::collections::HashMap;
 use std::sync::OnceLock;
 

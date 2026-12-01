@@ -1,4 +1,5 @@
 //! Session-owned tool history. Runtime reuse never owns conversation identity.
+
 use crate::container::{InputMessage, ToolCall, ToolResult};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};

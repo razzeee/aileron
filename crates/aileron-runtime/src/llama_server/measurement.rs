@@ -1,4 +1,3 @@
-//! Count the initial chat request without generating a completion.
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
@@ -13,7 +12,6 @@ pub(super) fn measure(transport: &Transport, mut body: Value, props: &Value) -> 
         .as_array()
         .is_some_and(|tools| !tools.is_empty())
     {
-        // Only the first pass is knowable before generation.
         super::tools::prepare_tool_selection(&mut body);
     }
     let response = transport.post_json("/v1/chat/completions/input_tokens", &body)?;

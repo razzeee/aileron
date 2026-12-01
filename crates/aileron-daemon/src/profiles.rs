@@ -1,4 +1,3 @@
-/// Installed model profile storage.
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -186,7 +185,6 @@ impl Profile {
     }
 
     fn apply_catalog_speech_capability(&mut self, manifest: &crate::manifests::ModelManifest) {
-        // Apply catalog corrections to older installs of the same runtime and artifacts.
         let matching_runtime = self.runtime_id == manifest.runtime_id
             || (self.runtime_id == crate::manifests::COMBINED_RUNTIME_ID
                 && manifest.runtime_id == crate::manifests::WHISPER_RUNTIME_ID);

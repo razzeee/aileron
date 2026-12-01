@@ -12,7 +12,6 @@ def main():
     source = Path(__file__).resolve().parents[2] / "xdg-desktop-portal"
     build = Path(sys.argv[1]).resolve()
     env = os.environ.copy()
-    # The fixtures exercise the default (disabled) state as well as explicit opt-ins.
     env.pop("XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL", None)
     env.update(
         LD_LIBRARY_PATH=str(build.parent / "deps/lib"),
@@ -49,7 +48,6 @@ def main():
         try:
             return process.wait(timeout=240)
         finally:
-            # Also reap fixture processes if pytest crashes or exceeds its deadline.
             try:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:

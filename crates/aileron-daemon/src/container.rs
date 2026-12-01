@@ -1,4 +1,3 @@
-//! Runtime lifecycle and the private `aileron.Runtime` Varlink client.
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -102,8 +101,6 @@ struct RuntimeProcessHandle {
     finished: tokio::sync::watch::Sender<bool>,
 }
 
-// Drop and synchronous lifecycle callers cannot await backpressure. Queue at most
-// one job per process, on a fixed number of workers independent of Tokio's lifetime.
 static CLEANUP_QUEUE: std::sync::LazyLock<std::sync::mpsc::Sender<Arc<RuntimeProcessHandle>>> =
     std::sync::LazyLock::new(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Arc<RuntimeProcessHandle>>();
@@ -121,8 +118,6 @@ static CLEANUP_QUEUE: std::sync::LazyLock<std::sync::mpsc::Sender<Arc<RuntimePro
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .take();
-                        // RuntimeProcess::drop kills the payload and reaps the monitor.
-                        // No process or pool mutex is held during cleanup.
                         drop(process);
                         handle.finished.send_replace(true);
                     }
@@ -155,7 +150,6 @@ impl RuntimeProcessHandle {
         let _ = finished.wait_for(|finished| *finished).await;
     }
 
-    // Only startup workers use this, before trying a replacement/fallback runtime.
     fn wait_terminated_blocking(&self) {
         while !*self.finished.borrow() {
             thread::sleep(std::time::Duration::from_millis(10));
@@ -165,9 +159,7 @@ impl RuntimeProcessHandle {
 
 struct RuntimeProcess {
     child: Child,
-    // Keep the bundle until the cleanup worker has reaped the OCI payload.
     _bundle: Option<PreparedBundle>,
-    // None for direct subprocess tests, or after OCI cleanup has completed.
     container_id: Option<String>,
     #[cfg(test)]
     before_terminate: Option<Box<dyn FnOnce() + Send>>,
@@ -242,8 +234,6 @@ impl RuntimeSpawnAttempt {
         if self.runtime_options == *running {
             return true;
         }
-        // Free memory changes after startup. Reuse an automatically sized context
-        // while the profile epoch and every explicitly requested option still match.
         self.automatic_context
             && self
                 .runtime_options
@@ -522,8 +512,6 @@ impl Container {
             last_used: std::time::Instant::now(),
         };
 
-        // Read stderr lines in a background thread, forwarding them to
-        // `on_status` and watching for the "ready" sentinel.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let metadata = Arc::new(Mutex::new(None));
         let status_metadata = metadata.clone();
@@ -571,7 +559,6 @@ impl Container {
                     }
                 }
             }
-            // If stderr closed without a ready line, signal an error.
             if !signalled {
                 let detail = recent.into_iter().collect::<Vec<_>>().join(" | ");
                 let reason = if detail.is_empty() {
@@ -1041,8 +1028,6 @@ fn check_response_error(
         if error == "inference_failed"
             && let Some(process) = process
         {
-            // Mark the handle unusable before returning, even while the child
-            // is still alive and asynchronous cleanup has not finished.
             process.terminate();
         }
         bail!("container returned error {error}: {reason}");
@@ -1060,7 +1045,6 @@ impl EventReader for &Container {
     }
 }
 
-// Parser fixtures may contain events from several requests.
 impl<T> EventReader for BufReader<std::io::Cursor<T>>
 where
     std::io::Cursor<T>: std::io::Read,
@@ -1616,8 +1600,6 @@ struct PreparedBundle {
 
 impl Drop for PreparedBundle {
     fn drop(&mut self) {
-        // This directory belongs to this launch only. The model and image
-        // stores are separate and remain reusable after the runtime exits.
         if let Err(error) = fs::remove_dir_all(&self.bundle_dir)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -1659,9 +1641,6 @@ fn image_identity(rootfs: &Path, image_ref: &str) -> String {
     {
         return digest.to_owned();
     }
-    // Only the external installation record binds a digest to this rootfs.
-    // A pinned reference or payload-supplied metadata is not evidence of what
-    // was installed. Unverified exports cannot promise reuse across launches.
     format!("unverified:{}", Uuid::new_v4())
 }
 
@@ -2281,36 +2260,24 @@ fn image_ref_uses_tag(image_ref: &str, tag: &str) -> bool {
         .is_some_and(|(_, image_tag)| image_tag == tag)
 }
 
-// ── Schema validation ─────────────────────────────────────────────────────────
-
-/// Validate `json_str` against a JSON Schema `schema`.
-///
-/// This is a structural validator covering the subset of JSON Schema most
-/// useful for structured output: type, required, properties, items,
-/// minLength/maxLength, minimum/maximum, enum.  It does not implement the full
-/// JSON Schema specification.
 pub(crate) fn validate_json_schema(json_str: &str, schema: &Value) -> Result<()> {
     let value: Value = serde_json::from_str(json_str).context("model output is not valid JSON")?;
     validate_value(&value, schema, "$")
 }
 
 fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
-    // $ref, allOf, anyOf, oneOf are not supported — reject them explicitly so
-    // callers know they're outside this validator's scope.
     if schema.get("$ref").is_some() {
         bail!("{path}: $ref is not supported in structured output schemas");
     }
 
     let schema_type = schema.get("type").and_then(|v| v.as_str());
 
-    // type check
     match schema_type {
         Some("object") => {
             let obj = value.as_object().with_context(|| {
                 format!("{path}: expected object, got {}", value_type_name(value))
             })?;
 
-            // required fields
             if let Some(required) = schema.get("required").and_then(|v| v.as_array()) {
                 for req in required {
                     let key = req.as_str().unwrap_or("");
@@ -2320,7 +2287,6 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
                 }
             }
 
-            // property schemas
             if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
                 for (key, prop_schema) in props {
                     if let Some(field_val) = obj.get(key) {
@@ -2329,7 +2295,6 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
                 }
             }
 
-            // additionalProperties: false
             if schema.get("additionalProperties").and_then(|v| v.as_bool()) == Some(false)
                 && let Some(props) = schema.get("properties").and_then(|v| v.as_object())
             {
@@ -2407,7 +2372,6 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
         }
         Some(other) => bail!("{path}: unsupported schema type '{other}'"),
         None => {
-            // No type constraint — just check enum if present.
             check_enum(value, schema, path)?;
         }
     }
@@ -2435,9 +2399,6 @@ fn value_type_name(v: &Value) -> &'static str {
     }
 }
 
-// ── Pool ──────────────────────────────────────────────────────────────────────
-
-/// Pool handle for a running container.
 #[derive(Clone)]
 pub struct ContainerHandle {
     loaded_fit: Option<LoadedFit>,
@@ -2501,12 +2462,10 @@ impl ContainerHandle {
         self.published.load(Ordering::SeqCst)
     }
 
-    /// Mark unusable immediately and queue payload termination and reaping once.
     pub(crate) fn terminate(&self) {
         self.process.terminate();
     }
 
-    /// Wait for queued cleanup without holding pool or request-state locks.
     pub(crate) async fn wait_terminated(&self) {
         self.process.wait_terminated().await;
     }
@@ -2709,7 +2668,6 @@ impl ContainerPool {
         }
     }
 
-    /// Reserve a cold start under the pool lock; run the returned plan without that lock.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_startup(
         &mut self,
@@ -2773,10 +2731,12 @@ impl ContainerPool {
         } else {
             None
         };
-        let cancelled = Arc::new(AtomicBool::new(false));
+        let reservation_cancelled = Arc::new(AtomicBool::new(false));
         self.startups.retain(|_, entry| entry.strong_count() > 0);
-        self.startups
-            .insert(profile_id.to_string(), Arc::downgrade(&cancelled));
+        self.startups.insert(
+            profile_id.to_string(),
+            Arc::downgrade(&reservation_cancelled),
+        );
         Ok(PreparedStartup::Cold(Box::new(ContainerStartup {
             profile_id: profile_id.to_string(),
             profile_epoch,
@@ -2787,19 +2747,17 @@ impl ContainerPool {
             memory_limit: self.memory_limit.clone(),
             oci_store: self.oci_store.clone(),
             system_oci_store: self.system_oci_store.clone(),
-            cancelled,
+            reservation_cancelled,
             previous,
         })))
     }
 
-    /// Insert only after the caller revalidates its session and profile epoch.
-    /// The handle remains pending until request activation calls `publish`.
     pub(crate) fn publish_startup(
         &mut self,
         plan: &ContainerStartup,
         handle: &ContainerHandle,
     ) -> Result<()> {
-        if plan.cancelled.load(Ordering::SeqCst) {
+        if plan.reservation_cancelled.load(Ordering::SeqCst) {
             bail!("container startup cancelled; retry request");
         }
         self.containers
@@ -2841,8 +2799,7 @@ pub(crate) struct ContainerStartup {
     memory_limit: String,
     oci_store: PathBuf,
     system_oci_store: PathBuf,
-    // The pool holds only a Weak reference, so dropping the plan releases the reservation.
-    cancelled: Arc<AtomicBool>,
+    reservation_cancelled: Arc<AtomicBool>,
     previous: Option<ContainerHandle>,
 }
 
@@ -2855,7 +2812,7 @@ impl ContainerStartup {
     ) -> Result<ContainerHandle> {
         let mut should_continue = || {
             should_continue()?;
-            if self.cancelled.load(Ordering::SeqCst) {
+            if self.reservation_cancelled.load(Ordering::SeqCst) {
                 return Err("container startup cancelled; retry request".to_string());
             }
             if std::time::Instant::now() >= deadline {
@@ -3097,8 +3054,6 @@ fn describe_spawn_attempt(attempt: &RuntimeSpawnAttempt) -> String {
     }
 }
 
-// ── Internal protocol types ───────────────────────────────────────────────────
-
 #[derive(Serialize)]
 pub(crate) struct ContainerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3125,8 +3080,6 @@ pub(crate) struct ContainerRequest {
     pub(crate) reasoning_effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) include_reasoning: Option<bool>,
-    /// Present only for `transcribe` requests: "transcribe" (verbatim) or
-    /// "translate" (translate speech to English).
     #[serde(skip_serializing_if = "Option::is_none")]
     task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3139,7 +3092,6 @@ pub(crate) struct ContainerRequest {
     voice_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) execution_mode: Option<String>,
-    /// Present only for `generate_structured` requests.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) response_format: Option<ResponseFormat>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3196,10 +3148,9 @@ pub enum InputPart {
     InputAudio { audio: String, mime_type: String },
 }
 
-/// Instructs the container to constrain output to a JSON Schema.
 #[derive(Serialize)]
 pub(crate) struct ResponseFormat {
-    pub(crate) r#type: String, // always "json_schema"
+    pub(crate) r#type: String,
     pub(crate) schema: Value,
 }
 
@@ -3214,15 +3165,10 @@ enum SynthesisAudio {
 #[derive(Deserialize)]
 struct ContainerResponse {
     id: String,
-    /// Present in streaming token responses.
     token: Option<String>,
-    /// Present in structured output responses (the full JSON string).
     result: Option<String>,
-    /// Present in structured streaming responses.
     snapshot: Option<String>,
-    /// Present when the model requests app-mediated tool execution.
     tool_calls: Option<Vec<ToolCall>>,
-    /// Present in embedding responses.
     embedding: Option<Vec<f32>>,
     audio: Option<SynthesisAudio>,
     sample_rate: Option<i64>,
@@ -4616,7 +4562,6 @@ while True:
                 } else {
                     let handle = pool.containers["slow"].clone();
                     pool.kill_handle("slow", &handle);
-                    // Repeated requests must not schedule duplicate cleanup.
                     handle.terminate();
                 }
             });
@@ -4699,7 +4644,6 @@ while True:
         let rootfs = store.path().join("rootfs").join(store_key(&image_ref));
         fs::create_dir_all(&rootfs).unwrap();
         let record = serde_json::json!({"image_ref":image_ref,"digest":digest});
-        // A file shipped inside the payload cannot verify that payload.
         fs::write(
             rootfs.join("metadata.json"),
             serde_json::to_vec(&record).unwrap(),
@@ -5234,8 +5178,6 @@ while True:
         assert!(snapshots[1].1);
         assert_eq!(snapshots[0].0, snapshots[1].0);
 
-        // The daemon mints the session IDs. Only consecutive text turns from
-        // the same session may share evaluated prompt tokens on this slot.
         for (session, expect_reuse) in [
             ("one", false),
             ("one", true),
@@ -5493,8 +5435,6 @@ while True:
             .expect("depth through container wrapper");
         assert!(!depth.values.is_empty());
 
-        // A consumer can stop accepting chunks before the runtime finishes.
-        // The next request must get a fresh stream from the pool.
         let mut pool = ContainerPool::new();
         pool.oci_store = oci_store.clone();
         let acquire = |pool: &mut ContainerPool| {
@@ -5571,7 +5511,7 @@ while True:
                 .success(),
             "termination must remove OCI state"
         );
-        handle.terminate(); // Repeated cancellation and subsequent drop are safe.
+        handle.terminate();
         reader_thread.join().unwrap();
         drop(handle);
         assert!(

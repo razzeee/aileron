@@ -1,5 +1,4 @@
 #!/bin/sh
-# Print the directory to add to PYTHONPATH when running outside an image.
 set -eu
 cd "$(dirname "$0")/.."
 target=${CARGO_TARGET_DIR:-"$PWD/target"}

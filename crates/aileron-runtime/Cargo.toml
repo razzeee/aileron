@@ -20,7 +20,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 base64 = { workspace = true }
 ptts = { version = "0.8", features = ["hf"], optional = true }
-# Container-private HTTP needs neither TLS nor system proxy discovery.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"], optional = true }
 tempfile = { version = "3", optional = true }
 nix = { version = "0.32", features = ["signal"], optional = true }

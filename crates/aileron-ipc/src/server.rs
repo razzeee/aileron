@@ -1,8 +1,5 @@
 use anyhow::Result;
 
-/// Helpers for setting up the server-side Varlink socket.
-/// The daemon assembles the service; this module only provides path and socket
-/// utilities used during startup.
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
