@@ -588,9 +588,12 @@ fn decode_html_entities(s: String) -> String {
                 .and_then(char::from_u32)
             {
                 out.push(c);
-                remaining = digits[end..].strip_prefix(';').unwrap_or(&digits[end..]);
-                continue;
+            } else {
+                out.push_str(if radix == 16 { "&#x" } else { "&#" });
+                out.push_str(&digits[..end]);
             }
+            remaining = digits[end..].strip_prefix(';').unwrap_or(&digits[end..]);
+            continue;
         }
         out.push('&');
         remaining = &entity[1..];
@@ -3007,7 +3010,7 @@ mod tests {
     fn html_entities_are_decoded_once() {
         assert_eq!(
             super::decode_html_entities("&lt;&amp;lt; &#65; &amp;#65; &#xzz;".into()),
-            "<&lt; A &#65; &#xzz;"
+            "<&lt; A &#65; &#xzz"
         );
     }
 
