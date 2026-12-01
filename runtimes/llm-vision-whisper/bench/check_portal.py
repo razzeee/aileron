@@ -17,7 +17,7 @@ from check_daemon import isolated_environment
 
 BUS="org.freedesktop.portal.Desktop"
 PATH="/org/freedesktop/portal/desktop"
-LANGUAGE="org.freedesktop.portal.experimental.Language1"
+LANGUAGE="org.freedesktop.portal.experimental.Language2"
 REQUEST="org.freedesktop.portal.Request"
 
 
@@ -91,7 +91,7 @@ def main():
                     time.sleep(0.05)
                 bus=dbus.bus.BusConnection(env["DBUS_SESSION_BUS_ADDRESS"])
                 flag = "XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL"
-                choices = filter(None, env.get(flag, "").split(",") + ["Language1", "SpokenLanguage1", "Vision1"])
+                choices = filter(None, env.get(flag, "").split(",") + ["Language2", "SpokenLanguage1", "Vision1"])
                 frontend_env = {**env, flag: ",".join(dict.fromkeys(choices))}
                 children.append(subprocess.Popen([str(args.frontend.resolve())],env=frontend_env,stdout=log,stderr=log))
                 deadline=time.monotonic()+20

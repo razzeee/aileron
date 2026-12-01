@@ -147,8 +147,16 @@ pub struct SharedState(
 impl SharedState {
     pub async fn load(config: Config) -> anyhow::Result<Self> {
         let permissions = PermissionStore::load()?;
-        let assignments = Assignments::load()?;
+        let mut assignments = Assignments::load()?;
         let profiles = ProfileStore::load()?;
+        // Old installations could assign an ordinary generation model to classify.
+        if assignments
+            .get("language.classify")
+            .and_then(|id| profiles.get(id))
+            .is_none_or(|profile| !profile.supports_use_case("language.classify"))
+        {
+            assignments.0.remove("language.classify");
+        }
         let runtimes = RuntimeManifestStore::load()?;
         let mut containers = ContainerPool::new();
         containers.idle_timeout_secs = config.idle_timeout_secs;

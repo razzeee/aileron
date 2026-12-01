@@ -16,13 +16,18 @@ without editing the submodule or any existing build. It builds libdex 1.2.0
 with GDBus support into a local prefix, matching upstream CI.
 GLib 2.88 or newer is also required. Nothing is installed into system directories.
 
+For a local CPU classification check, add `--systemone MODEL_DIR ROOTFS` to the stack command.
+`MODEL_DIR` must contain the pinned Elephant `model.gguf`; `ROOTFS` must be the unpacked
+System One CPU image. This exercises manifest installation, automatic assignment and all
+three decision types through the public portal.
+
 ## Coverage
 
 `run_frontend.py` executes the existing `test_model_portals.py` suite,
 with private session/system buses and temporary data directories supplied by its
 fixtures. It checks that the experimental interfaces are absent by default, that
 the frontend can enable them individually, and that version-1 sandbox grants
-gate access. It covers Language1, SpokenLanguage1 and Vision1 using a private Varlink test daemon,
+gate access. It covers Language2, SpokenLanguage1 and Vision1 using a private Varlink test daemon,
 including FD validation, signal routing/privacy, request cancellation, session
 ownership, caller disconnect, and late session creation.
 It also checks that allowing or denying the permission dialog persists the

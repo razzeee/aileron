@@ -80,6 +80,8 @@ def main():
         action="store_true",
         help="also verify in-flight cancellation and stub termination (enabled in CI)",
     )
+    parser.add_argument("--systemone", nargs=2, type=Path, metavar=("MODEL_DIR", "ROOTFS"),
+                        help="also install and exercise the real CPU classifier using local artifacts")
     args = parser.parse_args()
     build = args.build_dir.resolve()
     binaries = args.bin_dir.resolve()
@@ -87,12 +89,14 @@ def main():
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(source))
     import dbus
+    if args.systemone:
+        os.environ.setdefault("XDP_DBUS_TIMEOUT", "180000")
     import tests.xdp_utils as xdp
 
     app_id = "org.aileron.StackTest"
     use_case = "language.summarize"
     generation_tasks = [use_case, "language.translate", "language.rephrase",
-                        "language.classify", "language.extract", "language.analyze"]
+                        "language.extract", "language.analyze"]
     with (
         tempfile.TemporaryDirectory(prefix="aileron-stack-") as temp,
         ExitStack() as stack,
@@ -122,10 +126,10 @@ def main():
             AILERON_RUNTIME_DIR=env["XDG_RUNTIME_DIR"],
             AILERON_VARIANT="cpu",
             AILERON_OCI_STORE=str(root / "oci"),
-            AILERON_CONTAINER_MEMORY="512m",
+            AILERON_CONTAINER_MEMORY="8g" if args.systemone else "512m",
             TOKIO_WORKER_THREADS="1",
             XDG_CURRENT_DESKTOP="aileron-test",
-            XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
+            XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language2,SpokenLanguage1,Vision1",
             XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND="host",
             XDG_DESKTOP_PORTAL_TEST_HOST_APPID=app_id,
         )
@@ -160,9 +164,9 @@ def main():
                 assert time.monotonic() < deadline, "stack readiness/cleanup timed out"
                 time.sleep(0.02)
 
-        def management(method, *, expected_error=None, **parameters):
+        def management(method, *, expected_error=None, timeout=5, **parameters):
             with socket.socket(socket.AF_UNIX) as connection:
-                connection.settimeout(5)
+                connection.settimeout(timeout)
                 connection.connect(
                     str(Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket")
                 )
@@ -209,9 +213,23 @@ def main():
             installed_at="2026-01-01T00:00:00Z",
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
-        (data / "assignments.json").write_text(
-            json.dumps(dict.fromkeys(profile["use_cases"], "ci-stub"))
-        )
+        assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        if args.systemone:
+            model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
+            assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
+            catalog = Path(env["AILERON_MANIFEST_DIRS"])
+            for kind, name in [("models", "elephant-1-q4-k-m"), ("runtimes", "systemone")]:
+                (catalog / kind).mkdir()
+                shutil.copy2(source.parent / "manifests" / kind / f"{name}.json", catalog / kind)
+            (data / "models").mkdir()
+            (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
+            (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
+        else:
+            classify_profile = dict(profile, profile_id="ci-classify", runtime_id="systemone",
+                                    use_cases=["language.classify"])
+            (data / "profiles/ci-classify.json").write_text(json.dumps(classify_profile))
+            assignments["language.classify"] = "ci-classify"
+        (data / "assignments.json").write_text(json.dumps(assignments))
         (data / "permissions.json").write_text(
             json.dumps(
                 {
@@ -245,9 +263,9 @@ def main():
             )
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
-            interface = xdp.get_portal_iface(bus, "experimental.Language1")
+            interface = xdp.get_portal_iface(bus, "experimental.Language2")
 
-            def create_session(connection, token, portal="experimental.Language1", task=use_case):
+            def create_session(connection, token, portal="experimental.Language2", task=use_case):
                 return xdp.Request(
                     connection, xdp.get_portal_iface(connection, portal)
                 ).call(
@@ -260,7 +278,10 @@ def main():
                     },
                 )
 
-            for task in generation_tasks:
+            if args.systemone:
+                installation = management("aileron.Models.InstallManifest", profile_id="elephant-1-q4-k-m", timeout=600)
+                assert installation["auto_assigned"] == ["language.classify"], installation
+            for task in [*generation_tasks, "language.classify"]:
                 denied = create_session(bus, task.replace(".", "_"), task=task)
                 assert denied is not None and denied.response == 2, denied
                 assert denied.results["error_name"] == "org.freedesktop.DBus.Error.AccessDenied", denied
@@ -275,6 +296,27 @@ def main():
                 capability="language.generate",
                 allowed=True,
             )
+            if args.systemone:
+                created = create_session(bus, "classify", task="language.classify")
+                assert created.response == 0, created
+                session = xdp.Session.from_response(bus, created)
+                questions = {
+                    "route": {"type": "choice", "instructions": "Which team handles this?",
+                              "criteria": {"billing": "Charges and refunds", "shipping": "Deliveries"}},
+                    "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
+                    "priority": {"type": "score", "instructions": "How urgent is it?",
+                                 "criteria": ["Can wait", "Today", "Immediately"]},
+                }
+                result = xdp.Request(bus, interface).call(
+                    "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
+                    questions_json=json.dumps(questions), options={},
+                )
+                assert result.response == 0, result
+                answers = json.loads(result.results["answers_json"])
+                assert answers["route"]["choice"] == "billing", answers
+                assert 0 <= answers["urgent"]["noul"] <= 1 and 0 <= answers["priority"]["score"] <= 2, answers
+                session.session_interface.Close(timeout=5)
+                print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",
                 app_id=app_id,

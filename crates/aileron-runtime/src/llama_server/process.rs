@@ -182,14 +182,14 @@ impl Server {
                 "--n-gpu-layers",
                 &gpu.to_string(),
                 "--no-context-shift",
-                "--embeddings",
-                "--pooling",
-                "mean",
                 "--batch-size",
                 &ctx.to_string(),
                 "--ubatch-size",
                 &ubatch.to_string(),
             ]);
+        if env::var("AILERON_SYSTEMONE").as_deref() != Ok("1") {
+            command.args(["--embeddings", "--pooling", "mean"]);
+        }
         if has_vision {
             let projector = projector.canonicalize()?;
             ensure!(

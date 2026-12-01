@@ -47,6 +47,19 @@ Every response contains:
 
 Treat `id` as an opaque string. Echo it in every reply to the request.
 
+## Classification
+
+The separate `systemone` image handles `language.classify` with a single
+request and terminal reply. For example:
+
+```json
+{"method":"aileron.Runtime.Classify","parameters":{"id":"1","text":"Please refund the duplicate charge","questions":{"refund":{"type":"noul","instructions":"Is the customer asking for a refund?"}},"execution_mode":"interactive"}}
+```
+
+The adapter posts `{"state": text, "questions": questions}` to the private
+server's `/v1/systemone` endpoint. The terminal `result` string encodes the
+named answers as JSON, e.g. `{"refund":{"type":"noul","noul":0.97}}`.
+
 ## Text generation
 
 Request:

@@ -17,6 +17,9 @@ and listens on `$XDG_RUNTIME_DIR/aileron.socket`. If you only need the
 daemon, build it with `cargo build -p aileron-daemon --release`.
 For a persistent installation, see the [user service and install paths](distro-packaging.md#installed-files).
 
+To try classification, install `elephant-1-q4-k-m`, assign it to `language.classify`,
+and select **Classify** on the demo’s Text page.
+
 ## Enable the experimental portal
 
 In another terminal, build the patched frontend. Its build requires Meson
@@ -28,7 +31,7 @@ git submodule update --init xdg-desktop-portal
 meson setup xdg-desktop-portal/build-aileron xdg-desktop-portal
 meson compile -C xdg-desktop-portal/build-aileron
 systemctl --user stop xdg-desktop-portal.service
-XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
+XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language2,SpokenLanguage1,Vision1" \
   xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal --replace -v
 ```
 

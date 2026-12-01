@@ -944,6 +944,24 @@ impl Container {
             .context("container completed embedding request without an embedding")
     }
 
+    pub fn classify(
+        &mut self,
+        text: String,
+        questions: Value,
+        execution_mode: &str,
+    ) -> Result<String> {
+        let id = Uuid::new_v4().to_string();
+        let mut req = ContainerRequest::new(id.clone(), "classify");
+        req.text = Some(text);
+        req.questions = Some(questions);
+        req.execution_mode = Some(execution_mode.to_string());
+        self.call(&req, None)?;
+        self.last_used = std::time::Instant::now();
+        self.unary_response(&id)?
+            .result
+            .context("container completed classification without answers")
+    }
+
     fn stream_vision_text(
         &mut self,
         request_type: &str,
@@ -3036,7 +3054,9 @@ fn is_gpu_variant(variant: Variant) -> bool {
 pub(crate) fn runtime_supports_llama_runtime_options(runtime_id: &str) -> bool {
     matches!(
         runtime_id,
-        crate::manifests::LLAMA_RUNTIME_ID | crate::manifests::COMBINED_RUNTIME_ID
+        crate::manifests::LLAMA_RUNTIME_ID
+            | crate::manifests::COMBINED_RUNTIME_ID
+            | crate::manifests::SYSTEMONE_RUNTIME_ID
     )
 }
 
@@ -3063,6 +3083,8 @@ pub(crate) struct ContainerRequest {
     pub(crate) prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    questions: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) input: Option<Vec<InputMessage>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -3108,6 +3130,7 @@ impl ContainerRequest {
             system: None,
             prompt: None,
             text: None,
+            questions: None,
             input: None,
             max_tokens: None,
             temperature: None,
@@ -3695,7 +3718,11 @@ mod tests {
             },
         ];
 
-        for runtime_id in [LLAMA_RUNTIME_ID, crate::manifests::COMBINED_RUNTIME_ID] {
+        for runtime_id in [
+            LLAMA_RUNTIME_ID,
+            crate::manifests::COMBINED_RUNTIME_ID,
+            crate::manifests::SYSTEMONE_RUNTIME_ID,
+        ] {
             let attempts = runtime_spawn_attempts(runtime_id, &candidates, &HashMap::new());
             let attempt_summary = attempts
                 .iter()

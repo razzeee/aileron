@@ -61,6 +61,11 @@ FROM builder AS server
 COPY runtimes/llm-vision-whisper/build-server.sh /build-server.sh
 RUN bash /build-server.sh
 
+FROM builder AS decision-server
+ARG LLAMA_SERVER_REVISION=30322097581f70126705570def8810013787af47
+COPY runtimes/llm-vision-whisper/build-server.sh /build-server.sh
+RUN bash /build-server.sh
+
 FROM builder AS runtime-builder
 ARG RUNTIME_VARIANT=cpu
 ARG RUNTIME_FEATURES=
@@ -129,6 +134,13 @@ ENTRYPOINT ["/entrypoint"]
 FROM engine-base AS whisper-cpp
 COPY --from=whisper-adapter /runtime-bins/aileron-runtime-asr-whisper-cpp /entrypoint
 LABEL org.aileron.runtime_id="whisper-cpp"
+
+FROM engine-base AS systemone
+COPY --from=decision-server /runtime-bins/llama-server /usr/local/bin/
+COPY --from=decision-server /runtime-licenses/ /usr/share/licenses/aileron-runtime/
+COPY --from=decision-server /runtime-provenance.json /usr/share/aileron/runtime-provenance.json
+COPY --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /entrypoint
+LABEL org.aileron.runtime_id="systemone"
 
 FROM engine-base AS llama-engine
 ARG LLAMA_SERVER_REVISION

@@ -43,7 +43,7 @@ The daemon invokes `skopeo copy` to fetch OCI runtime images and `crun run` to s
 
 Recommended runtime dependencies:
 
-- `xdg-desktop-portal` with the public `org.freedesktop.portal.experimental.Language1`, `org.freedesktop.portal.experimental.SpokenLanguage1`, and `org.freedesktop.portal.experimental.Vision1` interfaces for sandboxed apps
+- `xdg-desktop-portal` with the public `org.freedesktop.portal.experimental.Language2`, `org.freedesktop.portal.experimental.SpokenLanguage1`, and `org.freedesktop.portal.experimental.Vision1` interfaces for sandboxed apps
 - `systemd --user` support for service activation
 
 Until those public model interfaces are available in a released `xdg-desktop-portal`, distributions need to package or carry the patched frontend from the `xdg-desktop-portal` submodule used by this repository. The frontend connects directly to the daemon’s Varlink socket.
@@ -52,7 +52,7 @@ To enable the model interfaces on a systemd desktop, configure `xdg-desktop-port
 
 ```ini
 [Service]
-Environment=XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL=Language1,SpokenLanguage1,Vision1
+Environment=XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL=Language2,SpokenLanguage1,Vision1
 ```
 
 If the frontend already enables other experimental portals, include their names in the same comma-separated value. Run `systemctl --user daemon-reload` and restart `xdg-desktop-portal.service` for the setting to take effect. Setting it on `aileron-daemon` or in the app sandbox does not enable the interfaces.

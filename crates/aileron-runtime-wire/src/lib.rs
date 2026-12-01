@@ -276,6 +276,7 @@ const METHODS: &[Method] = &[
         "aileron.Runtime.GenerateStructuredStream",
         true,
     ),
+    method::<idl::Classify_Args>("classify", "aileron.Runtime.Classify", false),
     method::<idl::Embed_Args>("embed", "aileron.Runtime.Embed", false),
     method::<idl::Transcribe_Args>("transcribe", "aileron.Runtime.Transcribe", true),
     method::<idl::Synthesize_Args>("synthesize", "aileron.Runtime.Synthesize", true),

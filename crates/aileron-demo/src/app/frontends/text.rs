@@ -1,6 +1,6 @@
 use super::super::tts::CancellationToken;
 use super::super::{
-    DemoEvent, DemoMode, SpeechOutput, classify_guided, extract_guided, fetch_article_text,
+    DemoEvent, DemoMode, SpeechOutput, classify_text, extract_guided, fetch_article_text,
     friendly_error, respond_text_task, summarize_streaming,
 };
 use super::scrollable_page;
@@ -364,7 +364,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 let result = match mode {
                     DemoMode::Summarize => summarize_streaming(&text, tx, speech_output, cancel),
                     DemoMode::Extract => extract_guided(&text, tx),
-                    DemoMode::Classify => classify_guided(&text, tx),
+                    DemoMode::Classify => classify_text(&text, tx),
                     DemoMode::Translate | DemoMode::Rephrase | DemoMode::Analyze => {
                         respond_text_task(mode, &text, tx)
                     }

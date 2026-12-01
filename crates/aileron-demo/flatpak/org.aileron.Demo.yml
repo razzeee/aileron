@@ -20,7 +20,7 @@ finish-args:
   # Flatpak serializes policy values as lists in /.flatpak-info. The space
   # lets the portal read the integer 1 before the appended semicolon.
   - "--metadata=Policy entitlement=version=1\x20"
-  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language1
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language2
   - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.SpokenLanguage1
   - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Vision1
   # GTK reads desktop settings and uses the file chooser for images and audio files.

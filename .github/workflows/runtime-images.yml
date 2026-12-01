@@ -108,7 +108,7 @@ jobs:
           while IFS= read -r arg; do
             if [[ -n "$arg" ]]; then args+=(--build-arg "$arg"); fi
           done <<< "$ARGS"
-          for engine in llama-cpp whisper-cpp; do
+          for engine in llama-cpp whisper-cpp systemone; do
             repo="ghcr.io/$IMAGE_NAMESPACE/aileron-runtime-$engine"
             docker buildx build -f runtimes/llm-vision-whisper/Dockerfile \
               --target "$engine" "${args[@]}" --push \

@@ -80,6 +80,9 @@ impl ProfileStore {
                 .with_context(|| format!("read profile {}", path.display()))?;
             let mut profile: Profile = serde_json::from_str(&data)
                 .with_context(|| format!("parse profile {}", path.display()))?;
+            profile.use_cases.retain(|token| {
+                crate::manifests::decision_mode_matches_use_case(&profile.runtime_id, token)
+            });
             if profile.supports_use_case("speech.translate")
                 && let Some(manifest_path) =
                     crate::manifests::find_model_manifest(&profile.profile_id)?

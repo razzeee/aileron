@@ -21,6 +21,7 @@ pub struct Request {
     pub prompt: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
+    pub questions: Option<Value>,
     #[serde(default)]
     pub input: Option<Vec<Message>>,
     #[serde(default)]

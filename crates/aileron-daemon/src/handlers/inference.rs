@@ -735,6 +735,54 @@ impl VarlinkInterface for InferenceHandler {
         })
     }
 
+    fn stream_classify(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Inference::Call_StreamClassify,
+        session_id: String,
+        text: String,
+        questions_json: String,
+        options: aileron_varlink::aileron_Inference::ClassifyOptions,
+        request_number: Option<i64>,
+    ) -> varlink::Result<()> {
+        let execution_mode = match parse_execution_mode(&options.execution_mode) {
+            Ok(mode) => mode,
+            Err(reason) => return call.reply_invalid_input(reason),
+        };
+        let questions = match classification_questions(&text, &questions_json) {
+            Ok(value) => value,
+            Err(reason) => return call.reply_invalid_input(reason),
+        };
+        let result = self.rt.block_on(async {
+            let resolved =
+                resolve_session_runtime(&self.state, &session_id, request_number, |token| {
+                    ensure_exact_use_case(token, "language.classify", "StreamClassify")
+                })
+                .await
+                .map_err(GenerationError::from)?;
+            let cancellation = resolved.cancellation.clone();
+            with_locked_container(
+                "StreamClassify",
+                &self.state,
+                &session_id,
+                resolved,
+                execution_mode,
+                GenerationError::Failed,
+                |container, handle, spawned| {
+                    let answers = container.classify(text, questions, execution_mode.as_str());
+                    cancellation
+                        .ensure_not_cancelled_or_terminate_spawned(handle, spawned)
+                        .map_err(GenerationError::Failed)?;
+                    answers.map_err(|error| GenerationError::Failed(error.to_string()))
+                },
+            )
+            .await
+        });
+        match result {
+            Ok(answers) => call.reply(answers),
+            Err(error) => generation::reply_error(call, error),
+        }
+    }
+
     fn stream_embed(
         &self,
         call: &mut dyn Call_StreamEmbed,
@@ -953,6 +1001,14 @@ fn authorize_capability(
 
 fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str) -> Option<String> {
     if let Some(profile_id) = guard.assignments.get(use_case) {
+        if use_case == "language.classify"
+            && !guard
+                .profiles
+                .get(profile_id)
+                .is_some_and(|profile| profile.supports_use_case(use_case))
+        {
+            return None;
+        }
         return Some(profile_id.to_string());
     }
 
@@ -2783,7 +2839,10 @@ fn validate_runtime_profile_compatibility(
         ));
     }
     if !super::models::runtime_can_handle_use_case(&profile.runtime_id, use_case) {
-        return Err(format!("{use_case} requires a dedicated vision backend"));
+        return Err(format!(
+            "runtime {} cannot serve {use_case}",
+            profile.runtime_id
+        ));
     }
     if profile.runtime_id != "vision-foundation" {
         return Ok(());
@@ -2901,6 +2960,9 @@ fn profile_runtime_options(
     use_case: &str,
 ) -> HashMap<String, String> {
     let mut runtime_options = profile.runtime_options.clone();
+    if profile.runtime_id == crate::manifests::SYSTEMONE_RUNTIME_ID {
+        runtime_options.insert("AILERON_SYSTEMONE".into(), "1".into());
+    }
     if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
         // xn and Rayon both size their pools from this setting. Leave room
         // for the decoder and other threads under the container's PID limit.
@@ -3020,8 +3082,57 @@ fn parse_execution_mode(value: &str) -> Result<RequestExecutionMode, String> {
 }
 
 fn is_language_generation_use_case(use_case: &str) -> bool {
-    is_supported_use_case(use_case)
+    use_case != "language.classify"
+        && is_supported_use_case(use_case)
         && crate::permissions::capability(use_case) == "language.generate"
+}
+
+fn classification_questions(text: &str, questions_json: &str) -> Result<Value, String> {
+    if text.trim().is_empty() {
+        return Err("classification text must not be empty".into());
+    }
+    let questions: Value =
+        serde_json::from_str(questions_json).map_err(|e| format!("invalid questions_json: {e}"))?;
+    let named = questions
+        .as_object()
+        .filter(|q| !q.is_empty())
+        .ok_or("questions_json must be a non-empty object")?;
+    for (name, question) in named {
+        if name.trim().is_empty()
+            || question["instructions"]
+                .as_str()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err("each question requires a name and instructions".into());
+        }
+        let criteria = &question["criteria"];
+        let valid = match question["type"].as_str() {
+            Some("choice") => criteria.as_object().is_some_and(|options| {
+                options.len() >= 2
+                    && options.iter().all(|(label, description)| {
+                        !label.trim().is_empty()
+                            && (description.is_null() || description.is_string())
+                    })
+            }),
+            Some("noul") => {
+                criteria.is_null()
+                    || criteria.as_object().is_some_and(|options| {
+                        options.len() == 2
+                            && ["true", "false"]
+                                .iter()
+                                .all(|label| options.get(*label).is_some_and(Value::is_string))
+                    })
+            }
+            Some("score") => criteria.as_array().is_some_and(|levels| {
+                (2..=10).contains(&levels.len()) && levels.iter().all(Value::is_string)
+            }),
+            _ => false,
+        };
+        if !valid {
+            return Err(format!("invalid question type or criteria for {name}"));
+        }
+    }
+    Ok(questions)
 }
 
 fn ensure_language_generation_use_case(use_case: &str) -> Result<(), String> {
@@ -3404,6 +3515,7 @@ mod tests {
 
     #[test]
     fn language_generation_is_limited_to_language_use_cases() {
+        assert!(ensure_language_generation_use_case("language.classify").is_err());
         assert!(ensure_language_generation_use_case("language.extract").is_ok());
         assert_eq!(
             ensure_language_generation_use_case("vision.describe"),
@@ -3414,13 +3526,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn classify_requires_named_decisions() {
+        let questions = json!({
+            "route": {"type":"choice","instructions":"Which team?", "criteria":{"billing":null,"support":"Technical help"}},
+            "urgent": {"type":"noul","instructions":"Is this urgent?"},
+            "priority": {"type":"score","instructions":"How urgent?", "criteria":["later","now"]}
+        });
+        assert_eq!(
+            classification_questions("charged twice", &questions.to_string()).unwrap(),
+            questions
+        );
+        for invalid in [
+            json!({}),
+            json!({"tag":{"type":"choice","instructions":"Pick a label"}}),
+            json!({"priority":{"type":"score","instructions":"How urgent?", "criteria":["now"]}}),
+        ] {
+            assert!(classification_questions("charged twice", &invalid.to_string()).is_err());
+        }
+    }
+
     #[hegel::test]
     fn language_generation_accepts_generated_text_language_use_cases(tc: TestCase) {
         let use_case = tc.draw(gs::sampled_from(vec![
             "language.summarize".to_string(),
             "language.translate".to_string(),
             "language.rephrase".to_string(),
-            "language.classify".to_string(),
             "language.extract".to_string(),
             "language.analyze".to_string(),
         ]));

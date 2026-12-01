@@ -1,3 +1,4 @@
+mod classification;
 mod embeddings;
 mod gguf;
 mod measurement;
@@ -92,9 +93,14 @@ pub fn run() -> Result<()> {
             )?;
             continue;
         }
-        if req.request_type == "embed" {
+        if req.request_type == "classify" || req.request_type == "embed" {
             last_session = None;
-            match embeddings::embed(&server.transport, &req) {
+            let result = if req.request_type == "classify" {
+                classification::classify(&server.transport, &req)
+            } else {
+                embeddings::embed(&server.transport, &req)
+            };
+            match result {
                 Ok(value) => send(value)?,
                 Err(error) => {
                     if let Some(context) = error.downcast_ref::<ContextWindowExceeded>() {

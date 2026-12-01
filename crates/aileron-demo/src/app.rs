@@ -26,7 +26,7 @@ const APP_ID: &str = "org.aileron.Demo";
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
-const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language1";
+const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language2";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.SpokenLanguage1";
@@ -167,34 +167,39 @@ fn create_public_session_on_connection(
         .as_nanos();
     let handle_token = format!("create_{token_suffix}");
     let session_handle_token = format!("session_{token_suffix}");
-    let request_path = portal_request_path(conn, &handle_token)?;
-    let request_proxy = BlockingProxy::new(conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-    let mut response_iter = request_proxy.receive_signal("Response")?;
     let mut options = empty_options();
-    options.insert(
-        "handle_token".to_string(),
-        string_option_value(&handle_token),
-    );
     options.insert(
         "session_handle_token".to_string(),
         string_option_value(&session_handle_token),
     );
 
-    let request_handle: OwnedObjectPath =
-        proxy.call("CreateSession", &("", use_case, instructions, options))?;
-    let mut results = wait_request_response_from_iter(&mut response_iter)?;
+    let mut results = call_public_request(conn, &handle_token, options, |options| {
+        proxy.call("CreateSession", &("", use_case, instructions, options))
+    })?;
     let session_handle = results
         .remove("session_handle")
         .ok_or_else(|| anyhow::anyhow!("CreateSession response omitted session_handle"))?;
     let session_handle = OwnedObjectPath::try_from(session_handle)
         .map_err(|e| anyhow::anyhow!("CreateSession returned invalid session handle: {e}"))?;
-    if request_handle.as_str() != request_path {
-        anyhow::bail!(
-            "CreateSession returned unexpected request handle: {}",
-            request_handle.as_str()
-        );
-    }
     Ok(session_handle)
+}
+
+fn call_public_request(
+    conn: &zbus::Connection,
+    token: &str,
+    mut options: PortalOptions,
+    call: impl FnOnce(PortalOptions) -> zbus::Result<OwnedObjectPath>,
+) -> anyhow::Result<HashMap<String, OwnedVariant>> {
+    let path = portal_request_path(conn, token)?;
+    let proxy = BlockingProxy::new(conn, PORTAL_BUS, path.as_str(), REQUEST_IFACE)?;
+    let mut responses = proxy.receive_signal("Response")?;
+    options.insert("handle_token".into(), string_option_value(token));
+    let handle = call(options)?;
+    anyhow::ensure!(
+        handle.as_str() == path,
+        "unexpected portal request handle: {handle}"
+    );
+    wait_request_response_from_iter(&mut responses)
 }
 
 fn portal_request_path(conn: &zbus::Connection, token: &str) -> anyhow::Result<String> {
@@ -798,7 +803,8 @@ impl DemoMode {
             DemoMode::Translate | DemoMode::Rephrase | DemoMode::Analyze => {
                 "The local model returned the task result through StreamResponse."
             }
-            DemoMode::Classify | DemoMode::Extract => {
+            DemoMode::Classify => "The local model returned decisions and probabilities.",
+            DemoMode::Extract => {
                 "The daemon validated the model output against the generated schema."
             }
         }
@@ -820,7 +826,7 @@ impl DemoMode {
             DemoMode::Summarize => "You summarize user-provided text clearly and concisely.",
             DemoMode::Translate => "You translate text accurately while preserving meaning.",
             DemoMode::Rephrase => "You rewrite text clearly while preserving meaning.",
-            DemoMode::Classify => "You classify text into concise, useful categories.",
+            DemoMode::Classify => "",
             DemoMode::Extract => "You extract concise, factual summary data as valid JSON.",
             DemoMode::Analyze => "You analyze text carefully and explain the important findings.",
         }
@@ -838,9 +844,7 @@ impl DemoMode {
             DemoMode::Rephrase => format!(
                 "Rephrase the following text to be clearer and more direct. Preserve the original meaning and important details. Return only the rewritten text:\n\n{trimmed}"
             ),
-            DemoMode::Classify => format!(
-                "Classify the following text by topic and intent. Choose concise labels and include a short rationale:\n\n{trimmed}"
-            ),
+            DemoMode::Classify => trimmed.to_string(),
             DemoMode::Extract => format!(
                 "Return only a valid JSON object with summary, key_points, and confidence. Do not include markdown, commentary, or prose outside the JSON. Summarize this article as structured data. Keep the summary short, include 3-5 key points, and set confidence from 0 to 100:\n\n{trimmed}"
             ),
@@ -1142,7 +1146,7 @@ fn concise_error(message: &str) -> String {
             .find(|interface| message.contains(interface))
     {
         return format!(
-            "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language1,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
+            "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language2,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
         );
     }
 
@@ -2237,7 +2241,7 @@ fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow:
     Ok(())
 }
 
-fn classify_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
+fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
     let conn = portal_connection()?;
     let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
 
@@ -2248,51 +2252,32 @@ fn classify_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow
         DemoMode::Classify.instructions(),
     )?;
 
-    let fields = vec![
-        (
-            "topic".to_string(),
-            "string".to_string(),
-            "A concise topic label for the text".to_string(),
-            true,
-        ),
-        (
-            "intent".to_string(),
-            "string".to_string(),
-            "The likely intent, such as news, opinion, request, warning, or promotion".to_string(),
-            true,
-        ),
-        (
-            "rationale".to_string(),
-            "string".to_string(),
-            "One sentence explaining why the labels fit".to_string(),
-            true,
-        ),
-        (
-            "confidence".to_string(),
-            "integer".to_string(),
-            "Confidence score from 0 to 100".to_string(),
-            true,
-        ),
-    ];
-    let options = generation_options(512, "", "");
-
-    tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
-    tx.send(DemoEvent::Phase(DemoPhase::RequestingGuided))?;
-    let (content, _) = stream_guided_response_with_snapshots(
-        &session_handle,
-        &DemoMode::Classify.prompt(text),
-        fields,
-        Vec::<ToolDefinitionDbus>::new(),
-        options,
-        tx.clone(),
-    )?;
-    let pretty = serde_json::from_str::<serde_json::Value>(&content)
-        .ok()
-        .and_then(|value| serde_json::to_string_pretty(&value).ok())
-        .unwrap_or(content);
-    tx.send(DemoEvent::Json(pretty))?;
-
-    close_public_session(&session_handle)?;
+    let result = (|| -> anyhow::Result<String> {
+        let questions = serde_json::json!({
+            "intent": {"type":"choice", "instructions":"What is the main purpose of this text?",
+                "criteria":{"inform":"Report facts or news","persuade":"Advocate a position",
+                    "request":"Ask the reader for something","other":"None of the above"}},
+            "warning": {"type":"noul", "instructions":"Does the text warn the reader of a risk?"}
+        });
+        let token = format!(
+            "classify_{}",
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        );
+        tx.send(DemoEvent::Phase(DemoPhase::RequestingResponse))?;
+        let answers = call_public_request(&conn, &token, execution_options(), |options| {
+            proxy.call(
+                "StreamClassify",
+                &(&session_handle, text, questions.to_string(), options),
+            )
+        })?
+        .remove("answers_json")
+        .ok_or_else(|| anyhow::anyhow!("classification returned no answers"))?;
+        let answers: serde_json::Value = serde_json::from_str(&String::try_from(answers)?)?;
+        Ok(serde_json::to_string_pretty(&answers)?)
+    })();
+    let closed = close_public_session(&session_handle);
+    tx.send(DemoEvent::Json(result?))?;
+    closed?;
     tx.send(DemoEvent::Done)?;
     Ok(())
 }
@@ -3046,7 +3031,7 @@ mod tests {
     #[test]
     fn explains_missing_experimental_model_portals() {
         for interface in [
-            "org.freedesktop.portal.experimental.Language1",
+            "org.freedesktop.portal.experimental.Language2",
             "org.freedesktop.portal.experimental.SpokenLanguage1",
             "org.freedesktop.portal.experimental.Vision1",
         ] {
