@@ -8,7 +8,7 @@ Call `org.freedesktop.portal.Desktop` at `/org/freedesktop/portal/desktop` on th
 
 | Use cases | D-Bus interface and entitlement grant |
 |---|---|
-| `language.*` | `org.freedesktop.portal.experimental.Language2` |
+| `language.*` | `org.freedesktop.portal.experimental.Language1` |
 | `speech.*` | `org.freedesktop.portal.experimental.SpokenLanguage1` |
 | `vision.*` | `org.freedesktop.portal.experimental.Vision1` |
 
@@ -17,12 +17,12 @@ For example, a text-only Flatpak can declare the following `finish-args`:
 ```yaml
 finish-args:
   - "--metadata=Policy entitlement=version=1\x20"
-  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language2
+  - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language1
 ```
 
 The `\x20` in the double-quoted YAML string is a space. Flatpak 1.18 writes policy values as lists in `/.flatpak-info`. Without the space the frontend reads `1;` instead of an integer and falls back to entitlement version 0.
 
-Include grants for each portal your app uses, including non-model portals such as the file chooser. Sending images through `Language2` requires both the `Language2` and `Vision1` entitlements. With version-1 entitlements, a missing grant causes `org.freedesktop.portal.Error.NotAllowed` before inference. Aileron separately records the user's decision for each app and capability.
+Include grants for each portal your app uses, including non-model portals such as the file chooser. Sending images through `Language1` requires both the `Language1` and `Vision1` entitlements. With version-1 entitlements, a missing grant causes `org.freedesktop.portal.Error.NotAllowed` before inference. Aileron separately records the user's decision for each app and capability.
 
 ## Choose a use case
 
@@ -30,7 +30,7 @@ Use cases are stable task tokens. Apps should request the narrowest token that m
 
 | Interface | Use cases |
 |---|---|
-| [Language2](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.Language2.xml) | `language.summarize`, `language.translate`, `language.rephrase`, `language.classify`, `language.extract`, `language.analyze`, `language.embed` |
+| [Language1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.Language1.xml) | `language.summarize`, `language.translate`, `language.rephrase`, `language.classify`, `language.extract`, `language.analyze`, `language.embed` |
 | [SpokenLanguage1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.SpokenLanguage1.xml) | `speech.transcribe`, `speech.translate`, `speech.synthesize` |
 | [Vision1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.Vision1.xml) | `vision.describe`, `vision.ocr`, `vision.detect`, `vision.segment`, `vision.depth` |
 
@@ -54,7 +54,7 @@ Generation methods accept an `execution_mode` option. Use `interactive` for user
 
 ## Classification
 
-For `language.classify`, use `Language2.StreamClassify(session, text, questions_json, options)`.
+For `language.classify`, use version 2 or later of the `Language1` interface and call `Language1.StreamClassify(session, text, questions_json, options)`.
 Supply an empty session instruction string and put the decision instructions in each question:
 
 ```json

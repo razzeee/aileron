@@ -27,7 +27,7 @@ three decision types through the public portal.
 with private session/system buses and temporary data directories supplied by its
 fixtures. It checks that the experimental interfaces are absent by default, that
 the frontend can enable them individually, and that version-1 sandbox grants
-gate access. It covers Language2, SpokenLanguage1 and Vision1 using a private Varlink test daemon,
+gate access. It covers Language1, SpokenLanguage1 and Vision1 using a private Varlink test daemon,
 including FD validation, signal routing/privacy, request cancellation, session
 ownership, caller disconnect, and late session creation.
 It also checks that allowing or denying the permission dialog persists the

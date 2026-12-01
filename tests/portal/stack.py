@@ -129,7 +129,7 @@ def main():
             AILERON_CONTAINER_MEMORY="8g" if args.systemone else "512m",
             TOKIO_WORKER_THREADS="1",
             XDG_CURRENT_DESKTOP="aileron-test",
-            XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language2,SpokenLanguage1,Vision1",
+            XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
             XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND="host",
             XDG_DESKTOP_PORTAL_TEST_HOST_APPID=app_id,
         )
@@ -263,9 +263,9 @@ def main():
             )
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
-            interface = xdp.get_portal_iface(bus, "experimental.Language2")
+            interface = xdp.get_portal_iface(bus, "experimental.Language1")
 
-            def create_session(connection, token, portal="experimental.Language2", task=use_case):
+            def create_session(connection, token, portal="experimental.Language1", task=use_case):
                 return xdp.Request(
                     connection, xdp.get_portal_iface(connection, portal)
                 ).call(

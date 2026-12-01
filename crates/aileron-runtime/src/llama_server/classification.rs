@@ -142,6 +142,12 @@ mod tests {
                 .unwrap()
                 .matches_question(&question)
         );
+        answer["choice"] = json!("unknown");
+        assert!(
+            !Answer::deserialize(&answer)
+                .unwrap()
+                .matches_question(&question)
+        );
         answer["choice"] = json!("b");
         assert!(
             !Answer::deserialize(&answer)
@@ -172,6 +178,14 @@ mod tests {
         let mut answer = json!({"type":"score","score":0.75,"confidence":0.5,"legend":{"0":"low","1":"high"},"probabilities":{"0":0.25,"1":0.75}});
         assert!(
             Answer::deserialize(&answer)
+                .unwrap()
+                .matches_question(&question)
+        );
+        let mut missing_level = answer.clone();
+        missing_level["probabilities"] = json!({"1": 1.0});
+        missing_level["score"] = json!(1.0);
+        assert!(
+            !Answer::deserialize(&missing_level)
                 .unwrap()
                 .matches_question(&question)
         );

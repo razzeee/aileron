@@ -26,7 +26,7 @@ const APP_ID: &str = "org.aileron.Demo";
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
-const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language2";
+const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language1";
 const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.SpokenLanguage1";
@@ -1146,7 +1146,7 @@ fn concise_error(message: &str) -> String {
             .find(|interface| message.contains(interface))
     {
         return format!(
-            "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language2,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
+            "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language1,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
         );
     }
 
@@ -2257,7 +2257,9 @@ fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::
             "intent": {"type":"choice", "instructions":"What is the main purpose of this text?",
                 "criteria":{"inform":"Report facts or news","persuade":"Advocate a position",
                     "request":"Ask the reader for something","other":"None of the above"}},
-            "warning": {"type":"noul", "instructions":"Does the text warn the reader of a risk?"}
+            "warning": {"type":"noul", "instructions":"Does the text warn the reader of a risk?"},
+            "urgency": {"type":"score", "instructions":"How quickly does the reader need to act?",
+                "criteria":["No action needed", "Can wait", "Act now"]}
         });
         let token = format!(
             "classify_{}",
@@ -3031,7 +3033,7 @@ mod tests {
     #[test]
     fn explains_missing_experimental_model_portals() {
         for interface in [
-            "org.freedesktop.portal.experimental.Language2",
+            "org.freedesktop.portal.experimental.Language1",
             "org.freedesktop.portal.experimental.SpokenLanguage1",
             "org.freedesktop.portal.experimental.Vision1",
         ] {

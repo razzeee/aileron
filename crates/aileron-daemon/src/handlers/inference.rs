@@ -3108,7 +3108,7 @@ fn classification_questions(text: &str, questions_json: &str) -> Result<Value, S
         let criteria = &question["criteria"];
         let valid = match question["type"].as_str() {
             Some("choice") => criteria.as_object().is_some_and(|options| {
-                options.len() >= 2
+                (2..=52).contains(&options.len())
                     && options.iter().all(|(label, description)| {
                         !label.trim().is_empty()
                             && (description.is_null() || description.is_string())
@@ -3537,6 +3537,16 @@ mod tests {
             classification_questions("charged twice", &questions.to_string()).unwrap(),
             questions
         );
+        for count in [52, 53] {
+            let labels: serde_json::Map<_, _> =
+                (0..count).map(|i| (i.to_string(), Value::Null)).collect();
+            let question =
+                json!({"route":{"type":"choice","instructions":"Pick a label","criteria":labels}});
+            assert_eq!(
+                classification_questions("text", &question.to_string()).is_ok(),
+                count == 52
+            );
+        }
         for invalid in [
             json!({}),
             json!({"tag":{"type":"choice","instructions":"Pick a label"}}),
