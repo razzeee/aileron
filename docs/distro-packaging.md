@@ -1,8 +1,6 @@
-# Distribution Packaging Guide
+# Distribution packaging guide
 
-This document describes how to package Aileron for traditional Linux distributions.
-
-Aileron is not a container engine frontend. The daemon owns a small OCI runtime store under the user's XDG data directory, fetches runtime images with `skopeo`, renders them to root filesystems, and starts hardened OCI bundles with `crun`.
+Package the daemon as a user service. It fetches runtime images with `skopeo`, unpacks them in the user's data directory and starts them with `crun`. The management UI and demo are optional.
 
 ## Components
 
@@ -16,7 +14,7 @@ Package these binaries from the Rust workspace:
 
 The daemon and portal are useful without the management UI on headless or minimal installs.
 
-## Build Dependencies
+## Build dependencies
 
 Required for all packages:
 
@@ -31,10 +29,10 @@ Required for GTK packages:
 
 Rust dependencies are managed by Cargo. Distro packagers should vendor or package crates according to their normal Rust packaging policy.
 
-## Runtime Dependencies
+## Runtime dependencies
 
 For optional read-aloud support in `aileron-demo`, see the
-[desktop speech dependencies](../README.md#3-run-the-demo-app).
+[desktop speech dependencies](development.md#read-summaries-aloud).
 
 Declare these as runtime dependencies for `aileron-daemon`:
 
@@ -65,7 +63,7 @@ On upgrade, retire the old `aileron-portal` binary, its user unit and D-Bus acti
 
 Hardware-specific dependencies are supplied by the host GPU stack and by runtime images. Aileron does not require packagers to depend on CUDA, ROCm, or Vulkan globally.
 
-## Installed Files
+## Installed files
 
 Suggested install locations:
 
@@ -80,7 +78,7 @@ Suggested install locations:
 | packaged runtime metadata | `/usr/lib/aileron/oci/metadata/<store-key>.json` |
 | packaged model artifacts | `/usr/lib/aileron/models/<model-id>/` |
 
-## Shipping Manifests, Runtimes, And Models
+## Package manifests, runtimes and models
 
 Distributions should normally ship runtime manifests and the curated model manifest catalog. Distributions may also ship read-only runtime rootfs trees and model weights for offline systems.
 
@@ -98,13 +96,26 @@ Runtime manifests are small JSON files that map runtime IDs to OCI image refs. A
 
 Model catalog manifests are also small JSON files. They describe downloadable artifacts, checksums, sizes, use-cases, runtime IDs, and llmfit metadata IDs. Shipping a model manifest does not install the model weights. It only makes the profile visible in the management UI and available to `InstallManifest`; the user still chooses to download it.
 
+For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
+Use `artifact` for one file or `artifacts` for an explicit list. Give every
+file in a multi-file profile a unique `role`. A llama.cpp vision profile
+typically needs both `model` and `mmproj`.
+
+When omitted, `profile_id` and `model_id` default to the manifest filename
+without `.json`. A single text GGUF defaults to the `llama-cpp` runtime, the
+`model` role and the installed filename `model.gguf`. Set `runtime_id`,
+`filename` and `use_cases` explicitly when those defaults do not fit. Use a
+`llmfit_model_id` that `llmfit-core` recognizes so the UI can estimate memory
+requirements on the user's machine. See the [runtime manifests](../manifests/runtimes)
+for the image references that each runtime ID selects.
+
 Catalog package upgrades should replace `/usr/share/aileron/manifests/models/` with the packaged manifest set, including removing stale JSON files that were dropped upstream. Do not remove user-downloaded model artifacts during a manifest package upgrade; those live under per-user model storage and are managed separately.
 
 If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each packaged filename must match the corresponding model manifest artifact `filename` field, and the manifest should be installed under `/usr/share/aileron/manifests/models/` or provided by a dependency.
 
 Do not pre-populate `$XDG_DATA_HOME/aileron/oci/` or `$XDG_DATA_HOME/aileron/models/` from a system package. Those directories are per-user daemon state and may contain user-selected profiles, rendered root filesystems, runtime metadata, permissions, and assignments.
 
-## Offline Deployment
+## Offline deployment
 
 Aileron resolves artifacts from user-managed paths first, then distro-managed system paths, then falls back to download when a user explicitly installs or updates online content.
 
@@ -141,9 +152,9 @@ The daemon verifies packaged model artifacts against manifest SHA-256 values bef
 
 System artifacts are read-only. Users can shadow a system profile or runtime by installing a user-managed copy with the same profile ID, model ID, or runtime store key. Deleting the user-managed copy reveals the packaged system copy again if it is still installed. The management UI labels artifacts as `System` or `User`; system-backed profiles and runtime images cannot be removed through Aileron.
 
-Traditional distro packages, live/install media, immutable OS images, rpm-ostree layers, NixOS configurations, transactional snapshots, and systemd-sysext extensions can all provide `/usr/lib/aileron` without creating per-user home directories or running per-user seeding scriptlets.
+Offline images can provide `/usr/lib/aileron` without creating home directories or running a setup script for each user.
 
-## User Data
+## User data
 
 By default, the daemon stores mutable data under `$XDG_DATA_HOME/aileron`, usually `~/.local/share/aileron`.
 
@@ -159,9 +170,7 @@ System manifests are discovered from `/usr/share/aileron/manifests` and `/etc/ai
 
 ## Services
 
-Enable these user services according to distro policy:
-
-- `aileron-daemon.service`
+Enable `aileron-daemon.service` according to distribution policy.
 
 The daemon listens on `$XDG_RUNTIME_DIR/aileron.socket`. The portal service connects to that socket and serves the public model interfaces over D-Bus.
 
@@ -169,7 +178,7 @@ The systemd user service starts `/usr/bin/aileron-daemon`; adjust `ExecStart=` f
 
 Do not run `aileron-daemon` as a system service. It manages per-user permissions, per-user model artifacts, per-user runtime images, and per-user application sessions.
 
-## OCI Runtime Execution
+## OCI runtime execution
 
 Aileron generates OCI bundles directly and starts them with `crun`.
 
@@ -189,7 +198,7 @@ The user store retains compressed blobs under `oci/cache/blobs/sha256/`. Pulls r
 
 The daemon renders OCI layouts to rootfs directories with the `ocirender` Rust crate. It does not require Podman, Docker, containerd, or a host container image store.
 
-## Hardware Access
+## Hardware access
 
 Runtime manifests map each runtime ID to image variants such as `cpu`, `cuda`, `rocm`, and `vulkan`. The daemon chooses the best variant detected on the host, falls back from CUDA or ROCm to Vulkan when available, and uses CPU as the final fallback. Intel GPUs use the existing `vulkan` variant rather than a separate `intel` variant. The llama.cpp and combined compatibility runtimes also retry cold start with reduced `N_GPU_LAYERS` values before moving to the next image candidate, unless the profile explicitly sets `N_GPU_LAYERS`.
 
@@ -210,13 +219,13 @@ Intel Vulkan acceleration requires render nodes such as `/dev/dri/renderD*` and 
 
 CUDA runtimes require a working host NVIDIA kernel driver and driver userspace libraries such as `libcuda.so.1`. Aileron discovers these libraries through `ldconfig -p` and common system library paths, then mounts them read-only into CUDA bundles under `/usr/local/nvidia/lib64`.
 
-## Network And Downloads
+## Network and downloads
 
 Aileron downloads two kinds of data at user request:
 
 - model artifacts declared in model manifests
 - OCI runtime images declared in runtime manifests
 
-Each model artifact manifest includes a URL, SHA-256, filename, and size. The daemon verifies model artifact hashes after download.
+Each downloadable model artifact needs a URL and SHA-256. Include `size_bytes` when known so the UI can show the download total. The daemon verifies the hash after download.
 
 Runtime images are fetched with `skopeo` from OCI registries. Distro policies differ on applications downloading executable runtime images at first use. If this is not acceptable for your distribution, package alternative runtime manifests pointing at distro-hosted or locally mirrored OCI images.

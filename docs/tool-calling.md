@@ -1,44 +1,23 @@
-# Tool Calling And Approval
+# Tool calls and approval
 
-Aileron supports tool-call-shaped guided generation, but tool execution is app-owned.
+The model can ask your app to run a tool. Your app decides whether to run it.
+The portal checks the app's permission to use the model. That permission does
+not authorize a calendar lookup, file change or other tool action.
 
-## Boundary
+## Handle a tool call
 
-The portal and daemon enforce access per app and capability. For example, `language.analyze` and `language.extract` both require the `language.generate` capability, including for guided output and tool continuations.
-
-Tool calls are different. The daemon and runtime may return `ToolCall` objects from guided generation, but they do not execute those tools. The portal forwards the tool call to the app. The app decides whether to reject it, ask the user, validate arguments, execute app-local code, and submit `ToolResult` objects back to the model.
-
-Each tool definition has `name`, `description`, and `schema_json`. `schema_json` is a JSON Schema object serialized as a string, describing the JSON object the model should put in `ToolCall.arguments_json`. For example, a calendar lookup tool might use `{"type":"object","required":["date"],"properties":{"date":{"type":"string"}}}`. Treat this as guidance for generation and app validation, not as permission: the app must parse `arguments_json`, validate it against its own registered schema, and reject unknown tools or invalid arguments before executing anything.
-
-```text
-app -> StreamRespondGuided(tools)
-portal -> daemon -> runtime
-runtime -> ToolCall(id, name, arguments_json)
-portal -> app
-app -> approve/validate/execute or reject
-app -> StreamSubmitToolResultsGuided(results)
-```
-
-## Demo Pattern
-
-The demo app intentionally asks for approval before local tool execution. Its approval dialog shows the tool name, model-supplied JSON arguments, and demo-specific safety context.
-
-This is an example app pattern, not a portal guarantee. Another app using the same API must implement its own confirmation and validation policy before executing tools.
-
-## App Responsibilities
-
-Apps that use tools should:
-
-- Register narrow tool definitions with clear descriptions and schemas.
-- Treat model-supplied arguments as untrusted input.
-- Ask for user approval before tools that read sensitive local state, write data, run commands, access the network, or affect other apps.
-- Show enough context for the user to make a decision, including the tool name, arguments, expected action, and whether the action is read-only or mutating.
-- Validate and constrain arguments before execution.
-- Reject unknown tools or unsafe argument combinations.
-- Send explicit tool results or cancellation information back to the model instead of silently continuing.
-
-## What The Portal Guarantees
-
-The portal guarantees that app access to model use cases goes through the desktop permission path. It does not guarantee per-tool consent, inspect tool schemas for safety, or run tools in a privileged broker.
-
-That split keeps app-specific authority in the app. It also means tool-using apps must make approval and validation part of their own UX and security model.
+1. Pass tool definitions to `StreamRespondGuided`. Give each tool a `name`,
+   `description` and `schema_json`. Serialize the JSON Schema for its arguments
+   as a string. For example, a calendar lookup can require a `date` string.
+2. When the portal returns a `ToolCall`, look up its name in your app's tool
+   registry. Parse `arguments_json` and validate it against the registered
+   schema. Reject unknown names, invalid arguments and actions the app does
+   not permit.
+3. Before reading sensitive data, writing files, running commands, using the
+   network or affecting another app, ask the user to approve the action. Show
+   what the tool will read or change. The demo's dialog shows the tool name,
+   the proposed arguments and the effect of running it.
+4. Execute the approved action in the app. Return a `ToolResult` with the
+   matching call ID through `StreamSubmitToolResultsGuided`. If the user
+   declines or the action fails, report that outcome in the result. Submit
+   the same guided fields or response schema used for the initial request.
