@@ -1,4 +1,3 @@
-/// Varlink handler for `aileron.Permissions`.
 use crate::state::SharedState;
 use crate::{observability, permissions::PermissionStore, request_execution};
 use aileron_varlink::aileron_Permissions::{
@@ -134,7 +133,6 @@ async fn set_permission_with_sync(
         {
             return result;
         }
-        // A visible denial must revoke access even if directory sync failed.
         let mut removed = Vec::new();
         if !allowed {
             guard.sessions.retain(|session_id, session| {
@@ -152,7 +150,6 @@ async fn set_permission_with_sync(
         }
         (removed, result)
     };
-    // Termination can wait for runtime locks. Never hold the state lock here.
     for session in removed {
         request_execution::terminate_active_container_handles_for_session(
             state,
@@ -336,7 +333,6 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved.check("app", "language.generate"), Some(false));
 
-        // Repeated denial is harmless; regranting never revives retained session IDs.
         set_permission(&state, "app", "language.generate", false, &path)
             .await
             .unwrap();
@@ -482,7 +478,6 @@ mod tests {
         });
         ready.await.unwrap();
 
-        // The pool is busy, but revocation must still publish cancellation.
         tokio::time::timeout(
             Duration::from_secs(2),
             set_permission(&state, "app", "language.generate", false, &path),

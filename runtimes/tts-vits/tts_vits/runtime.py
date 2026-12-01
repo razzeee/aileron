@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import socket
 import sys
 import time
-import traceback
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -72,7 +72,7 @@ class TransformersVitsAdapter:
                 self._model = VitsModel.from_pretrained(
                     str(model_dir), local_files_only=True, use_safetensors=True
                 ).eval()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise RuntimeErrorCode("model_unavailable", f"failed to load VITS model: {exc}") from exc
         self.sample_rate = int(getattr(self._model.config, "sampling_rate", 0))
         if not 8_000 <= self.sample_rate <= 192_000:
@@ -84,7 +84,7 @@ class TransformersVitsAdapter:
                 inputs = self._tokenizer(text, return_tensors="pt")
                 waveform = self._model(**inputs).waveform
             return waveform.detach().cpu().numpy()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             raise RuntimeErrorCode("inference_failed", "VITS inference failed") from exc
 
 
@@ -103,7 +103,9 @@ def validate_model_layout(model_dir: Path) -> None:
         )
     try:
         weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-    except Exception as exc:  # noqa: BLE001
+    except OSError as exc:
+        raise RuntimeErrorCode("model_unavailable", f"could not read Safetensors index: {exc}") from exc
+    except (ValueError, KeyError, TypeError) as exc:
         raise RuntimeErrorCode("model_unavailable", "invalid Safetensors index") from exc
     shards = sorted(set(weight_map.values())) if isinstance(weight_map, dict) else []
     if not shards or any(
@@ -206,8 +208,8 @@ def serve(channel, adapter):
             responses = handle_request(request, adapter)
         except RuntimeErrorCode as exc:
             responses = [error_response(request_id, exc)]
-        except Exception as exc:  # noqa: BLE001
-            traceback.print_exc(file=sys.stderr)
+        except Exception as exc:
+            logging.exception("VITS request %s failed", request_id)
             responses = [error_response(request_id, RuntimeErrorCode("inference_failed", str(exc)))]
         for response in responses:
             wire.reply(channel, response)

@@ -1,4 +1,3 @@
-/// Activity page — live list of active sessions, polled every 2 seconds.
 use gtk4::prelude::*;
 use gtk4::{Button, ListBox, ScrolledWindow};
 use libadwaita::prelude::*;

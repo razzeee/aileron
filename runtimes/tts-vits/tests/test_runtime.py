@@ -18,6 +18,15 @@ class FakeAdapter:
 
 
 class RuntimeTest(unittest.TestCase):
+    def test_unreadable_index_is_not_reported_as_malformed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            for name in ("config.json", "vocab.json", "model.safetensors.index.json"):
+                (path / name).touch()
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaisesRegex(runtime.RuntimeErrorCode, "could not read Safetensors index"):
+                    runtime.validate_model_layout(path)
+
     def test_single_file_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

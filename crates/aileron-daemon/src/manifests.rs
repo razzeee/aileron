@@ -1,4 +1,3 @@
-/// Runtime and model manifest storage, validation, and lookup.
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -357,8 +356,6 @@ impl RuntimeManifestStore {
     ) -> Vec<RuntimeCandidate> {
         let mut candidates =
             self.candidates_for_images(&profile.runtime_id, &profile.runtime_images, detected);
-        // Packaged profiles are reconstructed from the catalog. A catalog upgrade may
-        // precede the corresponding split rootfs packages on an offline system.
         if profile.source == "system"
             && matches!(
                 profile.runtime_id.as_str(),

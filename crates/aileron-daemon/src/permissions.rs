@@ -1,6 +1,3 @@
-/// Per-app, per-capability permission records.
-///
-/// Persisted at `$XDG_DATA_HOME/aileron/permissions.json`.
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -379,7 +376,6 @@ mod tests {
                 }
                 store.save_to_path(&path).unwrap();
                 let before = std::fs::read(&path).unwrap();
-                // A file cannot be the parent directory, even when running as root.
                 assert!(
                     store
                         .set_to_path("app", "case", allowed, &path.join("blocked"))

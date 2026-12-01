@@ -295,7 +295,7 @@ pub(crate) fn elapsed_ms(started_at: Instant) -> u64 {
 
 fn runtime_status_kind(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
-    if lower.contains("ready") {
+    if crate::container::runtime_is_ready(line) {
         "ready"
     } else if lower.contains("error") || lower.contains("failed") || lower.contains("panic") {
         "error"
@@ -332,7 +332,12 @@ mod tests {
 
     #[test]
     fn runtime_status_kind_classifies_status_without_returning_content() {
-        assert_eq!(runtime_status_kind("ready"), "ready");
+        assert_eq!(runtime_status_kind("[adapter] ready"), "ready");
+        assert_eq!(runtime_status_kind("ready"), "other");
+        assert_eq!(
+            runtime_status_kind("[llama-server] child: already loaded"),
+            "loading"
+        );
         assert_eq!(
             runtime_status_kind("loading model from /private/path"),
             "loading"

@@ -1,4 +1,3 @@
-//! Text generation through a container-private llama-server Unix socket.
 mod embeddings;
 mod gguf;
 mod measurement;
@@ -150,8 +149,6 @@ pub fn run() -> Result<()> {
             }
             continue;
         }
-        // The rendered HTTP body owns the input now. Keep only response context
-        // while decoding, especially for large base64 images and tool history.
         // Multimodal placeholder tokens alone cannot establish image identity.
         let session = req.prompt_cache_session.take().filter(|id| {
             !id.is_empty()
@@ -162,7 +159,6 @@ pub fn run() -> Result<()> {
                 })
         });
         body["cache_prompt"] = json!(session.is_some() && session == last_session);
-        // A failed or only partly evaluated turn must not authorize reuse.
         last_session = None;
         req.input = None;
         req.image = None;
@@ -198,7 +194,6 @@ pub fn run() -> Result<()> {
             send(
                 json!({"id":req.id,"error":"inference_failed","reason":format!("{error:#}"),"done":true}),
             )?;
-            // Broken transport state must not be reused or partially replayed.
             return Err(error);
         }
         last_session = session;

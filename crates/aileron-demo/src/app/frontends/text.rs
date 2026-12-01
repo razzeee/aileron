@@ -20,7 +20,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
     text_box.set_margin_start(12);
     text_box.set_margin_end(12);
 
-    // URL row
     let url_entry = Entry::builder()
         .placeholder_text("https://example.com/article")
         .hexpand(true)
@@ -31,7 +30,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
     url_row.append(&fetch_button);
     text_box.append(&url_row);
 
-    // Source text area
     let source_buffer = TextBuffer::new(None);
     let source_view = TextView::builder()
         .buffer(&source_buffer)
@@ -48,7 +46,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
             .build(),
     );
 
-    // Mode switch + action button
     let mode_row = Box::new(Orientation::Horizontal, 8);
     mode_row.append(&Label::builder().label("Mode").xalign(0.0).build());
     let mode_dropdown = DropDown::from_strings(&DemoMode::labels());
@@ -139,7 +136,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    // Output view
     let output_buffer = TextBuffer::new(None);
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -206,7 +202,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
             .build(),
     );
 
-    // ── Fetch handler ─────────────────────────────────────────────────────────
     {
         let url_entry = url_entry.clone();
         let source_buffer = source_buffer.clone();
@@ -231,7 +226,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    // ── Summarize handler ─────────────────────────────────────────────────────
     {
         let source_buffer = source_buffer.clone();
         let output_buffer = output_buffer.clone();
@@ -268,7 +262,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
                     keep_partial: keep_partial.is_active(),
                 });
 
-            // Channel: background thread sends tokens; glib main loop appends them.
             let (tx, rx) = std::sync::mpsc::channel::<DemoEvent>();
 
             let output_buffer_clone = output_buffer.clone();
@@ -279,7 +272,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let active_cancel_for_poll = Rc::clone(&active_cancel);
             let cancel_button = cancel_button_for_click.clone();
             let mut saw_token = false;
-            // Poll the receiver on the main loop.
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
                 loop {
                     match rx.try_recv() {
@@ -367,7 +359,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 glib::ControlFlow::Continue
             });
 
-            // Background thread: call StreamResponse and listen for signals.
             let error_tx = tx.clone();
             std::thread::spawn(move || {
                 let result = match mode {

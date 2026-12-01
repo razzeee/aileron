@@ -51,7 +51,6 @@ fn request_options(
 }
 
 async fn connection() -> anyhow::Result<zbus::Connection> {
-    // Keep the shared bus identity without running a blocking API on an async worker.
     Ok(relm4::spawn_blocking(portal_connection).await??)
 }
 
@@ -116,8 +115,6 @@ async fn run_operation(
             close_path(session, SESSION_IFACE)
         );
     }
-    // Publish completion only after clearing the old state, so a new operation
-    // cannot have its request/cancellation handle cleared by this worker.
     let _ = tx.send(result.unwrap_or_else(|error| Event::Error(friendly_error(&error))));
 }
 

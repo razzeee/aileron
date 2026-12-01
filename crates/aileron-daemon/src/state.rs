@@ -1,4 +1,3 @@
-/// Shared mutable daemon state.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +16,6 @@ pub type ActiveContainerEntry = (String, ContainerHandle, u64);
 pub type ActiveContainerRequests = HashMap<String, Vec<ActiveContainerEntry>>;
 pub type SharedActiveContainerRequests = Arc<StdMutex<ActiveContainerRequests>>;
 
-// Process-lifetime IDs: no reuse, including across sessions and registry removal.
 static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -85,8 +83,6 @@ impl NumberedRequests {
         if number <= self.last_admitted {
             return Err(AdmissionError::Invalid("request_number must increase"));
         }
-        // A terminal socket reply can reach the client just before its handler
-        // returns. Keep both flags distinct during that overlap.
         self.active.retain(|_, flag| flag.strong_count() != 0);
         if self.active.len() >= 16 {
             return Err(AdmissionError::Invalid("too many active numbered requests"));
@@ -190,7 +186,6 @@ impl SharedState {
     }
 
     pub fn cancel_session_requests(&self, session_id: &str) {
-        // Whenever both locks are needed, epochs precedes closed sessions.
         let mut epochs = self.7.lock().expect("request epoch mutex poisoned");
         self.3
             .lock()
@@ -208,8 +203,6 @@ impl SharedState {
         let mut epochs = self.7.lock().unwrap();
         let epoch = epochs.entry(session_id.to_owned()).or_default();
         *epoch = epoch.saturating_add(1);
-        // Snapshot and terminate before permitting capture of the new epoch.
-        // Do not enumerate again after releasing the lock: that could kill later work.
         let active = self.4.lock().expect("active request mutex poisoned");
         let handles: Vec<_> = active
             .get(session_id)
@@ -227,7 +220,6 @@ impl SharedState {
         let epochs = self.7.lock().expect("request epoch mutex poisoned");
         let closed = self.3.lock().expect("session cancellation mutex poisoned");
         let current = epochs.get(session_id).copied().unwrap_or(0);
-        // MAX is a permanent exhausted tombstone, never an admissible epoch.
         closed.contains(session_id) || current == u64::MAX || current != captured
     }
 
@@ -239,7 +231,6 @@ impl SharedState {
     }
 
     pub fn clear_session_cancelled(&self, session_id: &str) {
-        // Keep the epoch tombstone: reopening must not revive old guards.
         let _epochs = self.7.lock().expect("request epoch mutex poisoned");
         self.3
             .lock()
@@ -429,8 +420,6 @@ mod tests {
 
     #[test]
     fn registration_allocator_stops_before_reusing_an_id() {
-        // Exercise the production try_update protocol without modifying the
-        // process-global allocator or affecting concurrently running tests.
         let counter = AtomicU64::new(u64::MAX - 1);
         let allocate = || {
             counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {

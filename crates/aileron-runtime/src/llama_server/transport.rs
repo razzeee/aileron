@@ -23,7 +23,6 @@ impl Transport {
                 .no_proxy()
                 .redirect(Policy::none())
                 .connect_timeout(Duration::from_secs(2))
-                // Generation can take arbitrarily long; the daemon owns cancellation.
                 .timeout(None)
                 .build()
                 .context("create private server client")?,
@@ -152,8 +151,6 @@ mod tests {
                 let event = b"data: [DONE]\n\n";
                 write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n", event.len()).unwrap();
                 socket.write_all(event).unwrap();
-                // The response is complete. This connection closes without
-                // serving another request, even if a client has sent one.
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .unwrap();

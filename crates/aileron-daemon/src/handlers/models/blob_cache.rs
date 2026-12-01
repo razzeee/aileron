@@ -8,8 +8,6 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-// Serialize publication of blob names and their installed-image references with pruning.
-// Active transfers hold hard links in their private OCI layout, including during rendering.
 pub(super) fn lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|error| error.into_inner())
@@ -24,7 +22,6 @@ pub(super) fn seed(store: &Path, layout: &Path, manifest: Option<&OciManifest>) 
             digests.insert(descriptor.digest.clone());
         }
     } else if cache.join("blobs/sha256").is_dir() {
-        // If only Skopeo can select the platform, offer it all verified candidates.
         for entry in fs::read_dir(cache.join("blobs/sha256"))? {
             digests.insert(format!("sha256:{}", entry?.file_name().to_string_lossy()));
         }
@@ -68,7 +65,6 @@ pub(super) fn retain(store: &Path, layout: &Path, manifest: &OciManifest) -> Res
             if current.ino() == source.metadata()?.ino() {
                 continue;
             }
-            // The copy fetched a fresh blob (e.g. a corrupt cached copy failed verification).
             fs::remove_file(&target)?;
         }
         fs::hard_link(source, target)?;

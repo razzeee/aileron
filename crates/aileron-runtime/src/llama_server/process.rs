@@ -95,14 +95,12 @@ fn stop(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn diagnostic(line: &str) -> Option<&str> {
-    // The daemon recognizes *any* case-insensitive occurrence of this word.
-    (!line.to_ascii_lowercase().contains("ready")).then_some(line)
+fn diagnostic(line: &str) -> String {
+    format!("[llama-server] child: {}", line.trim_end())
 }
 
 fn drain(input: impl std::io::Read + Send + 'static) -> JoinHandle<()> {
     thread::spawn(move || {
-        // Bound each diagnostic chunk even when the child omits newlines.
         let mut input = BufReader::new(input);
         let mut line = Vec::new();
         while let Ok(bytes) = input.fill_buf() {
@@ -117,9 +115,7 @@ fn drain(input: impl std::io::Read + Send + 'static) -> JoinHandle<()> {
             line.extend_from_slice(&bytes[..n]);
             input.consume(n);
             if line.last() == Some(&b'\n') || line.len() == 8192 {
-                if let Some(text) = diagnostic(&String::from_utf8_lossy(&line)) {
-                    eprintln!("[llama-server] {}", text.trim_end());
-                }
+                eprintln!("{}", diagnostic(&String::from_utf8_lossy(&line)));
                 line.clear();
             }
         }
@@ -164,8 +160,6 @@ impl Server {
             .args([
                 "--parallel",
                 "1",
-                // Reuse only this live slot, never restore saved prompts
-                // from previous sessions or allocate a separate RAM cache.
                 "--cache-ram",
                 "0",
                 "--threads-http",
@@ -207,7 +201,6 @@ impl Server {
                 command.arg("--no-mmproj-offload");
             }
         }
-        // Only adapter-selected configuration may influence server listeners and loading.
         command.env_clear();
         for name in [
             "PATH",
@@ -261,7 +254,6 @@ impl Server {
         let signal_thread = thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 stop(&mut signal_child.lock().unwrap());
-                // The adapter can be blocked on stdin or HTTP. Reap before exit.
                 std::process::exit(128 + signal);
             }
         });
@@ -322,10 +314,14 @@ mod tests {
 
     #[test]
     fn child_logs_cannot_trigger_early_readiness() {
-        for line in ["ready", "server READY", "already loaded"] {
-            assert_eq!(diagnostic(line), None);
+        for line in [
+            "ready",
+            "[producer] ready",
+            "already loaded",
+            "loading tensors",
+        ] {
+            assert_eq!(diagnostic(line), format!("[llama-server] child: {line}"));
         }
-        assert_eq!(diagnostic("loading tensors"), Some("loading tensors"));
     }
 
     #[test]
@@ -397,8 +393,6 @@ mod tests {
         assert!(error.to_string().contains("timed out"), "{error}");
     }
 
-    // Run in a separate test process: the production signal handler exits after
-    // reaping, and must never install an exiting handler in the parent test run.
     #[test]
     fn signal_worker() {
         let Some(parent) = env::var_os("AILERON_SIGNAL_TEST_DIRECTORY") else {

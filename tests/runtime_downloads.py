@@ -217,7 +217,6 @@ def check(root, registry, daemon):
             assert "error" not in reply, reply
             return reply.get("parameters", {})
 
-    # Exercise Skopeo's own platform selection when the daemon's optional inspect fails.
     bin_dir = root / "bin"
     bin_dir.mkdir()
     skopeo = bin_dir / "skopeo"
@@ -360,7 +359,6 @@ exec "$REAL_SKOPEO" "$@"
             assert staged_blob.samefile(cached_engine)
             process.kill()
             process.wait(timeout=10)
-            # Only the orphaned copy still holds the shared lock.
             with (abandoned / "copy.lock").open() as lock:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -1,4 +1,3 @@
-/// Varlink service entry point for the daemon.
 use anyhow::Result;
 use std::io::{BufRead, BufReader};
 use std::os::fd::{BorrowedFd, OwnedFd};
@@ -28,7 +27,6 @@ pub async fn run(state: SharedState) -> Result<()> {
     let addr = aileron_ipc::varlink_address();
     info!("listening on {}", addr);
 
-    // Spawn idle container eviction every 60 s.
     {
         let state = state.clone();
         tokio::spawn(async move {

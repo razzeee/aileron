@@ -1,16 +1,3 @@
-/// Hardware accelerator detection.
-///
-/// Probes the host once at daemon startup and returns the best available
-/// image variant suffix to append to a base image ref:
-///
-///   `aileron/llama3.2-3b` → `aileron/llama3.2-3b:cuda`
-///
-/// Detection order (highest priority first):
-///   1. `AILERON_VARIANT` env var — explicit override
-///   2. CUDA  — `nvidia-smi` reports a GPU
-///   3. ROCm  — ROCm userspace reports a GPU
-///   4. Vulkan — `/dev/dri/renderD*` or `vulkaninfo` reports a hardware device
-///   5. CPU   — no accelerator detected
 use tracing::info;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,8 +41,13 @@ impl Variant {
 /// Run the hardware probe and return the best variant.
 /// This is cheap to call but involves subprocess spawns — call it once and
 /// store the result in [`crate::state::Inner`].
+/// Detection order (highest priority first):
+///   1. `AILERON_VARIANT` env var — explicit override
+///   2. CUDA  — `nvidia-smi` reports a GPU
+///   3. ROCm  — ROCm userspace reports a GPU
+///   4. Vulkan — `/dev/dri/renderD*` or `vulkaninfo` reports a hardware device
+///   5. CPU   — no accelerator detected
 pub fn detect() -> Variant {
-    // Explicit override.
     if let Ok(v) = std::env::var("AILERON_VARIANT") {
         let variant = match v.to_lowercase().as_str() {
             "cuda" => Variant::Cuda,

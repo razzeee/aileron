@@ -1,4 +1,3 @@
-/// Varlink handler for `aileron.Inference`.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -57,7 +56,6 @@ const STREAM_RESPONSE_MEDIA_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const IN_FLIGHT_MEDIA_MAX_BYTES: usize = 512 * 1024 * 1024;
 static IN_FLIGHT_MEDIA_BYTES: AtomicUsize = AtomicUsize::new(0);
 
-// Kept by the request, including while waiting for a container and serializing media.
 struct MediaBudget<'a> {
     used: &'a AtomicUsize,
     reserved: usize,
@@ -73,6 +71,12 @@ impl Default for MediaBudget<'_> {
 }
 
 impl MediaBudget<'_> {
+    fn reserve_media_payload(&mut self, raw_bytes: usize) -> Result<(), String> {
+        let base64_bytes = raw_bytes.div_ceil(3) * 4;
+        let encoded_copies = 3;
+        self.reserve(raw_bytes + encoded_copies * base64_bytes)
+    }
+
     fn reserve(&mut self, bytes: usize) -> Result<(), String> {
         self.used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -443,7 +447,6 @@ impl VarlinkInterface for InferenceHandler {
                 Ok((session_id, profile_id)) => {
                     let result = call.reply(session_id.clone(), profile_id, Some(true));
                     if result.is_err() {
-                        // The peer disappeared before receiving its private session ID.
                         self.state.0.lock().await.sessions.remove(&session_id);
                     }
                     result
@@ -2928,8 +2931,6 @@ fn profile_runtime_options(
     if !crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
         return runtime_options;
     }
-    // A container is pooled by profile, so size for every supported operation,
-    // including embeddings requested by a later session.
     if is_language_generation_use_case(use_case)
         && !profile.use_cases.is_empty()
         && profile
@@ -3127,9 +3128,7 @@ fn read_media_file(
         ));
     }
     let size = size as usize;
-    // Reserve raw bytes plus base64, its JSON value copy, and the serialized request
-    // before allocating. Read into a fixed-size buffer so growth cannot bypass the budget.
-    budget.reserve(size + 3 * size.div_ceil(3) * 4)?;
+    budget.reserve_media_payload(size)?;
     let mut data = vec![0; size];
     file.read_exact(&mut data)
         .map_err(|e| format!("failed to read media path {path}: {e}"))?;
@@ -3953,7 +3952,6 @@ mod tests {
             used: &used,
             reserved: 0,
         };
-        // Each request needs three raw bytes and three four-byte base64 copies.
         active.reserve(IN_FLIGHT_MEDIA_MAX_BYTES - 2 * 15).unwrap();
         std::thread::scope(|scope| {
             let requests = (0..2)
@@ -4002,7 +4000,6 @@ mod tests {
         let error = read_media_path(file.path().to_str().unwrap(), &mut queued).unwrap_err();
         assert!(error.contains("in-flight media exceeds memory budget"));
         assert_eq!(queued.reserved, 0);
-        // Raw bytes alone fit, but the complete reservation is one byte short.
         active.release(5 + 3 * 8 - 1);
         let error = read_media_path(file.path().to_str().unwrap(), &mut queued).unwrap_err();
         assert!(error.contains("in-flight media exceeds memory budget"));

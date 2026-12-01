@@ -7,8 +7,6 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-// The atomic replacement of the external metadata file is the commit point.
-// Its inode changes even when reinstalling the same digest.
 #[derive(Serialize, Deserialize)]
 struct Activation {
     new_rootfs_inode: u64,
@@ -65,11 +63,8 @@ pub(super) fn recover(store: &Path, key: &str) -> Result<()> {
     }
     let activation: Activation = serde_json::from_reader(fs::File::open(journal)?)?;
     let metadata = store.join("metadata").join(format!("{key}.json"));
-    activation.finish(
-        store,
-        key,
-        inode(&metadata)? != activation.old_metadata_inode,
-    )
+    let metadata_replaced = inode(&metadata)? != activation.old_metadata_inode;
+    activation.finish(store, key, metadata_replaced)
 }
 
 pub(super) fn pull_lock(store: &Path) -> Result<fs::File> {
@@ -112,7 +107,6 @@ pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
                 match lease.try_lock() {
                     Ok(()) => {}
                     Err(fs::TryLockError::WouldBlock) => {
-                        // This UUID belongs to an orphaned copy; no new pull reuses it.
                         std::thread::Builder::new().spawn(move || {
                             if let Err(error) = lease.lock().and_then(|()| remove_runtime_tree(&path)) {
                                 tracing::warn!(%error, path = %path.display(), "could not clean abandoned OCI layout");
@@ -148,7 +142,6 @@ pub(super) fn replace_runtime_rootfs(
         old_metadata_inode: inode(&metadata)?,
         had_rootfs: live.try_exists()?,
     };
-    // Stage the record outside activations: every entry in that directory is complete.
     let mut journal = tempfile::NamedTempFile::new_in(store.join("tmp"))?;
     serde_json::to_writer(&mut journal, &activation)?;
     journal.persist(dir.join(key))?;

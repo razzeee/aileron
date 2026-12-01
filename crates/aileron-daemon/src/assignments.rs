@@ -1,6 +1,3 @@
-/// Use-case -> installed profile assignments.
-///
-/// Persisted at `$XDG_DATA_HOME/aileron/assignments.json`.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

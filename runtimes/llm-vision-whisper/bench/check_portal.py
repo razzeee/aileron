@@ -143,7 +143,6 @@ def main():
                     process.terminate()
                     try: process.wait(timeout=5)
                     except subprocess.TimeoutExpired: process.kill();process.wait()
-                # Only this fixture's private crun namespace is inspected/removed.
                 listed=subprocess.run(["crun","list","--format","json"],env=env,capture_output=True,text=True)
                 for item in json.loads(listed.stdout or "[]"):
                     subprocess.run(["crun","delete","--force",item["id"]],env=env,capture_output=True)

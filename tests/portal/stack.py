@@ -98,7 +98,6 @@ def main():
         ExitStack() as stack,
     ):
         root = Path(temp)
-        # Do not inherit developer overrides, prompt helpers or activation paths.
         env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
         for key in (
             "HOME",
@@ -124,7 +123,6 @@ def main():
             AILERON_VARIANT="cpu",
             AILERON_OCI_STORE=str(root / "oci"),
             AILERON_CONTAINER_MEMORY="512m",
-            # Stalled container I/O must not starve the async dispatcher.
             TOKIO_WORKER_THREADS="1",
             XDG_CURRENT_DESKTOP="aileron-test",
             XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
@@ -184,7 +182,6 @@ def main():
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
-        # Use the actual compiled stub with its ELF libraries, not a protocol mock.
         rootfs = root / "oci/rootfs/aileron_stub_ci"
         rootfs.mkdir(parents=True)
         stub = binaries / "aileron-runtime-stub"
@@ -405,8 +402,6 @@ def main():
             ), tokens
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
 
-            # Exercise both guided methods through the real daemon/runtime, not
-            # only the frontend's Varlink contract fixture.
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
                 events = guided_events[name] = []
@@ -489,8 +484,6 @@ def main():
             print("PASS: speech and vision stream from sealed media through the real stub")
 
             if args.check_cancellation:
-                # Stop only our own container's stub, then wait for bytes in its
-                # socket receive queue. Cancellation must happen after dispatch.
                 stub_pid, pidfd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, pidfd)
 
@@ -509,8 +502,6 @@ def main():
                 def queued_at_runtime():
                     return bool(close_errors or (replies and runtime_has_input(stub_pid)))
 
-                # The runtime is stopped inside a later request. A delayed cancel
-                # for the first request on this session must leave it running.
                 surviving = xdp.Request(bus, interface)
                 interface.StreamResponse(
                     session.handle,
@@ -567,8 +558,6 @@ def main():
                     options={},
                 )
                 assert later.response == 0, later
-                # Disconnect a raw numbered peer without sending CancelRequest or
-                # closing the public session, while its runtime cannot reply.
                 pid, disconnected_fd = find_stub(daemon.pid, rootfs / "entrypoint")
                 stack.callback(os.close, disconnected_fd)
                 stack.callback(resume_stub, disconnected_fd)
@@ -690,7 +679,6 @@ def main():
                 for events in [tokens, *guided_events.values()]:
                     assert not any(str(event[0]) == request.handle for event in events)
 
-            # A new grant must not restore sessions invalidated by revocation.
             management(
                 "aileron.Permissions.SetAppPermission",
                 app_id=app_id,

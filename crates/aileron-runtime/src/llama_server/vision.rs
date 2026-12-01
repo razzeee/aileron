@@ -56,8 +56,6 @@ pub(super) fn encoded_image_part(text: &str) -> Result<Value> {
         text.len() <= MAX_IMAGE_BYTES.div_ceil(3) * 4,
         "image exceeds size limit"
     );
-    // Validate the whole encoding without retaining a second image-sized buffer
-    // or re-encoding already canonical input from the daemon.
     let mut decoder = base64::read::DecoderReader::new(text.as_bytes(), &STANDARD);
     let mut header = Vec::with_capacity(8);
     (&mut decoder).take(8).read_to_end(&mut header)?;

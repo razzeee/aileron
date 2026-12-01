@@ -1,4 +1,3 @@
-/// Permissions page: per-app capability toggles with last-used timestamps.
 use chrono::{DateTime, Local, TimeZone};
 use gtk4::prelude::*;
 use gtk4::{ListBox, ScrolledWindow};
@@ -136,8 +135,6 @@ fn refresh_permissions(list_box: &ListBox) {
                                 .map_err(|error| error.to_string())
                         });
                     if let Err(reason) = result {
-                        // A directory-sync failure may still have applied the change.
-                        // Re-read authoritative state instead of toggling it back.
                         refresh_permissions(&permissions_list);
                         let dialog = AlertDialog::builder()
                             .heading("Permission update failed")

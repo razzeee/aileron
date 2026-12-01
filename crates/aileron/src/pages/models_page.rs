@@ -1,4 +1,3 @@
-/// Profiles page — list installed profiles, add profiles, assign use-cases, delete.
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -103,7 +102,6 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     installed_page.set_vexpand(true);
     set_tab_content_margins(&installed_page);
 
-    // ── Installed profiles group ──────────────────────────────────────────────
     let models_group = PreferencesGroup::new();
     models_group.set_title("Installed profiles");
 
@@ -2107,8 +2105,6 @@ fn better_catalog_candidate<'a>(
         .find(|profile| profile.profile_id == assigned_profile_id)?;
     let current_score = comparable_task_fit_score(current, use_case)?;
 
-    // Library ordering also uses size, language preferences and heuristic ranks.
-    // Those alone do not establish an improvement over an installed model.
     catalog
         .iter()
         .filter(|candidate| candidate.profile_id != assigned_profile_id)
@@ -2350,7 +2346,6 @@ fn refresh_model_list(lists: &ModelLists) {
                 });
                 row.add_suffix(&details_btn);
 
-                // ── Assign button ─────────────────────────────────────────────
                 let assign_btn = Button::with_label("Assign");
                 assign_btn.set_valign(gtk4::Align::Center);
                 let profile_id_assign = model.profile_id.clone();
@@ -2371,7 +2366,6 @@ fn refresh_model_list(lists: &ModelLists) {
                     dialog.set_default_response(Some("assign"));
                     dialog.set_close_response("cancel");
 
-                    // Build a checkbox for each use-case this profile declares.
                     let vbox = Box::new(Orientation::Vertical, 4);
                     vbox.set_margin_top(12);
                     let checkboxes: Vec<(CheckButton, String)> = supported_use_cases
@@ -2422,7 +2416,6 @@ fn refresh_model_list(lists: &ModelLists) {
                 });
                 row.add_suffix(&assign_btn);
 
-                // ── Delete button ─────────────────────────────────────────────
                 let delete_btn = Button::with_label("Delete");
                 delete_btn.add_css_class("destructive-action");
                 delete_btn.set_valign(gtk4::Align::Center);
@@ -2477,7 +2470,6 @@ fn confirm_delete_profile(profile_id: String, lists: ModelLists, window: Option<
     dialog.present(window.as_ref());
 }
 
-/// Present conflict resolution only when assigning tasks requires a user decision.
 fn show_pull_result_dialog(
     window: Option<&gtk4::Window>,
     auto_assigned: Vec<String>,

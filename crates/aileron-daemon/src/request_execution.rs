@@ -1,9 +1,3 @@
-//! Daemon request execution lifecycle helpers.
-//!
-//! This module owns cancellation vocabulary for inference requests. Session
-//! closure and per-session request epochs stop both active and still-loading
-//! inference without cancelling later requests in the same session.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex as StdMutex};
 use std::thread;
@@ -315,8 +309,6 @@ mod tests {
         let unrelated = RequestCancellation::for_session(&state, "session-b");
         state.cancel_active_requests("session-a");
         assert!(first.is_cancelled());
-        // Legacy callbacks create their guard after receiving a token, which
-        // can happen after cancellation has advanced the session epoch.
         assert!(RequestCancellation::for_epoch(&state, "session-a", epoch).is_cancelled());
         assert!(!unrelated.is_cancelled());
         assert!(!RequestCancellation::for_session(&state, "session-a").is_cancelled());
@@ -362,7 +354,6 @@ mod tests {
         let newer = ActiveContainerRequest::new(&state, "profile", "a", handle.clone());
         let other = ActiveContainerRequest::new(&state, "profile", "b", handle.clone());
         thread::scope(|scope| {
-            // Move the actual RAII guard across threads; join fixes the interleaving.
             scope.spawn(move || drop(old)).join().unwrap();
         });
         assert_eq!(state.active_container_handles("profile", "a").len(), 1);
@@ -427,7 +418,6 @@ mod tests {
     async fn watcher_cancels_late_registration_but_not_a_new_epoch() {
         let state = shared_state();
         let old_epoch = state.request_epoch("a");
-        // Nothing was registered when cancellation took its snapshot.
         assert!(state.cancel_active_requests("a").is_empty());
         let old_handle = ContainerHandle::for_lifecycle_test();
         let new_handle = ContainerHandle::for_lifecycle_test();

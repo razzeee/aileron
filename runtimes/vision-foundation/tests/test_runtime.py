@@ -35,6 +35,11 @@ class RuntimeHelpersTest(unittest.TestCase):
         self.assertEqual(decoded.width, 2)
         self.assertEqual(decoded.height, 2)
 
+    def test_decode_image_does_not_blame_input_for_memory_failure(self):
+        with unittest.mock.patch.object(Image, "open", side_effect=MemoryError):
+            with self.assertRaises(MemoryError):
+                runtime.decode_image(b"image")
+
     def test_point_prompts_convert_normalized_coordinates_to_pixels(self):
         coords, labels = runtime.point_prompts([{"x": 0.25, "y": 0.5, "positive": False}], 200, 100)
 

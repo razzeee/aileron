@@ -109,7 +109,6 @@ pub(super) fn translate(
                     send(json!({"id":req.id,"token":text}))?;
                 }
             }
-            // reasoning_content is deliberately excluded from answer text and JSON.
             if let Some(reason) = choice.get("finish_reason").filter(|v| !v.is_null()) {
                 let reason = reason
                     .as_str()
@@ -138,8 +137,6 @@ pub(super) fn translate(
     if finish == "tool_calls" {
         terminal["tool_calls"] = tool_calls.finish(req)?;
         if !tool_reasoning.is_empty() {
-            // Internal continuation context, stripped by the daemon's public
-            // ToolCall conversion. Retain once per assistant turn, not per call.
             terminal["tool_calls"][0]["reasoning"] = json!(tool_reasoning);
         }
     } else if structured {

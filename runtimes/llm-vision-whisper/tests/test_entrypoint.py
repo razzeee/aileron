@@ -21,7 +21,6 @@ class EntrypointTests(unittest.TestCase):
                 "MODEL_PATH": model,
                 "MMPROJ_PATH": str(mmproj),
             }
-            # Intercept exec in the shell so the actual entrypoint selects the binary.
             return subprocess.run(
                 ["bash", "-c", 'exec() { printf "%s\\n" "$@"; exit 0; }; source "$1"',
                  "test-entrypoint", str(ENTRYPOINT)],
