@@ -3,11 +3,11 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
+import logging
 import os
 import socket
 import sys
 import tempfile
-import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,7 +98,7 @@ def decode_image(value: Any) -> DecodedImage:
     try:
         raw = value if isinstance(value, bytes) else base64.b64decode(value, validate=True)
         image = Image.open(io.BytesIO(raw)).convert("RGB")
-    except Exception as exc:  # noqa: BLE001 - stable protocol error hides decoder details.
+    except (ValueError, OSError, SyntaxError, Image.DecompressionBombError) as exc:
         raise RuntimeErrorCode("invalid_input", "image attachment must contain a valid PNG or JPEG") from exc
     return DecodedImage(image=image, width=image.width, height=image.height)
 
@@ -217,8 +217,8 @@ def handle_detect(request: dict[str, Any]) -> dict[str, Any]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             from ultralytics import YOLO
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeErrorCode("model_unavailable", "Ultralytics YOLO is not installed in this runtime image") from exc
+    except Exception as exc:
+        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics YOLO: {exc}") from exc
     try:
         with contextlib.redirect_stdout(sys.stderr):
             model = _model_cache.get("yolo", model_path, YOLO)
@@ -242,7 +242,7 @@ def handle_detect(request: dict[str, Any]) -> dict[str, Any]:
     except RuntimeErrorCode:
         _model_cache.clear()
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _model_cache.clear()
         raise RuntimeErrorCode("inference_failed", f"YOLO inference failed: {exc}") from exc
 
@@ -261,8 +261,8 @@ def handle_segment(request: dict[str, Any]) -> dict[str, Any]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             from ultralytics import SAM
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeErrorCode("model_unavailable", "Ultralytics SAM is not installed in this runtime image") from exc
+    except Exception as exc:
+        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics SAM: {exc}") from exc
     try:
         with contextlib.redirect_stdout(sys.stderr):
             model = _model_cache.get("sam", checkpoint, SAM)
@@ -325,7 +325,7 @@ def handle_segment(request: dict[str, Any]) -> dict[str, Any]:
     except RuntimeErrorCode:
         _model_cache.clear()
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _model_cache.clear()
         raise RuntimeErrorCode("inference_failed", f"SAM inference failed: {exc}") from exc
 
@@ -338,8 +338,8 @@ def handle_depth(request: dict[str, Any]) -> dict[str, Any]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             from ultralytics import YOLO
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeErrorCode("model_unavailable", "Ultralytics YOLO is not installed in this runtime image") from exc
+    except Exception as exc:
+        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics YOLO: {exc}") from exc
     try:
         with contextlib.redirect_stdout(sys.stderr):
             model = _model_cache.get("yolo", model_path, YOLO)
@@ -357,7 +357,7 @@ def handle_depth(request: dict[str, Any]) -> dict[str, Any]:
     except RuntimeErrorCode:
         _model_cache.clear()
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         _model_cache.clear()
         raise RuntimeErrorCode("inference_failed", f"YOLO depth inference failed: {exc}") from exc
 
@@ -397,8 +397,8 @@ def main() -> int:
                 response = handle_request(request)
             except RuntimeErrorCode as exc:
                 response = error_response(request_id, exc.code, exc.reason)
-            except Exception as exc:  # noqa: BLE001
-                traceback.print_exc(file=sys.stderr)
+            except Exception as exc:
+                logging.exception("Vision request %s failed", request_id)
                 response = error_response(request_id, "inference_failed", str(exc))
             wire.reply(channel, response)
     finally:
