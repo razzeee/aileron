@@ -645,6 +645,9 @@ impl VarlinkInterface for ModelsHandler {
                 });
             }
             let mut runtime_options = HashMap::new();
+            if runtime_id == manifests::SYSTEMONE_RUNTIME_ID {
+                runtime_options.insert("MODEL_PATH".into(), format!("/model/{filename}"));
+            }
             let mut model_id = generated_model_id(&runtime_id, &filename, &sha256);
             if matches!(runtime_id.as_str(), LLAMA_RUNTIME_ID | WHISPER_RUNTIME_ID) {
                 runtime_options.insert("MODEL_PATH".to_string(), format!("/model/{filename}"));
@@ -1029,6 +1032,9 @@ fn validate_profile_use_case_compatibility(profile: &Profile) -> anyhow::Result<
 }
 
 pub(super) fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> bool {
+    if !manifests::decision_mode_matches_use_case(runtime_id, use_case) {
+        return false;
+    }
     match runtime_id {
         WHISPER_RUNTIME_ID => manifests::WHISPER_USE_CASES.contains(&use_case),
         LLAMA_RUNTIME_ID => {
@@ -4613,6 +4619,20 @@ mod tests {
             assert!(!profile_supports_use_case(&profile, unsupported));
             assert!(validate_profile_use_case_compatibility(&profile).is_err());
         }
+    }
+
+    #[test]
+    fn classify_requires_a_decision_runtime_even_for_stale_profiles() {
+        for runtime in [LLAMA_RUNTIME_ID, COMBINED_RUNTIME_ID, "vision-foundation"] {
+            let profile = profile_with_runtime_and_use_cases(runtime, &["language.classify"]);
+            assert!(!profile_supports_use_case(&profile, "language.classify"));
+        }
+        let profile = profile_with_runtime_and_use_cases(
+            manifests::SYSTEMONE_RUNTIME_ID,
+            &["language.classify", "language.analyze"],
+        );
+        assert!(profile_supports_use_case(&profile, "language.classify"));
+        assert!(!profile_supports_use_case(&profile, "language.analyze"));
     }
 
     #[test]

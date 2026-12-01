@@ -1,0 +1,11 @@
+{
+  "runtime_id": "systemone",
+  "tier": "balanced",
+  "use_cases": ["language.classify"],
+  "artifact": {
+    "filename": "model.gguf",
+    "url": "https://huggingface.co/waseigo/elephant-1-decision-GGUF/resolve/6494b79c57cdac75edccf3661889975618175b3b/elephant-1-Q4_K_M.gguf",
+    "sha256": "5bc2a8f7c707da1680b49a3984a762478733f894eb38c9b4d07babf2f0004b6a",
+    "size_bytes": 5629111648
+  }
+}

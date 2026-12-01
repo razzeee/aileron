@@ -17,6 +17,9 @@ and listens on `$XDG_RUNTIME_DIR/aileron.socket`. If you only need the
 daemon, build it with `cargo build -p aileron-daemon --release`.
 For a persistent installation, see the [user service and install paths](distro-packaging.md#installed-files).
 
+To try classification, install `elephant-1-q4-k-m`, assign it to `language.classify`,
+and select **Classify** on the demo’s Text page.
+
 ## Enable the experimental portal
 
 In another terminal, build the patched frontend. Its build requires Meson

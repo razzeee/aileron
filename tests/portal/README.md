@@ -16,6 +16,11 @@ without editing the submodule or any existing build. It builds libdex 1.2.0
 with GDBus support into a local prefix, matching upstream CI.
 GLib 2.88 or newer is also required. Nothing is installed into system directories.
 
+For a local CPU classification check, add `--systemone MODEL_DIR ROOTFS` to the stack command.
+`MODEL_DIR` must contain the pinned Elephant `model.gguf`; `ROOTFS` must be the unpacked
+System One CPU image. This exercises manifest installation, automatic assignment and all
+three decision types through the public portal.
+
 ## Coverage
 
 `run_frontend.py` executes the existing `test_model_portals.py` suite,

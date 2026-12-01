@@ -52,6 +52,25 @@ For conversational features, keep stable instructions in the session and send th
 
 Generation methods accept an `execution_mode` option. Use `interactive` for user-visible work that should start promptly. Use `background` for work that may be delayed, deprioritized, preempted, or cancelled so interactive requests stay responsive and the system can reduce CPU/GPU pressure. Treat `RequestCancelled` for background work as a normal retry-later result.
 
+## Classification
+
+For `language.classify`, use version 2 or later of the `Language1` interface and call `Language1.StreamClassify(session, text, questions_json, options)`.
+Supply an empty session instruction string and put the decision instructions in each question:
+
+```json
+{
+  "route": {"type": "choice", "instructions": "Which team should handle this?", "criteria": {"billing": "Charges and refunds", "support": "Technical help"}},
+  "urgent": {"type": "noul", "instructions": "Does the sender ask for immediate action?"},
+  "priority": {"type": "score", "instructions": "How urgent is it?", "criteria": ["Can wait", "Today", "Immediately"]}
+}
+```
+
+Read `answers_json` from the successful request `Response`. It maps each question name
+to its answer: `choice` plus per-label probabilities, `noul` (probability of true),
+or `score` (expected zero-based level) plus per-level probabilities. Text is evaluated
+locally by the assigned System One profile. Classification sessions do not accept
+generation prompts or return free-form labels or explanations.
+
 ## Text generation
 
 Use task-specific language generation use cases with `StreamResponse`.
@@ -80,7 +99,7 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-All six prompt-driven language tasks require the same text-generation permission. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type` (`image/png` or `image/jpeg`). The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
+The five generation tasks share the `language.generate` permission with classification. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type` (`image/png` or `image/jpeg`). The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 

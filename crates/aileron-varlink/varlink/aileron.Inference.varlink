@@ -15,6 +15,10 @@ type EmbedOptions (
   execution_mode: string
 )
 
+type ClassifyOptions (
+  execution_mode: string
+)
+
 type GenerationOptions (
   maximum_response_tokens: ?int,
   temperature: ?float,
@@ -196,6 +200,9 @@ type RequestMeasurement (
 # embedding: the embedding vector for the supplied text
 # embedding_pipeline_id: stable compatibility id; only compare vectors with the same value
 method StreamEmbed(session_id: string, text: string, options: EmbedOptions, request_number: ?int) -> (embedding: []float, embedding_pipeline_id: string)
+
+# One text state and a JSON object of named System One choice, noul, or score questions.
+method StreamClassify(session_id: string, text: string, questions_json: string, options: ClassifyOptions, request_number: ?int) -> (answers_json: string)
 
 # Stream transcript or translation segments. Session must have been created with
 # use_case: speech.transcribe (verbatim, source language) or speech.translate (translated to English).

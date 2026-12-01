@@ -121,6 +121,8 @@ method GenerateStructuredStream(
   timing_passes: ?[]TimingPass
 )
 
+method Classify(id: string, text: string, questions: object, execution_mode: ?string) -> (id: string, result: string, done: bool)
+
 method Embed(id: string, prompt: string, execution_mode: ?string) -> (id: string, embedding: []float, done: bool)
 
 # Streaming call; set more to true.

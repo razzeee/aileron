@@ -1,6 +1,6 @@
 # LLM, Vision, And Whisper Runtime
 
-New profiles use `llama-cpp` for text, embeddings and projector-based vision, or `whisper-cpp` for transcription and translation. Build either image with `--target llama-cpp` or `--target whisper-cpp` using the commands below. Both run `/entrypoint` directly. CI publishes them alongside the combined image for each accelerator.
+New profiles use `llama-cpp` for generation, embeddings and projector-based vision, `systemone` for text classification, or `whisper-cpp` for transcription and translation. The `systemone` target pins a decision-capable llama-server and uses the private `/v1/systemone` endpoint with decision GGUF weights. These images run `/entrypoint` directly.
 
 The Runtime Images workflow reuses published dependency images by digest across releases. For distribution package updates, run it with `refresh_bases` enabled; to update an upstream image, change its pinned digest. The same workflow rebuilds all runtime images against the resulting bases.
 
@@ -36,7 +36,7 @@ All variants use the [same build arguments as CI and publication](build-args.jso
 
 ## Build
 
-Run from the repository root. Select `llama-cpp`, `whisper-cpp`, or the combined compatibility target. Podman needs `--format docker` to honor the Dockerfile's Bash `SHELL` directive.
+Run from the repository root. Select `llama-cpp`, `systemone`, `whisper-cpp`, or the combined compatibility target. Podman needs `--format docker` to honor the Dockerfile's Bash `SHELL` directive.
 
 ```bash
 variant=cpu

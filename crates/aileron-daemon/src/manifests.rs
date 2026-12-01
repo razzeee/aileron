@@ -9,11 +9,17 @@ use crate::hardware::Variant;
 use crate::profiles::{RuntimeCandidate, RuntimeImage};
 
 pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
+pub(crate) const SYSTEMONE_RUNTIME_ID: &str = "systemone";
+
 pub(crate) const WHISPER_RUNTIME_ID: &str = "whisper-cpp";
 pub(crate) const COMBINED_RUNTIME_ID: &str = "llm-vision-whisper";
 pub(crate) const WHISPER_USE_CASES: [&str; 2] = ["speech.transcribe", "speech.translate"];
 pub(crate) const LLAMA_VISION_USE_CASES: [&str; 2] = ["vision.describe", "vision.ocr"];
 pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
+
+pub(crate) fn decision_mode_matches_use_case(runtime_id: &str, use_case: &str) -> bool {
+    (runtime_id == SYSTEMONE_RUNTIME_ID) == (use_case == "language.classify")
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeManifestStore {
@@ -923,7 +929,6 @@ fn default_language_use_cases() -> Vec<&'static str> {
     vec![
         "language.summarize",
         "language.rephrase",
-        "language.classify",
         "language.extract",
         "language.analyze",
     ]
@@ -1868,7 +1873,20 @@ mod tests {
             }
             let manifest = read_model_manifest_path(&path)
                 .expect("profile library model manifest should be valid");
-            if manifest.runtime_id != "vision-foundation" {
+            if manifest.runtime_id == SYSTEMONE_RUNTIME_ID {
+                assert_eq!(manifest.use_cases, ["language.classify"]);
+            } else {
+                assert!(
+                    !manifest
+                        .use_cases
+                        .iter()
+                        .any(|token| token == "language.classify")
+                );
+            }
+            if !matches!(
+                manifest.runtime_id.as_str(),
+                "vision-foundation" | SYSTEMONE_RUNTIME_ID
+            ) {
                 assert!(!manifest.llmfit_model_id.is_empty());
                 assert!(
                     crate::llmfit_metadata::find(&manifest.llmfit_model_id).is_some(),

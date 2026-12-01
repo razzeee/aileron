@@ -9,7 +9,6 @@
     "language.summarize",
     "language.translate",
     "language.rephrase",
-    "language.classify",
     "language.extract",
     "language.analyze",
     "language.embed",

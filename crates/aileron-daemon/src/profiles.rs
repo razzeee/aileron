@@ -61,7 +61,10 @@ pub struct ProfileStore {
 impl ProfileStore {
     pub fn load() -> Result<Self> {
         let dir = profiles_dir();
-        let system_profiles = load_system_profiles()?;
+        let system_profiles = load_system_profiles(
+            &crate::manifests::manifest_dirs(),
+            &system_data_dir().join("models"),
+        )?;
         if !dir.exists() {
             return Ok(Self {
                 profiles: HashMap::new(),
@@ -80,6 +83,7 @@ impl ProfileStore {
                 .with_context(|| format!("read profile {}", path.display()))?;
             let mut profile: Profile = serde_json::from_str(&data)
                 .with_context(|| format!("parse profile {}", path.display()))?;
+            profile.retain_compatible_use_cases();
             if profile.supports_use_case("speech.translate")
                 && let Some(manifest_path) =
                     crate::manifests::find_model_manifest(&profile.profile_id)?
@@ -142,6 +146,12 @@ impl ProfileStore {
 }
 
 impl Profile {
+    fn retain_compatible_use_cases(&mut self) {
+        self.use_cases.retain(|token| {
+            crate::manifests::decision_mode_matches_use_case(&self.runtime_id, token)
+        });
+    }
+
     pub(crate) fn gguf_model_hash(&self) -> Option<&ArtifactHash> {
         self.artifact_hashes
             .iter()
@@ -265,10 +275,6 @@ pub fn model_dir(model_id: &str) -> PathBuf {
     data_dir().join("models").join(model_id)
 }
 
-pub fn system_model_dir(model_id: &str) -> PathBuf {
-    system_data_dir().join("models").join(model_id)
-}
-
 pub fn system_data_dir() -> PathBuf {
     std::env::var("AILERON_SYSTEM_DATA_DIR")
         .map(PathBuf::from)
@@ -306,9 +312,12 @@ fn default_source() -> String {
     "user".to_string()
 }
 
-fn load_system_profiles() -> Result<HashMap<String, Profile>> {
+fn load_system_profiles(
+    manifest_dirs: &[PathBuf],
+    model_dir: &Path,
+) -> Result<HashMap<String, Profile>> {
     let mut profiles = HashMap::new();
-    for dir in crate::manifests::manifest_dirs() {
+    for dir in manifest_dirs {
         let models_dir = dir.join("models");
         if !models_dir.exists() {
             continue;
@@ -322,7 +331,7 @@ fn load_system_profiles() -> Result<HashMap<String, Profile>> {
                 continue;
             }
             let manifest = crate::manifests::read_model_manifest_path(&path)?;
-            let artifact_dir = system_model_dir(&manifest.model_id);
+            let artifact_dir = model_dir.join(&manifest.model_id);
             if !artifact_dir.is_dir()
                 || !system_artifacts_match(&artifact_dir, &manifest.artifacts)?
             {
@@ -330,6 +339,7 @@ fn load_system_profiles() -> Result<HashMap<String, Profile>> {
             }
 
             let mut profile = manifest.into_profile(artifact_dir);
+            profile.retain_compatible_use_cases();
             profile.installed_at = "system".to_string();
             profile.source = "system".to_string();
             profiles
@@ -583,6 +593,32 @@ mod tests {
         assert!(system_artifacts_match(&dir, &artifacts).expect("hash artifacts"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn system_profiles_only_advertise_tasks_the_runtime_can_serve() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = root.path().join("catalog");
+        let models = root.path().join("models");
+        std::fs::create_dir_all(catalog.join("models")).unwrap();
+        for runtime in ["llama-cpp", "systemone"] {
+            let artifact = models.join(runtime);
+            std::fs::create_dir_all(&artifact).unwrap();
+            std::fs::write(artifact.join("model.gguf"), b"model").unwrap();
+            let manifest = serde_json::json!({
+                "runtime_id": runtime,
+                "use_cases": ["language.summarize", "language.classify"],
+                "artifact": {"url":"https://example.invalid/model.gguf", "sha256":"9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4"}
+            });
+            std::fs::write(
+                catalog.join("models").join(format!("{runtime}.json")),
+                manifest.to_string(),
+            )
+            .unwrap();
+        }
+        let profiles = load_system_profiles(&[catalog], &models).unwrap();
+        assert_eq!(profiles["llama-cpp"].use_cases, ["language.summarize"]);
+        assert_eq!(profiles["systemone"].use_cases, ["language.classify"]);
     }
 
     #[test]
