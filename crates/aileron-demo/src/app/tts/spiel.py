@@ -22,6 +22,8 @@ def main():
     errors = []
     output = sys.stdout.buffer
 
+    # A fixed format lets consecutive phrases share one WAV header even if
+    # the desktop selects voices with different native sample rates.
     sink = Gst.parse_bin_from_description(
         f"audioconvert ! audioresample ! {sys.argv[1]} ! "
         "appsink name=pcm sync=false emit-signals=true",
