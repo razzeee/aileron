@@ -219,6 +219,7 @@ def main():
                 }
             )
         )
+        # No <standard_session_servicedirs/>: even accidental activation stays isolated.
         bus_path = root / "bus"
         config = root / "bus.conf"
         config.write_text(

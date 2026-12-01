@@ -3401,6 +3401,7 @@ async fn install_model_files(
     tokio::pin!(acquire);
     let _guard = loop {
         ensure_install_not_cancelled(state, profile_id).await?;
+        // Keep our queue position while polling the CancelInstall flag.
         tokio::select! {
             guard = &mut acquire => break guard,
             _ = tokio::time::sleep(Duration::from_millis(100)) => {}
