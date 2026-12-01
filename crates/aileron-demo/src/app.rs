@@ -1,4 +1,3 @@
-/// aileron-demo — sandboxed GTK4 article summarizer.
 mod blocking_portal;
 mod frontends;
 pub(crate) mod tool_demo;
@@ -454,8 +453,6 @@ fn fetch_article_text(url: &str) -> anyhow::Result<String> {
 }
 
 fn strip_html(html: &str) -> String {
-    // Drop <script>…</script> and <style>…</style> blocks (case-insensitive,
-    // including tags with attributes like <style media="screen">).
     let mut s = html.to_string();
     for tag in &["script", "style"] {
         let open = format!("<{}", tag);
@@ -484,7 +481,6 @@ fn strip_html(html: &str) -> String {
         s = out;
     }
 
-    // Strip remaining tags; emit newline for block-level close tags.
     let block_close = [
         "</p>",
         "</div>",
@@ -526,8 +522,6 @@ fn strip_html(html: &str) -> String {
     }
     let _ = s_lower;
 
-    // Return from the first substantial paragraph (>200 chars) that doesn't
-    // look like boilerplate (cookie notices, nav menus, etc.).
     let boilerplate_hints = ["cookie", "privacy", "login", "register", "newsletter"];
     let paragraphs: Vec<&str> = output
         .split('\n')
@@ -553,10 +547,7 @@ fn strip_html(html: &str) -> String {
         .pipe(decode_html_entities)
 }
 
-/// Decode common HTML entities. stdlib-only, no external crate.
 fn decode_html_entities(s: String) -> String {
-    // Named entities ordered longest-first within each group to avoid
-    // partial matches (e.g. &amp; before &a).
     const NAMED: &[(&str, &str)] = &[
         ("&amp;", "&"),
         ("&lt;", "<"),
@@ -574,49 +565,37 @@ fn decode_html_entities(s: String) -> String {
         ("&trade;", "™"),
     ];
 
-    let mut result = s;
-    // Named entities.
-    for (entity, replacement) in NAMED {
-        result = result.replace(entity, replacement);
-    }
-    // Decimal numeric entities: &#NNN;
-    let mut out = String::with_capacity(result.len());
-    let mut chars = result.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '&' && chars.peek() == Some(&'#') {
-            chars.next(); // consume '#'
-            let mut digits = String::new();
-            let hex = chars.peek() == Some(&'x') || chars.peek() == Some(&'X');
-            if hex {
-                chars.next();
-            }
-            while let Some(&d) = chars.peek() {
-                if d == ';' {
-                    chars.next();
-                    break;
-                }
-                if d.is_ascii_alphanumeric() {
-                    digits.push(d);
-                    chars.next();
-                } else {
-                    break;
-                }
-            }
-            let codepoint = if hex {
-                u32::from_str_radix(&digits, 16).ok()
-            } else {
-                digits.parse::<u32>().ok()
-            };
-            if let Some(c) = codepoint.and_then(char::from_u32) {
-                out.push(c);
-            } else {
-                out.push_str(if hex { "&#x" } else { "&#" });
-                out.push_str(&digits);
-            }
-        } else {
-            out.push(ch);
+    let mut remaining = s.as_str();
+    let mut out = String::with_capacity(s.len());
+    while let Some(start) = remaining.find('&') {
+        out.push_str(&remaining[..start]);
+        let entity = &remaining[start..];
+        if let Some(&(name, replacement)) = NAMED.iter().find(|(name, _)| entity.starts_with(name))
+        {
+            out.push_str(replacement);
+            remaining = &entity[name.len()..];
+            continue;
         }
+        if let Some(number) = entity.strip_prefix("&#") {
+            let (digits, radix) = number
+                .strip_prefix(['x', 'X'])
+                .map_or((number, 10), |s| (s, 16));
+            let end = digits
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(digits.len());
+            if let Some(c) = u32::from_str_radix(&digits[..end], radix)
+                .ok()
+                .and_then(char::from_u32)
+            {
+                out.push(c);
+                remaining = digits[end..].strip_prefix(';').unwrap_or(&digits[end..]);
+                continue;
+            }
+        }
+        out.push('&');
+        remaining = &entity[1..];
     }
+    out.push_str(remaining);
     out
 }
 
@@ -1171,7 +1150,6 @@ fn concise_error(message: &str) -> String {
     message.to_string()
 }
 
-/// Call `StreamResponse` on the portal and forward token signals via `tx`.
 fn summarize_streaming(
     text: &str,
     tx: std::sync::mpsc::Sender<DemoEvent>,
@@ -1192,8 +1170,6 @@ fn summarize_streaming(
         DemoMode::Summarize.instructions(),
     )?;
 
-    // Subscribe to ModelLoading before generation, so no signals are missed
-    // during the model load.
     let mut loading_iter = sig_proxy.receive_signal("ModelLoading")?;
     let loading_session_handle = session_handle.clone();
     let tx_loading = tx.clone();
@@ -1214,8 +1190,6 @@ fn summarize_streaming(
 
     let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
 
-    // Subscribe before generation and consume concurrently. The D-Bus method
-    // reply only marks stream completion; tokens are delivered as signals.
     let mut token_iter = sig_proxy.receive_signal("TokenReceived")?;
     let token_session_handle = session_handle.clone();
     let tx_tokens = tx.clone();
@@ -3028,6 +3002,14 @@ mod tests {
     };
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn html_entities_are_decoded_once() {
+        assert_eq!(
+            super::decode_html_entities("&lt;&amp;lt; &#65; &amp;#65; &#xzz;".into()),
+            "<&lt; A &#65; &#xzz;"
+        );
+    }
 
     #[test]
     fn metric_depth_is_normalized_only_for_display() {
