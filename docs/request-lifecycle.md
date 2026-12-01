@@ -1,23 +1,25 @@
 # Request cancellation and registration lifetime
 
-Request epochs never wrap. `u64::MAX` permanently rejects new work for that
-session. Closing a session advances its epoch; reopening retains that history
-so an old token cannot become valid again. Epoch tombstones consume one map
-entry per cancelled/closed session for the process lifetime.
+The daemon tracks each session's requests with an epoch. Closing the session
+advances its epoch. Reopening the same session ID preserves the epoch so an
+old request token cannot become valid again. The daemon keeps one map entry
+per cancelled or closed session until the process exits. Once the epoch reaches
+`u64::MAX`, the daemon rejects all new work for that session.
 
-Cancellation holds the epoch mutex while advancing the epoch and snapshotting
-and marking active handles terminating. The async handler retires and waits on
-that snapshot, rather than enumerating again after newer requests can capture
-their epoch. When both locks are needed, epochs precede closed sessions.
+The cancellation handler holds the epoch mutex while it advances the epoch,
+records the active handles and marks them for termination. It then retires
+those handles and waits for them. Looking up the handles again could include
+a newer request. When taking both locks, acquire the epoch lock before the
+closed-session lock.
 
-Each active registration gets a process-lifetime, non-reusing atomic ID. RAII
-cleanup removes only that ID, even if a newer registration uses the same handle.
-Allocator exhaustion panics before insertion rather than reusing an ID.
+Each registration receives a unique ID from an atomic counter. Dropping its
+guard removes only that ID, even if a newer registration uses the same handle.
+If the counter runs out of IDs, the allocator panics before insertion.
 
-The API remains cooperative. A request registered after the cancellation
-snapshot relies on its guard or polling watcher; termination latency is not
-bounded. Shared containers can affect other sessions when terminated. The
-session-close path assumes callers do not concurrently reopen the same ID.
+Cancellation is cooperative. A request that registers after the snapshot
+relies on its guard or polling watcher to detect cancellation. There is no
+deadline for termination. Stopping a shared container can interrupt other
+sessions. Callers must not reopen a session ID while closing it.
 
 Regression coverage exercises the real mutexes, RAII cleanup across threads,
 snapshot ordering, late registration watchers, close/reopen and exhaustion:

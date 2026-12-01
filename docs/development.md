@@ -1,0 +1,80 @@
+# Run Aileron from source
+
+Run these commands from the repository root. You need Rust, `pkg-config`,
+D-Bus development headers, GTK 4 and libadwaita development headers. The
+daemon needs `skopeo` to fetch images and `crun` to run them. To test
+permission prompts, install `zenity` or `kdialog`.
+
+## Start the daemon
+
+```sh
+cargo build --workspace --release
+./target/release/aileron-daemon
+```
+
+Leave the daemon running. It reads the repository's `manifests/` directory
+and listens on `$XDG_RUNTIME_DIR/aileron.socket`. If you only need the
+daemon, build it with `cargo build -p aileron-daemon --release`.
+For a persistent installation, see the [user service and install paths](distro-packaging.md#installed-files).
+
+## Enable the experimental portal
+
+In another terminal, build the patched frontend. Its build requires Meson
+and the [portal's build dependencies](../xdg-desktop-portal/README.md).
+The frontend disables the model interfaces by default.
+
+```sh
+git submodule update --init xdg-desktop-portal
+meson setup xdg-desktop-portal/build-aileron xdg-desktop-portal
+meson compile -C xdg-desktop-portal/build-aileron
+systemctl --user stop xdg-desktop-portal.service
+XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
+  xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal --replace -v
+```
+
+Keep the frontend running while testing. If the system portal reclaims
+`org.freedesktop.portal.Desktop`, restart the patched frontend. After testing,
+stop the patched frontend and run `systemctl --user start xdg-desktop-portal.service`.
+
+## Run the demo
+
+Open `./target/release/aileron`. On the Models page, install a profile that
+supports `language.summarize` and assign it to that task. Run
+`cargo run -p aileron-demo` and select **Summarize**. On first use, the portal
+asks whether the app can generate text. You can change the decision on the
+Permissions page.
+
+### Read summaries aloud
+
+The demo uses the voice selected by libspiel for read-aloud and WAV export.
+Host installations need PyGObject, the Spiel 1.0 and GStreamer 1.0 typelibs,
+`pw-play` and a Spiel speech provider. Neither operation needs an Aileron
+speech model.
+
+The demo Flatpak can use host eSpeak, Piper and Mimic 3 providers. For another
+provider, replace `PROVIDER_BUS_NAME` with its exact session bus name:
+
+```sh
+flatpak override --user --talk-name=PROVIDER_BUS_NAME org.aileron.Demo
+```
+
+Flatpak keeps separate voice preferences. To copy the host's default voice:
+
+```sh
+flatpak run --command=gsettings org.aileron.Demo set org.monotonous.libspiel default-voice \
+    "$(gsettings get org.monotonous.libspiel default-voice)"
+```
+
+## Interface references
+
+The [portal interface definitions](../xdg-desktop-portal/data) specify the
+D-Bus methods and signals for apps. The management UI talks directly to the
+daemon through its [Varlink interfaces](../crates/aileron-varlink/varlink).
+The daemon starts one container per active profile and speaks the
+[runtime protocol](runtime-protocol.md) inside it. Closing a session releases
+the session. Other sessions can reuse the container until its idle timeout,
+which defaults to five minutes.
+
+The [portal integration tests](../tests/portal/README.md) run a private
+frontend and daemon with the [stub runtime](../runtimes/stub/README.md).
+They do not require a model download or a change to your desktop portal.

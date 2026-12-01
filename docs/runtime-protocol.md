@@ -1,15 +1,13 @@
-# Runtime Varlink Protocol
+# Runtime Varlink protocol
 
-Aileron runtimes implement the private [aileron.Runtime Varlink interface](../crates/aileron-runtime-wire/aileron.Runtime.varlink). The daemon passes one connected `AF_UNIX/SOCK_STREAM` socket as file descriptor 0 through crun. Read requests and send replies on that same socket. There is no listener or socket path. Stderr is for logs and startup status.
-
-Once initialized, write `[runtime-name] ready` to stderr.
+Implement the private [aileron.Runtime Varlink interface](../crates/aileron-runtime-wire/aileron.Runtime.varlink) on file descriptor 0. The daemon passes a connected Unix stream socket through `crun`. Read requests and write replies on that socket. After loading the model, write `[runtime-name] ready` to stderr. Use stderr for logs and startup status.
 
 The daemon and all shipped runtimes use the same Rust implementation in
 `aileron-runtime-wire`. The vision and VITS images include its CPython
 extension. To run their adapters or benchmark clients from a source checkout,
 add `$(sh runtimes/build-python-wire.sh)` to `PYTHONPATH`.
 
-## Container Contract
+## Frames and file descriptors
 
 - Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
 - Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data. Return errors using the `aileron.Runtime.Failed` error with the error fields in `parameters`.
@@ -33,7 +31,7 @@ Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference
 
 The daemon can include `prompt_cache_session` on a generation request. The llama-server adapter may reuse an already evaluated text prefix from the last successful generation in the same session. It uses the existing single model slot without a separate prompt archive. Applications still submit the full input each time. Missing session IDs, a switch of session, image inputs, and intervening embedding requests do not reuse the prefix.
 
-## Common Fields
+## Request IDs
 
 Every call includes an `id` in its parameters:
 
@@ -47,9 +45,9 @@ Every response contains:
 {"id":"request-id"}
 ```
 
-The daemon may pipeline unrelated requests in future versions. Runtimes should not assume request IDs are sequential UUIDs or meaningful beyond correlation.
+Treat `id` as an opaque string. Echo it in every reply to the request.
 
-## Text Generation
+## Text generation
 
 Request:
 
@@ -157,7 +155,7 @@ scheduling/preemption but has no fixed per-token delay in the server.
 An incomplete or invalid structured answer instead returns
 `schema_validation_failed` and leaves the runtime available for another request.
 
-## Request Measurement
+## Request measurement
 
 The optional `measure_request` operation takes the same `system`, `prompt`,
 `input`, `max_tokens`, reasoning options, `tools`, and `response_format` as an
@@ -190,7 +188,7 @@ validation and server errors are reported without a partial count; an invalid
 count or missing capacity returns `measurement_failed`. Other runtimes may
 reject this optional operation.
 
-## Structured Generation
+## Structured generation
 
 Request:
 
@@ -232,7 +230,7 @@ Response:
 
 The daemon-side validator supports the schema subset used by guided generation: `type`, `required`, `properties`, `items`, `minItems`, `maxItems`, `minLength`, `maxLength`, `minimum`, `maximum`, `enum`, and `additionalProperties: false`. `$ref`, `allOf`, `anyOf`, and `oneOf` are intentionally unsupported.
 
-## Structured Snapshot Streaming
+## Structured snapshot streaming
 
 Request:
 
@@ -273,7 +271,7 @@ Response:
 
 `snapshot` is a string containing JSON. Every snapshot must satisfy the requested schema because the daemon validates each one before forwarding it. Runtimes that cannot produce true partial structured output may emit the same valid object once as an initial snapshot and once as the final snapshot.
 
-## Tool Calling
+## Tool calls
 
 Tool execution is app-mediated. Runtimes may request tool calls, but the daemon never executes them; it forwards calls to the app-facing API and later forwards app-supplied results back to the runtime.
 
@@ -381,7 +379,7 @@ Response (single event):
 
 `embedding` is a flat array of floats. The daemon supplies `embedding_pipeline_id` to applications as the compatibility boundary for vector search; apps that persist vectors should store it and only compare vectors whose pipeline ids match. The pipeline id is derived from the assigned profile's model, runtime, artifact, runtime image, and runtime option metadata.
 
-## Audio Transcription And Translation
+## Audio transcription and translation
 
 Request:
 
@@ -411,7 +409,7 @@ Response uses the same token stream shape as text generation. ASR runtimes may e
 {"id":"request-id","token":"world","done":true}
 ```
 
-## Speech Synthesis
+## Speech synthesis
 
 Request:
 
@@ -441,7 +439,7 @@ The response descriptor contains interleaved PCM. The first non-empty event decl
 
 The first version accepts `s16le`, one or two channels, sample rates from 8 kHz through 192 kHz, and at most 256 KiB of PCM per event. Every chunk must end on a complete interleaved sample frame. Metadata changes, inline PCM, oversized chunks, empty successful output, and EOF before the terminal event are runtime failures and are not forwarded to applications.
 
-## Image Description
+## Image description
 
 Request:
 
@@ -495,7 +493,7 @@ Response uses the same token stream shape as text generation:
 {"id":"request-id","token":"Invoice #4815 - Total: $42.00","done":true}
 ```
 
-## Image Detection
+## Image detection
 
 Request:
 
@@ -523,7 +521,7 @@ Response parameters contain normalized object boxes:
 
 Coordinates are normalized to `0.0..1.0` relative to the image dimensions, where `x` and `y` are the top-left corner.
 
-## Image Segmentation
+## Image segmentation
 
 Request:
 
@@ -562,7 +560,7 @@ Response parameters contain promptable masks. Each `mask` references a sealed at
 {"id":"request-id","done":true,"masks":[{"label":"cat","confidence":0.9,"x":0.1,"y":0.1,"width":0.5,"height":0.6,"mask":{"fd":0,"size":68},"mask_width":1,"mask_height":1}]}
 ```
 
-## Image Depth
+## Image depth
 
 Request:
 
@@ -586,7 +584,7 @@ Response parameters contain row-major, nonnegative estimated distances. `unit` i
 {"id":"request-id","done":true,"depth":{"width":2,"height":2,"values":[0.5,1.5,3.0,7.0],"unit":"meter","minimum":0.5,"maximum":7.0}}
 ```
 
-## Error Responses
+## Error responses
 
 Runtimes should use stable, machine-readable `error` codes and put details in `reason`:
 
@@ -618,9 +616,9 @@ For `context_window_exceeded`, runtimes should include count-only context teleme
 
 `prompt_tokens` is the token count for the evaluated prompt or embedding input. `max_tokens` is the requested output budget and may be omitted for non-generating requests such as `embed`. `context_tokens` is the active model context size. `operation` is a short runtime-defined label such as `generate`, `generate_continuation`, or `embed`. Do not include prompt text or user content in these fields.
 
-## Security Assumptions
+## Security assumptions
 
-The daemon runs runtimes with a hardened generated OCI runtime configuration:
+The daemon applies these restrictions to each runtime:
 
 - no network
 - read-only root filesystem

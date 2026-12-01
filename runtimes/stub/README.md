@@ -41,4 +41,4 @@ Publish the image ref through a runtime manifest file such as `/usr/share/ailero
 
 ## Model Profile
 
-The stub does not need real artifacts. Install it through a manifest with an empty `artifacts` list; see the root README end-to-end test.
+The stub needs no model files. Use a model manifest with an empty `artifacts` list. The [portal integration tests](../../tests/portal/README.md) run the stub with a private frontend and daemon.
