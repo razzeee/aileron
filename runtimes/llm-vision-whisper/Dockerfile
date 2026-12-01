@@ -72,15 +72,15 @@ COPY crates ./crates
 COPY runtimes/llm-vision-whisper/build-adapter.sh /build-adapter.sh
 
 FROM runtime-builder AS llama-adapter
-RUN --mount=type=cache,id=aileron-runtime-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=aileron-runtime-registry-root,target=/root/.cargo/registry \
-    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},target=/src/target \
+RUN --mount=type=cache,id=aileron-runtime-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=aileron-runtime-registry-root,sharing=locked,target=/root/.cargo/registry \
+    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
     bash /build-adapter.sh aileron-runtime-llm-llama-server llama-server
 
 FROM runtime-builder AS whisper-adapter
-RUN --mount=type=cache,id=aileron-runtime-registry,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=aileron-runtime-registry-root,target=/root/.cargo/registry \
-    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},target=/src/target \
+RUN --mount=type=cache,id=aileron-runtime-registry,sharing=locked,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=aileron-runtime-registry-root,sharing=locked,target=/root/.cargo/registry \
+    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
     bash /build-adapter.sh aileron-runtime-asr-whisper-cpp whisper
 
 FROM ${FINAL_IMAGE} AS runtime-base
