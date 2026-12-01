@@ -77,6 +77,7 @@ fn handle_transcribe(
     params.set_print_timestamps(false);
     params.set_no_timestamps(true);
     params.set_translate(req.task.as_deref() == Some("translate"));
+    params.set_no_context(true);
     match req.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
         Some(language) => params.set_language(Some(language)),
         None => params.set_language(None),

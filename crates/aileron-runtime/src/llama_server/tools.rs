@@ -164,19 +164,11 @@ pub(super) fn apply(req: &Request, body: &mut Value) -> Result<()> {
                 messages.push(json!({"role":"tool","tool_call_id":result["id"],"content":content}));
             }
             if let Some(followup) = round.get("followup").filter(|v| !v.is_null()) {
-                let mut request: Request = serde_json::from_value(
+                let request: Request = serde_json::from_value(
                     json!({"type":"generate", "prompt":followup["prompt"], "input":followup["input"]}),
                 )?;
-                request.system = Some(String::new());
-                let converted = super::request::convert(&request)?;
-                messages.extend(
-                    converted["messages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|message| message["role"] != "system")
-                        .cloned(),
-                );
+                let converted = super::request::convert_with_default_system(&request, None)?;
+                messages.extend(converted["messages"].as_array().unwrap().iter().cloned());
             }
         }
     } else {

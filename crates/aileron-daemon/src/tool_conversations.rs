@@ -12,6 +12,10 @@ pub struct ToolConversation {
 }
 
 impl ToolConversation {
+    pub fn pending_context(&self) -> Option<&Value> {
+        self.pending.as_ref().map(|(context, _)| context)
+    }
+
     pub fn cancel(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.pending = None;

@@ -40,6 +40,7 @@ pub(super) fn reply_error(
     error: GenerationError,
 ) -> varlink::Result<()> {
     match error {
+        GenerationError::UnsupportedInput(reason) => call.reply_unsupported_input(reason),
         GenerationError::SessionNotFound(id) => call.reply_session_not_found(id),
         GenerationError::ModelUnavailable(reason) => call.reply_model_unavailable(reason),
         GenerationError::InvalidOptions(reason) => call.reply_invalid_generation_options(reason),
@@ -173,6 +174,23 @@ pub(super) async fn measure(
         .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()))
 }
 
+fn require_media_grants(
+    media: &MediaKinds,
+    resolved: &ResolvedSessionRuntime,
+) -> Result<(), GenerationError> {
+    if media.image && !resolved.prompt_grants.contains(&PromptInput::Image) {
+        return Err(GenerationError::InvalidInput(
+            "image input requires an authorized image-to-text session capability".into(),
+        ));
+    }
+    if media.audio && !resolved.prompt_grants.contains(&PromptInput::Audio) {
+        return Err(GenerationError::InvalidInput(
+            "audio input requires an authorized audio-prompt session capability".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn generate(
     state: &SharedState,
     request: Request,
@@ -205,11 +223,13 @@ async fn generate(
     .await
     .map_err(GenerationError::from)?;
     let guided = request.fields.is_some();
-    if !request.media_paths.is_empty() && !resolved.image_input {
-        return Err(GenerationError::InvalidInput(
-            "image input requires an authorized image-to-text session capability".into(),
-        ));
-    }
+    let media = if request.media_paths.is_empty() {
+        super::MediaKinds::default()
+    } else {
+        super::media_references(&request.input, request.media_paths.len() as i64)
+            .map_err(GenerationError::InvalidInput)?
+    };
+    require_media_grants(&media, &resolved)?;
     let mut media_budget = MediaBudget::default();
     let input = if guided {
         normalize_guided_input(&request.input, &request.media_paths, &mut media_budget)
@@ -233,10 +253,15 @@ async fn generate(
             .get(&request.session_id)
             .ok_or_else(|| GenerationError::SessionNotFound(request.session_id.clone()))?;
         let conversation = session.tools.clone();
-        if !request.media_paths.is_empty() {
+        if media.image {
             let _ = guard
                 .permissions
-                .touch(&resolved.app_id, "vision.image_to_text");
+                .touch(&resolved.app_id, PromptInput::Image.capability());
+        }
+        if media.audio {
+            let _ = guard
+                .permissions
+                .touch(&resolved.app_id, PromptInput::Audio.capability());
         }
         conversation
     };
@@ -306,6 +331,41 @@ async fn generate(
                     .map(varlink_tool_definition)
                     .collect(),
             );
+            let check_support = |parts: &MediaKinds| {
+                let metadata = container.runtime_metadata.as_ref();
+                if parts.audio && !metadata.is_some_and(|m| m["audio_prompts"] == true) {
+                    return Err(GenerationError::UnsupportedInput("loaded runtime does not support audio prompts".into()));
+                }
+                if parts.image && !metadata.and_then(|m| m["image_prompts"].as_bool()).unwrap_or(resolved.legacy_image_support) {
+                    return Err(GenerationError::UnsupportedInput("loaded runtime does not support image prompts".into()));
+                }
+                Ok(())
+            };
+            check_support(&media)?;
+            let mut epoch = 0;
+            if guided && !measure {
+                let prompt = runtime.prompt.as_deref().unwrap_or_default();
+                let input = runtime.input.as_deref();
+                let (turn_epoch, context) = if let Some(results) = request.results {
+                    let results: Vec<_> = results.into_iter().map(varlink_tool_result).collect();
+                    let conversation = conversation.lock().unwrap();
+                    if let Some(context) = conversation.pending_context() {
+                        super::audio::reserve_replay_media(context, &mut media_budget).map_err(GenerationError::InvalidInput)?;
+                    }
+                    let (epoch, context) = conversation.continue_with(&results, prompt, input)
+                        .map_err(|e| GenerationError::InvalidInput(e.to_string()))?;
+                    drop(conversation);
+                    let replay = super::audio::validated_replay_media(&context).map_err(GenerationError::InvalidInput)?;
+                    require_media_grants(&replay, &resolved)?;
+                    check_support(&replay)?;
+                    runtime.tool_results = Some(results);
+                    (epoch, context)
+                } else {
+                    conversation.lock().unwrap().start(prompt, input)
+                };
+                epoch = turn_epoch;
+                runtime.tool_context = Some(context);
+            }
             if measure {
                 let mut measurement = None;
                 container
@@ -334,25 +394,6 @@ async fn generate(
                 return measurement
                     .map(Some)
                     .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()));
-            }
-            let prompt = runtime.prompt.as_deref().unwrap_or_default();
-            let input = runtime.input.as_deref();
-            let (epoch, context) = if let Some(results) = request.results {
-                let results: Vec<_> = results.into_iter().map(varlink_tool_result).collect();
-                let prepared = conversation
-                    .lock()
-                    .unwrap()
-                    .continue_with(&results, prompt, input)
-                    .map_err(|e| GenerationError::InvalidInput(e.to_string()))?;
-                runtime.tool_results = Some(results);
-                prepared
-            } else if guided {
-                conversation.lock().unwrap().start(prompt, input)
-            } else {
-                (0, Value::Null)
-            };
-            if guided {
-                runtime.tool_context = Some(context);
             }
             let mut reply_error = None;
             let execution_start = std::time::Instant::now();
