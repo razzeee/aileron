@@ -297,7 +297,6 @@ async fn generate(
             runtime.include_reasoning = options.include_reasoning;
             runtime.execution_mode = Some(mode.as_str().into());
             runtime.response_format = schema.clone().map(|schema| ResponseFormat {
-                r#type: "json_schema".into(),
                 schema,
             });
             runtime.tools = Some(

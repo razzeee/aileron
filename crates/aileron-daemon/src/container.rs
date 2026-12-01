@@ -328,7 +328,7 @@ pub struct AudioChunk {
     pub sample_format: String,
 }
 
-fn runtime_is_ready(line: &str) -> bool {
+pub(crate) fn runtime_is_ready(line: &str) -> bool {
     let mut words = line.split_whitespace();
     words
         .next()
@@ -664,7 +664,6 @@ impl Container {
         req.prompt = Some(prompt.to_string());
         req.max_tokens = Some(max_tokens);
         req.response_format = Some(ResponseFormat {
-            r#type: "json_schema".to_string(),
             schema: schema.clone(),
         });
         self.call(&req, None)?;
@@ -692,7 +691,6 @@ impl Container {
         req.max_tokens = Some(max_tokens);
         req.execution_mode = Some(execution_mode.to_string());
         req.response_format = Some(ResponseFormat {
-            r#type: "json_schema".to_string(),
             schema: schema.clone(),
         });
         req.tools = if tools.is_empty() { None } else { Some(tools) };
@@ -747,7 +745,6 @@ impl Container {
         req.temperature = temperature;
         req.execution_mode = Some(execution_mode.to_string());
         req.response_format = Some(ResponseFormat {
-            r#type: "json_schema".to_string(),
             schema: schema.clone(),
         });
         req.tools = if tools.is_empty() { None } else { Some(tools) };
@@ -1330,7 +1327,6 @@ pub fn benchmark_write_request_for_use_case(
             req.max_tokens = Some(256);
             req.execution_mode = Some("interactive".to_string());
             req.response_format = Some(ResponseFormat {
-                r#type: "json_schema".to_string(),
                 schema: serde_json::json!({
                     "type": "object",
                     "required": ["summary"],
@@ -1346,7 +1342,6 @@ pub fn benchmark_write_request_for_use_case(
             req.max_tokens = Some(256);
             req.execution_mode = Some("interactive".to_string());
             req.response_format = Some(ResponseFormat {
-                r#type: "json_schema".to_string(),
                 schema: serde_json::json!({
                     "type": "object",
                     "required": ["answer"],
@@ -3149,8 +3144,8 @@ pub enum InputPart {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "type", rename = "json_schema")]
 pub(crate) struct ResponseFormat {
-    pub(crate) r#type: String,
     pub(crate) schema: Value,
 }
 
@@ -3191,9 +3186,22 @@ mod tests {
 
     #[test]
     fn readiness_ignores_progress_logs() {
+        assert!(!runtime_is_ready("[llama-server] child: already loaded"));
         assert!(!runtime_is_ready("[model] weights not ready yet"));
         assert!(!runtime_is_ready("[] ready"));
         assert!(runtime_is_ready("[adapter] ready model=test"));
+    }
+
+    #[test]
+    fn response_format_serializes_the_json_schema_discriminator() {
+        let schema = serde_json::json!({"type": "object"});
+        let format = ResponseFormat {
+            schema: schema.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(format).unwrap(),
+            serde_json::json!({"type":"json_schema","schema":schema})
+        );
     }
 
     #[test]
