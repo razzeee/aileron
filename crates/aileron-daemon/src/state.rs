@@ -101,9 +101,24 @@ impl NumberedRequests {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptInput {
+    Image,
+    Audio,
+}
+
+impl PromptInput {
+    pub fn capability(self) -> &'static str {
+        match self {
+            Self::Image => "vision.image_to_text",
+            Self::Audio => "language.audio_input",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub image_input: bool,
+    pub prompt_grants: HashSet<PromptInput>,
     pub numbered_requests: NumberedRequests,
     pub tools: Arc<StdMutex<crate::tool_conversations::ToolConversation>>,
     pub session_id: String,

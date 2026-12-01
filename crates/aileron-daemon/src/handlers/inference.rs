@@ -10,6 +10,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use uuid::Uuid;
+mod audio;
 mod generation;
 mod schema;
 use aileron_varlink::aileron_Inference::{Call_GetReasoningCapabilities, GenerationOptions};
@@ -21,7 +22,7 @@ use crate::container::{
 use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
 use crate::request_execution::{self, ActiveContainerRequest, RequestCancellation};
-use crate::state::{AdmissionError, SharedState};
+use crate::state::{AdmissionError, PromptInput, SharedState};
 #[allow(unused_imports)]
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects.
 use aileron_varlink::aileron_Inference::{
@@ -106,7 +107,8 @@ impl Drop for MediaBudget<'_> {
 
 #[derive(Clone)]
 struct ResolvedSessionRuntime {
-    image_input: bool,
+    legacy_image_support: bool,
+    prompt_grants: std::collections::HashSet<PromptInput>,
     request_id: Uuid,
     cancellation: RequestCancellation,
     app_id: String,
@@ -464,31 +466,39 @@ impl VarlinkInterface for InferenceHandler {
         media_count: i64,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            if let Err(reason) = check_image_references(&input_json, media_count) {
-                return call.reply_invalid_input(reason);
+            match enable_prompt_input(
+                &self.state,
+                session_id,
+                &input_json,
+                media_count,
+                PromptInput::Image,
+            )
+            .await
+            {
+                Ok(()) => call.reply(),
+                Err(error) => error.reply(call),
             }
-            let mut guard = self.state.0.lock().await;
-            let Some(session) = guard.sessions.get(&session_id) else {
-                return call.reply_session_not_found(session_id);
-            };
-            if let Err(reason) = ensure_language_generation_use_case(&session.use_case) {
-                return call.reply_invalid_input(reason);
-            }
-            let profile = guard.profiles.get(&session.profile_id);
-            if !profile.is_some_and(|p| {
-                p.supports_use_case("vision.describe")
-                    || p.supports_use_case("vision.ocr")
-                    || p.artifact_hashes.iter().any(|a| a.role == "mmproj")
-            }) {
-                return call
-                    .reply_invalid_input("session profile does not support image input".into());
-            }
-            let app_id = session.app_id.clone();
-            match authorize_capability(&mut guard, &app_id, "vision.image_to_text") {
-                Ok(()) => {
-                    guard.sessions.get_mut(&session_id).unwrap().image_input = true;
-                    call.reply()
-                }
+        })
+    }
+
+    fn enable_audio_input(
+        &self,
+        call: &mut dyn aileron_varlink::inference::Call_EnableAudioInput,
+        session_id: String,
+        input_json: String,
+        media_count: i64,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            match enable_prompt_input(
+                &self.state,
+                session_id,
+                &input_json,
+                media_count,
+                PromptInput::Audio,
+            )
+            .await
+            {
+                Ok(()) => call.reply(),
                 Err(error) => error.reply(call),
             }
         })
@@ -541,24 +551,49 @@ impl VarlinkInterface for InferenceHandler {
         request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match stream_transcription(
+            let result = stream_transcription(
                 &self.state,
-                call,
                 session_id,
                 request_number,
-                audio_path,
+                TranscriptionInput::Single(audio_path),
                 options,
+                call.wants_more(),
+                |_, token, event| {
+                    call.set_continues(event != ClipEvent::BatchComplete);
+                    call.reply(token)
+                },
             )
-            .await
-            {
-                Ok(()) => Ok(()),
-                Err(SpeechError::SessionNotFound(id)) => call.reply_session_not_found(id),
-                Err(SpeechError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
-                Err(SpeechError::InvalidInput(reason)) => call.reply_invalid_input(reason),
-                Err(SpeechError::Failed(reason)) => reply_generation_failure(call, reason),
-                Err(SpeechError::Reply(e)) => Err(e),
-            }
+            .await;
+            call.set_continues(false);
+            result.or_else(|error| error.reply(call))
         })
+    }
+
+    fn stream_transcribe_clips(
+        &self,
+        call: &mut dyn aileron_varlink::inference::Call_StreamTranscribeClips,
+        session_id: String,
+        media_paths: Vec<String>,
+        options: SpeechOptions,
+        request_number: Option<i64>,
+    ) -> varlink::Result<()> {
+        if !call.wants_more() {
+            return call.reply_invalid_input("clip batches require a streaming call".into());
+        }
+        let result = self.rt.block_on(stream_transcription(
+            &self.state,
+            session_id,
+            request_number,
+            TranscriptionInput::Clips(media_paths),
+            options,
+            true,
+            |index, token, event| {
+                call.set_continues(event != ClipEvent::BatchComplete);
+                call.reply(index as i64, token, event != ClipEvent::Fragment)
+            },
+        ));
+        call.set_continues(false);
+        result.or_else(|error| error.reply(call))
     }
 
     fn stream_synthesize(
@@ -570,16 +605,9 @@ impl VarlinkInterface for InferenceHandler {
         request_number: Option<i64>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match stream_synthesis(&self.state, call, session_id, request_number, text, options)
+            stream_synthesis(&self.state, call, session_id, request_number, text, options)
                 .await
-            {
-                Ok(()) => Ok(()),
-                Err(SpeechError::SessionNotFound(id)) => call.reply_session_not_found(id),
-                Err(SpeechError::ModelUnavailable(reason)) => call.reply_model_unavailable(reason),
-                Err(SpeechError::InvalidInput(reason)) => call.reply_invalid_input(reason),
-                Err(SpeechError::Failed(reason)) => reply_generation_failure(call, reason),
-                Err(SpeechError::Reply(e)) => Err(e),
-            }
+                .or_else(|error| error.reply(call))
         })
     }
 
@@ -794,16 +822,7 @@ impl VarlinkInterface for InferenceHandler {
         self.rt.block_on(async {
             match embedding_vector(&self.state, session_id, request_number, text, options).await {
                 Ok(result) => call.reply(result.embedding, result.pipeline_id),
-                Err(GenerationError::SessionNotFound(id)) => call.reply_session_not_found(id),
-                Err(GenerationError::ModelUnavailable(reason)) => {
-                    call.reply_model_unavailable(reason)
-                }
-                Err(GenerationError::InvalidOptions(reason)) => {
-                    call.reply_invalid_generation_options(reason)
-                }
-                Err(GenerationError::InvalidInput(reason)) => call.reply_invalid_input(reason),
-                Err(GenerationError::Failed(reason)) => reply_generation_failure(call, reason),
-                Err(GenerationError::Reply(e)) => Err(e),
+                Err(error) => generation::reply_error(call, error),
             }
         })
     }
@@ -886,6 +905,7 @@ impl VarlinkInterface for InferenceHandler {
 }
 
 enum SessionAdmissionError {
+    SessionNotFound(String),
     PermissionPromptRequired(String, String),
     PermissionDenied(String, String),
     ModelUnavailable(String),
@@ -895,6 +915,7 @@ enum SessionAdmissionError {
 impl SessionAdmissionError {
     fn reply(self, call: &mut dyn VarlinkCallError) -> varlink::Result<()> {
         match self {
+            Self::SessionNotFound(id) => call.reply_session_not_found(id),
             Self::PermissionPromptRequired(app, capability) => {
                 call.reply_permission_prompt_required(app, capability)
             }
@@ -905,6 +926,42 @@ impl SessionAdmissionError {
             Self::InvalidInput(reason) => call.reply_invalid_input(reason),
         }
     }
+}
+
+async fn enable_prompt_input(
+    state: &SharedState,
+    session_id: String,
+    input: &str,
+    media_count: i64,
+    kind: PromptInput,
+) -> Result<(), SessionAdmissionError> {
+    match kind {
+        PromptInput::Image => {
+            check_image_references(input, media_count)
+                .map_err(SessionAdmissionError::InvalidInput)?;
+        }
+        PromptInput::Audio
+            if media_references(input, media_count)
+                .map_err(SessionAdmissionError::InvalidInput)?
+                .audio => {}
+        _ => {
+            return Err(SessionAdmissionError::InvalidInput(
+                "prompt lacks the requested input modality".into(),
+            ));
+        }
+    };
+    let mut guard = state.0.lock().await;
+    let session = guard
+        .sessions
+        .get(&session_id)
+        .ok_or_else(|| SessionAdmissionError::SessionNotFound(session_id.clone()))?;
+    ensure_language_generation_use_case(&session.use_case)
+        .map_err(SessionAdmissionError::InvalidInput)?;
+    let app_id = session.app_id.clone();
+    authorize_capability(&mut guard, &app_id, kind.capability())?;
+    let session = guard.sessions.get_mut(&session_id).unwrap();
+    session.prompt_grants.insert(kind);
+    Ok(())
 }
 
 async fn create_session_record(
@@ -946,7 +1003,7 @@ async fn create_session_record(
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
-        image_input: false,
+        prompt_grants: Default::default(),
         numbered_requests: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
@@ -1023,13 +1080,26 @@ fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str)
     None
 }
 
+enum TranscriptionInput {
+    Single(String),
+    Clips(Vec<String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipEvent {
+    Fragment,
+    ClipComplete,
+    BatchComplete,
+}
+
 async fn stream_transcription(
     state: &SharedState,
-    call: &mut dyn Call_StreamTranscribe,
     session_id: String,
     request_number: Option<i64>,
-    audio_path: String,
+    input: TranscriptionInput,
     options: SpeechOptions,
+    wants_more: bool,
+    mut emit: impl FnMut(usize, String, ClipEvent) -> varlink::Result<()>,
 ) -> Result<(), SpeechError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
@@ -1040,77 +1110,135 @@ async fn stream_transcription(
     .map_err(SpeechError::from)?;
     let task = ensure_speech_use_case(&resolved.use_case).map_err(SpeechError::InvalidInput)?;
     let mut media_budget = MediaBudget::default();
-    let audio_bytes =
-        read_media_path(&audio_path, &mut media_budget).map_err(SpeechError::InvalidInput)?;
-    let terminal = with_locked_container(
-        "StreamTranscribe",
+    let batch = matches!(&input, TranscriptionInput::Clips(_));
+    let paths = match input {
+        TranscriptionInput::Single(path) => vec![path],
+        TranscriptionInput::Clips(paths) => paths,
+    };
+    if !(1..=8).contains(&paths.len()) {
+        return Err(SpeechError::InvalidInput(
+            "expected one to eight audio clips".into(),
+        ));
+    }
+    let mut remaining = STREAM_RESPONSE_MEDIA_MAX_BYTES;
+    let mut clips = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let bytes =
+            read_media_path_with_limit(path, &mut media_budget, remaining).map_err(|error| {
+                tracing::debug!(index, %error, "could not read audio input");
+                SpeechError::InvalidInput(format!(
+                    "clip {index}: could not read audio within the input limit"
+                ))
+            })?;
+        remaining -= bytes.len() as u64;
+        let mut silent = batch;
+        if batch {
+            let (samples, trailing) = bytes.as_chunks::<4>();
+            if samples.is_empty() || !trailing.is_empty() {
+                return Err(SpeechError::InvalidInput(format!(
+                    "clip {index}: expected nonempty, complete f32le samples"
+                )));
+            }
+            for sample in samples {
+                let sample = f32::from_le_bytes(*sample);
+                if !sample.is_finite() {
+                    return Err(SpeechError::InvalidInput(format!(
+                        "clip {index}: invalid PCM sample"
+                    )));
+                }
+                silent &= sample == 0.0;
+            }
+        }
+        clips.push((bytes, silent));
+    }
+    let validate_silent_hint =
+        !options.source_language_hint.is_empty() && clips.iter().all(|(_, silent)| *silent);
+    with_locked_container(
+        if batch {
+            "StreamTranscribeClips"
+        } else {
+            "StreamTranscribe"
+        },
         state,
         &session_id,
         resolved.clone(),
         execution_mode,
         SpeechError::Failed,
         |container, _handle, _spawned| {
-            let wants_more = call.wants_more();
-            let mut pending_token: Option<String> = None;
-            let mut reply_error: Option<varlink::Error> = None;
-            let mut cancelled = false;
+            for (index, (audio_bytes, silent)) in clips.into_iter().enumerate() {
+                if resolved.cancellation.is_cancelled() {
+                    return Err(SpeechError::Failed(
+                        request_execution::request_cancelled_reason(),
+                    ));
+                }
+                let completion = if index + 1 == paths.len() {
+                    ClipEvent::BatchComplete
+                } else {
+                    ClipEvent::ClipComplete
+                };
+                if silent && !(index == 0 && validate_silent_hint) {
+                    emit(index, String::new(), completion).map_err(SpeechError::Reply)?;
+                    continue;
+                }
+                let mut pending_token: Option<String> = None;
+                let mut reply_error: Option<varlink::Error> = None;
+                let mut cancelled = false;
 
-            let result = container.stream_transcribe(
-                audio_bytes,
-                Some(&options.source_language_hint),
-                task,
-                execution_mode.as_str(),
-                |token| {
-                    if cancelled || resolved.cancellation.is_cancelled() {
-                        cancelled = true;
-                        return;
-                    }
+                let result = container.stream_transcribe(
+                    audio_bytes,
+                    Some(&options.source_language_hint),
+                    task,
+                    execution_mode.as_str(),
+                    |token| {
+                        if cancelled || resolved.cancellation.is_cancelled() {
+                            cancelled = true;
+                            return;
+                        }
+                        if silent {
+                            return;
+                        }
 
-                    if !wants_more {
-                        pending_token = Some(token);
-                        return;
-                    }
+                        if !wants_more {
+                            pending_token = Some(token);
+                            return;
+                        }
 
-                    if reply_error.is_some() {
-                        return;
-                    }
+                        if reply_error.is_some() {
+                            return;
+                        }
 
-                    if let Some(previous) = pending_token.replace(token) {
-                        call.set_continues(true);
-                        if let Err(e) = call.reply(previous) {
+                        if let Some(previous) = pending_token.replace(token)
+                            && let Err(e) = emit(index, previous, ClipEvent::Fragment)
+                        {
                             reply_error = Some(e);
                         }
-                    }
-                },
-            );
+                    },
+                );
 
-            if let Some(e) = reply_error {
-                return Err(SpeechError::Reply(e));
-            }
-            if cancelled || resolved.cancellation.is_cancelled() {
-                if wants_more {
-                    call.set_continues(false);
+                if let Some(e) = reply_error {
+                    return Err(SpeechError::Reply(e));
                 }
-                return Err(SpeechError::Failed(
-                    request_execution::request_cancelled_reason(),
-                ));
-            }
-
-            if let Err(e) = result {
-                if wants_more {
-                    call.set_continues(false);
+                if cancelled || resolved.cancellation.is_cancelled() {
+                    return Err(SpeechError::Failed(
+                        request_execution::request_cancelled_reason(),
+                    ));
                 }
-                return Err(SpeechError::Failed(e.to_string()));
-            }
 
-            if wants_more {
-                call.set_continues(false);
+                if let Err(e) = result {
+                    return Err(if batch {
+                        SpeechError::ClipFailed(index, e.to_string())
+                    } else {
+                        SpeechError::Failed(e.to_string())
+                    });
+                }
+
+                emit(index, pending_token.unwrap_or_default(), completion)
+                    .map_err(SpeechError::Reply)?;
             }
-            Ok(pending_token.unwrap_or_default())
+            Ok(())
         },
     )
-    .await?;
-    call.reply(terminal).map_err(SpeechError::Reply)
+    .await
 }
 
 async fn stream_synthesis(
@@ -1615,24 +1743,65 @@ fn normalize_stream_input(
     media_paths: &[String],
     budget: &mut MediaBudget<'_>,
 ) -> Result<Vec<InputMessage>, String> {
-    parse_generation_input(input_json, &mut |fd_index, signature| {
+    let mut samples = 0;
+    parse_generation_input(input_json, &mut |fd_index, format| {
         let path = media_paths
             .get(fd_index)
             .ok_or_else(|| format!("media fd_index {fd_index} is out of range"))?;
-        let data = read_media_path(path, budget)
-            .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
-        if !data.starts_with(signature) {
-            return Err(format!(
-                "media fd_index {fd_index} does not match its declared image format"
-            ));
+        let data = read_media_path(path, budget).map_err(|error| {
+            tracing::debug!(fd_index, %error, "could not read prompt media");
+            format!("media fd_index {fd_index}: could not read media within the input limit")
+        })?;
+        match format {
+            PromptMedia::Wav => {
+                samples += audio::wav_samples(&data)?;
+                if samples > audio::MAX_SAMPLES {
+                    return Err("audio parts exceed 30 seconds combined".into());
+                }
+            }
+            PromptMedia::Image(signature) if !data.starts_with(signature) => {
+                return Err(format!(
+                    "media fd_index {fd_index} does not match its declared image format"
+                ));
+            }
+            PromptMedia::Image(_) => (),
         }
         Ok(STANDARD.encode(data))
     })
 }
 
 fn check_image_references(input_json: &str, media_count: i64) -> Result<(), String> {
+    if !media_references(input_json, media_count)?.image {
+        return Err("expected input_image".into());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct MediaKinds {
+    image: bool,
+    audio: bool,
+}
+
+enum PromptMedia {
+    Wav,
+    Image(&'static [u8]),
+}
+
+fn media_references(input_json: &str, media_count: i64) -> Result<MediaKinds, String> {
     let mut references = std::collections::HashSet::new();
-    parse_generation_input(input_json, &mut |index, _signature| {
+    let mut kinds = MediaKinds::default();
+    let mut clips = 0;
+    parse_generation_input(input_json, &mut |index, format| {
+        if matches!(format, PromptMedia::Wav) {
+            clips += 1;
+            if clips > audio::MAX_PARTS {
+                return Err("at most eight audio parts are allowed".into());
+            }
+            kinds.audio = true;
+        } else {
+            kinds.image = true;
+        }
         if media_count <= 0 || index as u64 >= media_count as u64 {
             return Err(format!("media fd_index {index} is out of range"));
         }
@@ -1640,14 +1809,14 @@ fn check_image_references(input_json: &str, media_count: i64) -> Result<(), Stri
         Ok(String::new())
     })?;
     if references.is_empty() || references.len() as i64 != media_count {
-        return Err("image descriptors must be referenced by input_image parts".into());
+        return Err("each media descriptor must be referenced by a content part".into());
     }
-    Ok(())
+    Ok(kinds)
 }
 
 fn parse_generation_input(
     input_json: &str,
-    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
+    media_data: &mut impl FnMut(usize, PromptMedia) -> Result<String, String>,
 ) -> Result<Vec<InputMessage>, String> {
     let value: Value =
         serde_json::from_str(input_json).map_err(|e| format!("invalid input_json: {e}"))?;
@@ -1667,7 +1836,7 @@ fn parse_generation_input(
         items
             .iter()
             .enumerate()
-            .map(|(index, item)| normalize_message(item, index, image_data))
+            .map(|(index, item)| normalize_message(item, index, media_data))
             .collect()
     } else {
         Ok(vec![InputMessage {
@@ -1675,7 +1844,7 @@ fn parse_generation_input(
             content: items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| normalize_part(item, index, image_data))
+                .map(|(index, item)| normalize_part(item, index, media_data))
                 .collect::<Result<Vec<_>, _>>()?,
         }])
     }
@@ -1697,7 +1866,23 @@ fn normalize_guided_input(
 
     match normalize_stream_input(prompt, media_paths, budget) {
         Ok(input) => Ok(Some(input)),
-        Err(_error) if media_paths.is_empty() => Ok(None),
+        Err(error) if media_paths.is_empty() => {
+            let is_media =
+                |part: &Value| matches!(part["type"].as_str(), Some("input_image" | "input_audio"));
+            let references_media = serde_json::from_str::<Vec<Value>>(prompt).is_ok_and(|items| {
+                items.iter().any(|item| {
+                    is_media(item)
+                        || item["content"]
+                            .as_array()
+                            .is_some_and(|parts| parts.iter().any(is_media))
+                })
+            });
+            if references_media {
+                Err(error)
+            } else {
+                Ok(None)
+            }
+        }
         Err(error) => Err(error),
     }
 }
@@ -1705,7 +1890,7 @@ fn normalize_guided_input(
 fn normalize_message(
     value: &Value,
     index: usize,
-    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
+    media_data: &mut impl FnMut(usize, PromptMedia) -> Result<String, String>,
 ) -> Result<InputMessage, String> {
     let object = value
         .as_object()
@@ -1730,7 +1915,7 @@ fn normalize_message(
         content: content
             .iter()
             .enumerate()
-            .map(|(part_index, part)| normalize_part(part, part_index, image_data))
+            .map(|(part_index, part)| normalize_part(part, part_index, media_data))
             .collect::<Result<Vec<_>, _>>()?,
     })
 }
@@ -1738,7 +1923,7 @@ fn normalize_message(
 fn normalize_part(
     value: &Value,
     index: usize,
-    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
+    media_data: &mut impl FnMut(usize, PromptMedia) -> Result<String, String>,
 ) -> Result<InputPart, String> {
     let object = value
         .as_object()
@@ -1758,13 +1943,22 @@ fn normalize_part(
         "output_text" => Ok(InputPart::OutputText {
             text: non_empty_string(object, "text", index)?,
         }),
-        "input_image" => {
+        "input_image" | "input_audio" => {
             let fd_index = object
                 .get("fd_index")
                 .and_then(Value::as_u64)
                 .and_then(|n| usize::try_from(n).ok())
                 .ok_or_else(|| format!("content part {index} is missing a valid fd_index"))?;
             let mime_type = non_empty_string(object, "mime_type", index)?;
+            if part_type == "input_audio" {
+                if !mime_type.eq_ignore_ascii_case("audio/wav") {
+                    return Err(format!("content part {index} requires audio/wav"));
+                }
+                return Ok(InputPart::InputAudio {
+                    audio: media_data(fd_index, PromptMedia::Wav)?,
+                    mime_type,
+                });
+            }
             let signature: &[u8] = if mime_type.eq_ignore_ascii_case("image/png") {
                 b"\x89PNG\r\n\x1a\n"
             } else if mime_type.eq_ignore_ascii_case("image/jpeg") {
@@ -1775,11 +1969,10 @@ fn normalize_part(
                 ));
             };
             Ok(InputPart::InputImage {
-                image: image_data(fd_index, signature)?,
+                image: media_data(fd_index, PromptMedia::Image(signature))?,
                 mime_type,
             })
         }
-        "input_audio" => Err("audio input is not supported for language generation".into()),
         other => Err(format!("content part {index} has unsupported type {other}")),
     }
 }
@@ -1838,6 +2031,7 @@ fn push_text_content(out: &mut String, message: &InputMessage) {
 }
 
 enum GenerationError {
+    UnsupportedInput(String),
     SessionNotFound(String),
     ModelUnavailable(String),
     InvalidOptions(String),
@@ -1847,11 +2041,29 @@ enum GenerationError {
 }
 
 enum SpeechError {
+    ClipFailed(usize, String),
     SessionNotFound(String),
     ModelUnavailable(String),
     InvalidInput(String),
     Failed(String),
     Reply(varlink::Error),
+}
+
+impl SpeechError {
+    fn reply(self, call: &mut dyn VarlinkCallError) -> varlink::Result<()> {
+        match self {
+            Self::ClipFailed(index, reason) => {
+                tracing::debug!(index, %reason, "transcription failed");
+                generation_failure_reply(&reason)
+                    .reply(call, format!("clip {index}: transcription failed"))
+            }
+            Self::SessionNotFound(id) => call.reply_session_not_found(id),
+            Self::ModelUnavailable(reason) => call.reply_model_unavailable(reason),
+            Self::InvalidInput(reason) => call.reply_invalid_input(reason),
+            Self::Failed(reason) => reply_generation_failure(call, reason),
+            Self::Reply(error) => Err(error),
+        }
+    }
 }
 
 enum VisionError {
@@ -1918,6 +2130,7 @@ impl ObservabilityFailure for String {
 impl ObservabilityFailure for GenerationError {
     fn observability_summary(&self) -> observability::FailureSummary {
         let code = match self {
+            Self::UnsupportedInput(_) => "unsupported_input",
             Self::SessionNotFound(_) => "session_not_found",
             Self::ModelUnavailable(_) => "model_unavailable",
             Self::InvalidOptions(_) => "invalid_generation_options",
@@ -1926,7 +2139,8 @@ impl ObservabilityFailure for GenerationError {
             Self::Reply(_) => "reply_failed",
         };
         let reason_len = match self {
-            Self::SessionNotFound(reason)
+            Self::UnsupportedInput(reason)
+            | Self::SessionNotFound(reason)
             | Self::ModelUnavailable(reason)
             | Self::InvalidOptions(reason)
             | Self::InvalidInput(reason)
@@ -1943,11 +2157,14 @@ impl ObservabilityFailure for SpeechError {
             Self::SessionNotFound(_) => "session_not_found",
             Self::ModelUnavailable(_) => "model_unavailable",
             Self::InvalidInput(_) => "invalid_input",
-            Self::Failed(reason) => observability::inference_failure_code(reason),
+            Self::ClipFailed(_, reason) | Self::Failed(reason) => {
+                observability::inference_failure_code(reason)
+            }
             Self::Reply(_) => "reply_failed",
         };
         let reason_len = match self {
-            Self::SessionNotFound(reason)
+            Self::ClipFailed(_, reason)
+            | Self::SessionNotFound(reason)
             | Self::ModelUnavailable(reason)
             | Self::InvalidInput(reason)
             | Self::Failed(reason) => reason.len(),
@@ -2077,7 +2294,12 @@ async fn resolve_request_runtime(
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
-                image_input: session.image_input,
+                legacy_image_support: guard.profiles.get(&profile_id).is_some_and(|p| {
+                    p.supports_use_case("vision.describe")
+                        || p.supports_use_case("vision.ocr")
+                        || p.artifact_hashes.iter().any(|a| a.role == "mmproj")
+                }),
+                prompt_grants: session.prompt_grants.clone(),
                 request_id,
                 cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
                 app_id: session.app_id.clone(),
@@ -2697,13 +2919,19 @@ fn reply_generation_failure(
     call: &mut dyn VarlinkCallError,
     reason: String,
 ) -> varlink::Result<()> {
-    match generation_failure_reply(&reason) {
-        FailureReply::ContextWindowExceeded => call.reply_context_window_exceeded(reason),
-        FailureReply::UnsupportedLanguage => call.reply_unsupported_language(reason),
-        FailureReply::SafetyRefusal => call.reply_safety_refusal(reason),
-        FailureReply::RequestCancelled => call.reply_request_cancelled(reason),
-        FailureReply::InvalidInput => call.reply_invalid_input(reason),
-        FailureReply::GenerationFailed => call.reply_generation_failed(reason),
+    generation_failure_reply(&reason).reply(call, reason)
+}
+
+impl FailureReply {
+    fn reply(self, call: &mut dyn VarlinkCallError, reason: String) -> varlink::Result<()> {
+        match self {
+            FailureReply::ContextWindowExceeded => call.reply_context_window_exceeded(reason),
+            FailureReply::UnsupportedLanguage => call.reply_unsupported_language(reason),
+            FailureReply::SafetyRefusal => call.reply_safety_refusal(reason),
+            FailureReply::RequestCancelled => call.reply_request_cancelled(reason),
+            FailureReply::InvalidInput => call.reply_invalid_input(reason),
+            FailureReply::GenerationFailed => call.reply_generation_failed(reason),
+        }
     }
 }
 
@@ -3215,6 +3443,14 @@ fn guided_fields_schema(fields: &[GuidedField]) -> Result<Value, String> {
 }
 
 fn read_media_path(path: &str, budget: &mut MediaBudget<'_>) -> Result<Vec<u8>, String> {
+    read_media_path_with_limit(path, budget, STREAM_RESPONSE_MEDIA_MAX_BYTES)
+}
+
+fn read_media_path_with_limit(
+    path: &str,
+    budget: &mut MediaBudget<'_>,
+    limit: u64,
+) -> Result<Vec<u8>, String> {
     if path.trim().is_empty() {
         return Err("media path must not be empty".to_string());
     }
@@ -3224,6 +3460,11 @@ fn read_media_path(path: &str, budget: &mut MediaBudget<'_>) -> Result<Vec<u8>, 
     let metadata = file
         .metadata()
         .map_err(|e| format!("failed to stat media path {path}: {e}"))?;
+    if metadata.len() > limit {
+        return Err(format!(
+            "media path {path} exceeds maximum size of {limit} bytes"
+        ));
+    }
     read_media_file(file, metadata.len(), path, budget)
 }
 
@@ -3233,11 +3474,6 @@ fn read_media_file(
     path: &str,
     budget: &mut MediaBudget<'_>,
 ) -> Result<Vec<u8>, String> {
-    if size > STREAM_RESPONSE_MEDIA_MAX_BYTES {
-        return Err(format!(
-            "media path {path} exceeds maximum size of {STREAM_RESPONSE_MEDIA_MAX_BYTES} bytes"
-        ));
-    }
     let size = size as usize;
     budget.reserve_media_payload(size)?;
     let mut data = vec![0; size];
@@ -3369,6 +3605,61 @@ mod tests {
     }
 
     #[test]
+    fn repeated_audio_parts_count_towards_both_limits() {
+        let audio = json!({"type":"input_audio","fd_index":0,"mime_type":"audio/wav"});
+        let prompt = |n| Value::Array(vec![audio.clone(); n]).to_string();
+        assert!(media_references(&prompt(8), 1).unwrap().audio);
+        assert!(media_references(&prompt(9), 1).is_err());
+        let mut wav =
+            b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data"
+                .to_vec();
+        let data_len = 15 * 16_000 * 2u32;
+        wav.extend(data_len.to_le_bytes());
+        wav.resize(wav.len() + data_len as usize, 0);
+        let riff_len = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), &wav).unwrap();
+        let paths = [file.path().display().to_string()];
+        assert!(normalize_stream_input(&prompt(2), &paths, &mut MediaBudget::default()).is_ok());
+        assert!(normalize_stream_input(&prompt(3), &paths, &mut MediaBudget::default()).is_err());
+        let part =
+            json!({"type":"input_audio","mime_type":"audio/wav","audio":STANDARD.encode(&wav)});
+        let turn = json!({"input":[{"role":"user","content":[part]}]});
+        let mut context = turn.clone();
+        context["rounds"] = json!([{"followup":turn}]);
+        assert!(audio::validated_replay_media(&context).unwrap().audio);
+        let used = AtomicUsize::new(IN_FLIGHT_MEDIA_MAX_BYTES);
+        let mut budget = MediaBudget {
+            used: &used,
+            reserved: 0,
+        };
+        assert!(audio::reserve_replay_media(&context, &mut budget).is_err());
+        used.store(0, Ordering::Relaxed);
+        audio::reserve_replay_media(&turn, &mut budget).unwrap();
+        let single_reservation = budget.reserved;
+        assert!(single_reservation >= wav.len());
+        budget.release(single_reservation);
+        audio::reserve_replay_media(&context, &mut budget).unwrap();
+        assert_eq!(budget.reserved, 2 * single_reservation);
+        let mut extended = wav.clone();
+        extended[16..20].copy_from_slice(&18_u32.to_le_bytes());
+        extended.splice(36..36, [1, 0]);
+        extended[4..8].copy_from_slice(&(riff_len + 2).to_le_bytes());
+        assert!(audio::wav_samples(&extended).is_err());
+        extended[36] = 0;
+        assert!(audio::wav_samples(&extended).is_ok());
+        context["rounds"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"followup":turn}));
+        assert!(audio::validated_replay_media(&context).is_err());
+        wav[22] = 2;
+        assert!(audio::wav_samples(&wav).is_err());
+        assert!(audio::wav_samples(&wav[..40]).is_err());
+    }
+
+    #[test]
     fn image_preflight_rejects_audio_and_unreferenced_descriptors() {
         let audio = r#"[{"role":"user","content":[{"type":"input_audio","mime_type":"audio/wav","fd_index":0}]}]"#;
         let image = r#"[{"role":"user","content":[{"type":"input_image","mime_type":"image/png","fd_index":0}]}]"#;
@@ -3402,14 +3693,17 @@ mod tests {
             .unwrap();
         let media_paths = vec![file.path().display().to_string()];
 
-        let error = normalize_stream_input(
+        for input in [
             r#"[{"type":"input_image","fd_index":0,"mime_type":"image/png"}]"#,
-            &media_paths,
-            &mut MediaBudget::default(),
-        )
-        .unwrap_err();
-
-        assert!(error.contains("exceeds maximum size"));
+            r#"[{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}]"#,
+        ] {
+            let error = normalize_stream_input(input, &media_paths, &mut MediaBudget::default())
+                .unwrap_err();
+            assert_eq!(
+                error,
+                "media fd_index 0: could not read media within the input limit"
+            );
+        }
     }
 
     #[test]
@@ -3419,6 +3713,17 @@ mod tests {
                 .unwrap();
 
         assert!(input.is_none());
+    }
+
+    #[test]
+    fn guided_media_requires_its_referenced_descriptor() {
+        let part = json!({"type":"input_audio","mime_type":"audio/wav","fd_index":0});
+        for input in [json!([part]), json!([{"role":"user","content":[part]}])] {
+            let error =
+                normalize_guided_input(&input.to_string(), &[], &mut MediaBudget::default())
+                    .unwrap_err();
+            assert!(error.contains("fd_index 0 is out of range"));
+        }
     }
 
     #[test]

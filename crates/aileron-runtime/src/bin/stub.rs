@@ -181,6 +181,11 @@ fn handle_generate_structured_stream(req: &Request) -> Result<()> {
 }
 
 fn handle_transcribe(req: &Request) -> Result<()> {
+    if req.language_hint.as_deref() == Some("zxx") {
+        return send(
+            json!({"id":req.id, "error":"unsupported_language", "reason":"no linguistic content", "done":true}),
+        );
+    }
     let task = req.task.as_deref().unwrap_or("transcribe");
     let verb = if task == "translate" {
         "translation"

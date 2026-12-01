@@ -78,6 +78,11 @@ pub fn run() -> Result<()> {
         "/usr/share/aileron/runtime-provenance.json",
     )?)?;
     provenance["reasoning"] = capabilities.json();
+    provenance["audio_prompts"] = (properties["modalities"]["audio"] == true).into();
+    let supports_images = properties["modalities"]["vision"]
+        .as_bool()
+        .unwrap_or(server.has_vision);
+    provenance["image_prompts"] = supports_images.into();
     eprintln!("[aileron-runtime-metadata] {provenance}");
     eprintln!("[llama-server-adapter] ready");
     let mut last_session = None;
@@ -87,9 +92,9 @@ pub fn run() -> Result<()> {
             send(json!({"id":req.id,"capabilities":capabilities.json(),"done":true}))?;
             continue;
         }
-        if vision::has_image(&req) && !server.has_vision {
+        if vision::has_image(&req) && !supports_images {
             send(
-                json!({"id":req.id,"error":"unsupported_modality","reason":"model has no vision projector","done":true}),
+                json!({"id":req.id,"error":"unsupported_modality","reason":"loaded model does not support images","done":true}),
             )?;
             continue;
         }
@@ -129,6 +134,20 @@ pub fn run() -> Result<()> {
                 continue;
             }
         };
+        if properties["modalities"]["audio"] != true
+            && body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_audio"))
+                })
+            })
+        {
+            send(
+                json!({"id":req.id,"error":"unsupported_modality","reason":"loaded model does not support audio","done":true}),
+            )?;
+            continue;
+        }
         if let Err(error) = capabilities.apply(&req, &mut body) {
             send(
                 json!({"id":req.id,"error":"invalid_input","reason":error.to_string(),"done":true}),

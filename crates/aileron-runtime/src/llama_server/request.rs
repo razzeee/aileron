@@ -1,4 +1,4 @@
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 
 use crate::{ContentPart, Message, Request};
@@ -18,6 +18,13 @@ pub(super) fn maximum_tokens(req: &Request) -> u32 {
 }
 
 pub(super) fn convert(req: &Request) -> Result<Value> {
+    convert_with_default_system(req, Some(DEFAULT_SYSTEM))
+}
+
+pub(super) fn convert_with_default_system(
+    req: &Request,
+    default_system: Option<&str>,
+) -> Result<Value> {
     let stored_input: Option<Vec<Message>> = req
         .tool_context
         .as_ref()
@@ -90,15 +97,17 @@ pub(super) fn convert(req: &Request) -> Result<Value> {
             );
             let mut parts = Vec::new();
             let mut text_parts = Vec::new();
-            let has_image = message
-                .content
-                .iter()
-                .any(|part| matches!(part, ContentPart::InputImage { .. }));
+            let has_media = message.content.iter().any(|part| {
+                matches!(
+                    part,
+                    ContentPart::InputImage { .. } | ContentPart::InputAudio { .. }
+                )
+            });
             for part in &message.content {
                 match part {
                     ContentPart::InputText { text } | ContentPart::OutputText { text } => {
                         text_parts.push(text.as_str());
-                        if has_image {
+                        if has_media {
                             parts.push(json!({"type":"text", "text":text}));
                         }
                     }
@@ -107,10 +116,16 @@ pub(super) fn convert(req: &Request) -> Result<Value> {
                             super::request_failure("invalid_image", err.to_string())
                         })?);
                     }
-                    _ => bail!("audio input is not supported by this adapter"),
+                    ContentPart::InputAudio { audio, mime_type } => {
+                        ensure!(
+                            mime_type.eq_ignore_ascii_case("audio/wav"),
+                            "expected audio/wav"
+                        );
+                        parts.push(json!({"type":"input_audio","input_audio":{"data":audio,"format":"wav"}}));
+                    }
                 }
             }
-            let content = if has_image {
+            let content = if has_media {
                 Value::Array(parts)
             } else {
                 Value::String(text_parts.join("\n"))
@@ -125,7 +140,7 @@ pub(super) fn convert(req: &Request) -> Result<Value> {
     if let Some(system) = req
         .system
         .as_deref()
-        .or((!has_system).then_some(DEFAULT_SYSTEM))
+        .or(if has_system { None } else { default_system })
         && !messages
             .iter()
             .any(|m| m["role"] == "system" && m["content"] == system)
@@ -205,6 +220,37 @@ mod tests {
         assert_eq!(body["max_tokens"], 42);
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["min_p"], 0.0, "native sampling has no min-p filter");
+    }
+
+    #[test]
+    fn preserves_text_and_mixed_media_order() {
+        let input = json!([{"role":"user","content":[
+            {"type":"input_audio","audio":"UklGRg==","mime_type":"audio/wav"},
+            {"type":"input_text","text":"compare"},
+            {"type":"input_image","image":"iVBORw0KGgo=","mime_type":"image/png"},
+            {"type":"input_audio","audio":"UklGRjI=","mime_type":"audio/wav"}
+        ]}]);
+        let body = convert(&request(json!({"type":"generate","input":input}))).unwrap();
+        let parts = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(parts[0]["input_audio"]["data"], "UklGRg==");
+        assert_eq!(parts[1]["text"], "compare");
+        assert_eq!(parts[2]["type"], "image_url");
+        assert_eq!(parts[3]["input_audio"]["data"], "UklGRjI=");
+        let continuation = convert(&request(json!({
+            "type":"generate_structured_stream", "response_format":{"type":"json_schema","schema":{"type":"object"}},
+            "tool_context":{"input":input,"rounds":[{
+                "calls":[{"id":"lookup1","name":"lookup","arguments_json":"{}"}],
+                "results":[{"id":"lookup1","content":"done"}],
+                "followup":{"prompt":"","input":[{"role":"system","content":input[0]["content"]}]}
+            }]}
+        }))).unwrap();
+        assert_eq!(continuation["messages"][1], body["messages"][1]);
+        assert_eq!(continuation["messages"][3]["tool_call_id"], "lookup1");
+        assert_eq!(continuation["messages"][4]["role"], "system");
+        assert_eq!(
+            continuation["messages"][4]["content"],
+            body["messages"][1]["content"]
+        );
     }
 
     #[test]

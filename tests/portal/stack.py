@@ -6,6 +6,7 @@ Run after cargo build -p aileron-daemon -p aileron-runtime.
 
 import argparse
 import base64
+import wave
 from contextlib import ExitStack
 import json
 import os
@@ -71,6 +72,21 @@ def find_stub(daemon_pid, executable):
     raise AssertionError("cannot locate the harness-owned OCI stub")
 
 
+def resume_stub(pidfd):
+    try:
+        signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+    except ProcessLookupError:
+        pass
+
+
+def stop_stub(stack, daemon_pid, executable):
+    pid, pidfd = find_stub(daemon_pid, executable)
+    stack.callback(os.close, pidfd)
+    stack.callback(resume_stub, pidfd)
+    signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+    return pid, pidfd
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path)
@@ -127,6 +143,7 @@ def main():
             AILERON_VARIANT="cpu",
             AILERON_OCI_STORE=str(root / "oci"),
             AILERON_CONTAINER_MEMORY="8g" if args.systemone else "512m",
+            NO_COLOR="1",
             TOKIO_WORKER_THREADS="1",
             XDG_CURRENT_DESKTOP="aileron-test",
             XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
@@ -372,6 +389,18 @@ def main():
                        media_count=1, input_json=image_input)
             reply = management("aileron.Inference.StreamResponse", session_id=direct_id, **image_args)
             assert "[image]" in reply["event"]["text"], reply
+            management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                       capability="language.audio_input", allowed=True)
+            audio_input = '[{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}]'
+            wav = root / "clip.wav"
+            with wave.open(str(wav), "wb") as clip:
+                clip.setparams((1, 2, 16000, 0, "NONE", ""))
+                clip.writeframes(bytes(320))
+            management("aileron.Inference.EnableAudioInput", session_id=direct_id,
+                       media_count=1, input_json=audio_input)
+            management("aileron.Inference.StreamResponse", session_id=direct_id,
+                       input_json=audio_input, media_paths=[str(wav)], options={},
+                       expected_error="aileron.Inference.UnsupportedInput")
             sibling = management("aileron.Inference.CreateSession", app_id=app_id,
                                  use_case=use_case, instructions="")["session_id"]
             rejected = management("aileron.Inference.StreamResponse", session_id=sibling,
@@ -483,6 +512,20 @@ def main():
                     calls = events[-1][2]
                     assert len(calls) == 1 and str(calls[0][1]) == "lookup", calls
                     tool_results = dbus.Array([(str(calls[0][0]), "lookup complete", '{"ok":true}')], signature="(sss)")
+                    with ExitStack() as media:
+                        fds = dbus.Array([], signature="h")
+                        parts = []
+                        for kind, mime, path in (("input_image", "image/png", image), ("input_audio", "audio/wav", wav)):
+                            fd = os.memfd_create(kind, os.MFD_ALLOW_SEALING)
+                            media.callback(os.close, fd)
+                            os.write(fd, path.read_bytes())
+                            parts.append(dict(type=kind, mime_type=mime, fd_index=len(fds)))
+                            fds.append(dbus.types.UnixFd(fd))
+                        rejected = xdp.Request(bus, interface).call(
+                            "StreamRespondGuided", session_handle=session.handle, prompt=json.dumps(parts),
+                            media_fds=fds, fields=fields, tools=tools, options={},
+                        )
+                        assert rejected.results["error_name"] == "org.freedesktop.portal.Error.UnsupportedInput", rejected
                 else:
                     assert "summary" in json.loads(str(events[-1][2])), events
                     assert not guided_events["GuidedToolCallsReceived"], guided_events
@@ -490,7 +533,7 @@ def main():
 
             for portal, task, method, signal_name, fd_key, contents, expected in (
                 ("experimental.SpokenLanguage1", "speech.transcribe", "StreamTranscribe",
-                 "TranscriptionReceived", "audio_fd", bytes(640), "audio received"),
+                 "TranscriptionReceived", "audio_fd", b"\x00\x00\x80\x3e" * 160, "audio received"),
                 ("experimental.Vision1", "vision.describe", "StreamDescribe", "VisionTextReceived",
                  "image_fd", b"\x89PNG\r\n\x1a\n", "image was received"),
             ):
@@ -519,6 +562,90 @@ def main():
                     assert response.response == 0, response
                     assert events and events[-1][3], events
                     assert expected in "".join(str(event[2]) for event in events), events
+                    if method == "StreamTranscribe":
+                        clips = []
+                        clip_match = bus.add_signal_receiver(
+                            lambda *event: clips.append(event),
+                            signal_name="ClipTranscriptionReceived",
+                            dbus_interface=f"org.freedesktop.portal.{portal}",
+                            bus_name="org.freedesktop.portal.Desktop",
+                            path="/org/freedesktop/portal/desktop",
+                        )
+                        try:
+                            def transcribe_clips(*descriptors, **options):
+                                return xdp.Request(bus, xdp.get_portal_iface(bus, portal)).call(
+                                    "StreamTranscribeClips", session_handle=media_session.handle,
+                                    audio_fds=dbus.Array([dbus.types.UnixFd(item) for item in descriptors], signature="h"),
+                                    options=options,
+                                )
+
+                            daemon_log = root / "daemon.log"
+                            def dispatched_methods():
+                                return [line for line in daemon_log.read_text().splitlines()
+                                        if 'event="inference_dispatched"' in line]
+
+                            assert 'method="StreamTranscribe"' in dispatched_methods()[-1]
+                            assert transcribe_clips(fd).response == 0
+                            assert 'method="StreamTranscribeClips"' in dispatched_methods()[-1]
+                            clips.clear()
+                            empty = os.memfd_create("empty-clip", os.MFD_ALLOW_SEALING)
+                            try:
+                                try:
+                                    transcribe_clips(fd, empty)
+                                except dbus.exceptions.DBusException as error:
+                                    assert error.get_dbus_name() == "org.freedesktop.portal.Error.InvalidArgument"
+                                    assert error.get_dbus_message().startswith("clip 1:")
+                                else:
+                                    raise AssertionError("an empty clip was accepted")
+                                assert not clips
+                            finally:
+                                os.close(empty)
+                            if args.check_cancellation:
+                                with ExitStack() as stopped:
+                                    pid, pidfd = stop_stub(stopped, daemon.pid, rootfs / "entrypoint")
+                                    speech = xdp.get_portal_iface(bus, portal)
+                                    batch = xdp.Request(bus, speech)
+                                    replies, errors = [], []
+                                    speech.StreamTranscribeClips(
+                                        media_session.handle,
+                                        dbus.Array([dbus.types.UnixFd(fd), dbus.types.UnixFd(fd)], signature="h"),
+                                        {"handle_token": batch.handle_token},
+                                        reply_handler=replies.append,
+                                        error_handler=errors.append,
+                                    )
+                                    xdp.wait_for(lambda: errors or (replies and runtime_has_input(pid)))
+                                    assert not errors and replies == [batch.handle]
+                                    batch.request_interface.Close(timeout=5)
+                                    exited = select.poll()
+                                    exited.register(pidfd, select.POLLIN)
+                                    assert exited.poll(5000), "closing batch did not terminate active transcription"
+                                    assert not clips and batch.response is None
+                            silent = os.memfd_create("silent-clip", os.MFD_ALLOW_SEALING)
+                            try:
+                                os.write(silent, bytes(640))
+                                failure = transcribe_clips(silent, silent, source_language_hint="zxx")
+                                assert failure.response == 2 and not clips, failure
+                                assert failure.results["error_name"] == "org.freedesktop.portal.Error.UnsupportedLanguage", failure
+                                success = transcribe_clips(silent, silent, source_language_hint="en")
+                                assert success.response == 0, success
+                                assert [(int(e[2]), str(e[3]), bool(e[4])) for e in clips] == [(0, "", True), (1, "", True)], clips
+                                clips.clear()
+                                failure = transcribe_clips(silent, fd, source_language_hint="zxx")
+                                assert failure.response == 2, failure
+                                assert failure.results["error_name"] == "org.freedesktop.portal.Error.UnsupportedLanguage", failure
+                                assert failure.results["error"] == "clip 1: Unsupported language", failure
+                                assert [(int(e[2]), bool(e[4])) for e in clips] == [(0, True)], clips
+                                clips.clear()
+                                response = transcribe_clips(fd, silent, fd)
+                            finally:
+                                os.close(silent)
+                            assert response.response == 0, response
+                            assert [int(e[2]) for e in clips if e[4]] == [0, 1, 2], clips
+                            for index in (0, 2):
+                                assert expected in "".join(str(e[3]) for e in clips if e[2] == index)
+                            assert [str(e[3]) for e in clips if e[2] == 1] == [""], clips
+                        finally:
+                            clip_match.remove()
                 finally:
                     os.close(fd)
                     match.remove()
@@ -526,17 +653,7 @@ def main():
             print("PASS: speech and vision stream from sealed media through the real stub")
 
             if args.check_cancellation:
-                stub_pid, pidfd = find_stub(daemon.pid, rootfs / "entrypoint")
-                stack.callback(os.close, pidfd)
-
-                def resume_stub(fd):
-                    try:
-                        signal.pidfd_send_signal(fd, signal.SIGCONT)
-                    except ProcessLookupError:
-                        pass
-
-                stack.callback(resume_stub, pidfd)
-                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                stub_pid, pidfd = stop_stub(stack, daemon.pid, rootfs / "entrypoint")
                 cancelled = xdp.Request(bus, interface)
                 close_errors = []
                 replies = []
@@ -600,10 +717,7 @@ def main():
                     options={},
                 )
                 assert later.response == 0, later
-                pid, disconnected_fd = find_stub(daemon.pid, rootfs / "entrypoint")
-                stack.callback(os.close, disconnected_fd)
-                stack.callback(resume_stub, disconnected_fd)
-                signal.pidfd_send_signal(disconnected_fd, signal.SIGSTOP)
+                pid, disconnected_fd = stop_stub(stack, daemon.pid, rootfs / "entrypoint")
                 with socket.socket(socket.AF_UNIX) as peer:
                     peer.connect(
                         str(Path(env["AILERON_RUNTIME_DIR"]) / "aileron.socket")
@@ -664,10 +778,7 @@ def main():
                     "Prewarm", session_handle=active_session.handle, options={}
                 )
                 assert ready.response == 0, ready
-                pid, revoke_fd = find_stub(daemon.pid, rootfs / "entrypoint")
-                stack.callback(os.close, revoke_fd)
-                stack.callback(resume_stub, revoke_fd)
-                signal.pidfd_send_signal(revoke_fd, signal.SIGSTOP)
+                pid, revoke_fd = stop_stub(stack, daemon.pid, rootfs / "entrypoint")
                 pending = []
                 accepted = []
                 errors = []

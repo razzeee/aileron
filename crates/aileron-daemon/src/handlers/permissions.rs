@@ -1,4 +1,4 @@
-use crate::state::SharedState;
+use crate::state::{PromptInput, SharedState};
 use crate::{observability, permissions::PermissionStore, request_execution};
 use aileron_varlink::aileron_Permissions::{
     AppPermission, Call_ListAppPermissions, Call_SetAppPermission, VarlinkInterface,
@@ -55,9 +55,10 @@ impl VarlinkInterface for PermissionsHandler {
         only_if_unset: Option<bool>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            if !crate::manifests::SUPPORTED_USE_CASES
-                .iter()
-                .any(|u| crate::permissions::capability(u) == capability)
+            if capability != PromptInput::Audio.capability()
+                && !crate::manifests::SUPPORTED_USE_CASES
+                    .iter()
+                    .any(|u| crate::permissions::capability(u) == capability)
             {
                 return call
                     .reply_update_failed(format!("unknown capability: {capability}"), false);
@@ -138,7 +139,10 @@ async fn set_permission_with_sync(
             guard.sessions.retain(|session_id, session| {
                 if session.app_id == app_id
                     && (crate::permissions::capability(&session.use_case) == capability
-                        || (capability == "vision.image_to_text" && session.image_input))
+                        || session
+                            .prompt_grants
+                            .iter()
+                            .any(|grant| grant.capability() == capability))
                 {
                     request_execution::mark_session_closed(state, session_id);
                     removed.push(session.clone());
@@ -281,7 +285,7 @@ mod tests {
             guard.sessions.insert(
                 id.into(),
                 crate::state::Session {
-                    image_input: false,
+                    prompt_grants: Default::default(),
                     numbered_requests: Default::default(),
                     session_id: id.into(),
                     app_id: app.into(),
@@ -353,8 +357,18 @@ mod tests {
         {
             let mut guard = state.0.lock().await;
             guard.sessions.get_mut("cold").unwrap().use_case = "vision.ocr".into();
-            guard.sessions.get_mut("active").unwrap().image_input = true;
-            guard.sessions.get_mut("other-app").unwrap().image_input = true;
+            guard
+                .sessions
+                .get_mut("active")
+                .unwrap()
+                .prompt_grants
+                .insert(PromptInput::Image);
+            guard
+                .sessions
+                .get_mut("other-app")
+                .unwrap()
+                .prompt_grants
+                .insert(PromptInput::Image);
         }
         let path = dir.path().join("permissions.json");
         set_permission(&state, "app", "vision.image_to_text", false, &path)

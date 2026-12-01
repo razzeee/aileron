@@ -99,7 +99,9 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-The five generation tasks share the `language.generate` permission with classification. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type` (`image/png` or `image/jpeg`). The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
+The five generation tasks share the `language.generate` permission with classification. Generation supports `input_text`, `output_text`, `input_image` and, since Language1 version 3, `input_audio`. Media parts reference sealable memfds by zero-based `fd_index`. Part order determines prompt order, regardless of descriptor order. Do not mix top-level shorthand parts and role-message objects in one array.
+
+Images accept `image/png` or `image/jpeg`. Use `{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}` for mono 16 kHz PCM16 WAV. Interleave up to eight audio parts with images or text, with at most 30 seconds of audio combined (repeated references count each time). Images require Vision1 access and image-to-text consent. Audio requires separate audio-prompt consent. Both grants apply to mixed prompts, including measurement and guided tool continuations. If the assigned profile cannot process audio, the request fails with `org.freedesktop.portal.Error.UnsupportedInput`.
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 
@@ -169,9 +171,9 @@ with the context window to decide whether to trim or split the document. An
 oversized input can still be measured successfully. Counts are specific to the
 session's runtime/model and are not a reservation or a generation guarantee.
 
-The llama-server runtime measures text and, with a compatible projector,
-image inputs exactly without generating tokens. It
-includes tool definitions and any schema text inserted by the template. Tool
+An `exact` result counts all submitted parts without generating tokens.
+An `estimate` approximates that count. The count includes tool definitions
+and any schema text included in the prompt. Tool
 selection omits the final-answer grammar, just as generation does; subsequent
 tool/answer passes depend on future output and are not measured. Unsupported
 modalities and runtimes fail rather than returning a partial count.
@@ -205,6 +207,8 @@ Use `language.embed` with `StreamEmbed` to turn text into a fixed-length vector 
 Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken language. Use the same method with `speech.translate` for an English translation. Pass a readable, sealable memfd containing 16 kHz mono `f32le` PCM. Set `source_language_hint` to the spoken language if known. An empty string lets the runtime choose.
 
 Live microphone chunking is app behavior in the current API. Apps that want interim text can keep recording locally, periodically send sufficiently large aligned PCM chunks through `StreamTranscribe`, and run one final `StreamTranscribe` pass over the complete recording when capture stops.
+
+For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
 Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one stable, non-empty phrase per request and serialize requests on a speech session to preserve phrase order. For generated text, buffer token fragments until punctuation, a safe word boundary after a short timeout, a size limit, or the language stream's terminal event; never split a UTF-8 code point. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
 

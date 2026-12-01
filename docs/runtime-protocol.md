@@ -192,11 +192,15 @@ tool-result continuations or future generation passes, and is not a reservation.
 The llama-server adapter reads context capacity from `/props` at startup and
 posts the initial generation body to `/v1/chat/completions/input_tokens` on its
 container-private Unix socket. The pinned server counts the templated input,
-including image tokens when a compatible projector is loaded, without generating
-a completion. Audio counting is unsupported. For tool selection, the adapter
+including image and audio tokens for supported modalities, without generating
+a completion. The adapter reports `audio_prompts` and `image_prompts` in
+runtime metadata from the loaded server's `/props` modality flags. A missing
+audio flag means unsupported; if the vision flag is absent, the adapter uses
+the presence of its projector. For older runtimes without image metadata, the
+daemon uses the profile's image use cases or projector. For tool selection, the adapter
 removes the final-answer grammar just as it does during generation. The later
 answer pass cannot be measured before the model produces its first response.
-An image request without a projector returns `unsupported_modality`. Request
+An unsupported image or audio request returns `unsupported_modality`. Request
 validation and server errors are reported without a partial count; an invalid
 count or missing capacity returns `measurement_failed`. Other runtimes may
 reject this optional operation.

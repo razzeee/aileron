@@ -102,6 +102,7 @@ fn refresh_permissions(list_box: &ListBox) {
                         "speech.translate" => "Translate speech into English",
                         "speech.synthesize" => "Synthesize speech",
                         "vision.image_to_text" => "Generate text from images",
+                        "language.audio_input" => "Use audio in language prompts",
                         "vision.detect" => "Detect objects in images",
                         "vision.segment" => "Segment objects in images",
                         "vision.depth" => "Estimate depth in images",

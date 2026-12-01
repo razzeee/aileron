@@ -168,6 +168,8 @@ method Prewarm(session_id: string) -> ()
 # Enable image-bearing generation on this session after checking image-to-text consent.
 method EnableImageInput(session_id: string, input_json: string, media_count: int) -> ()
 
+method EnableAudioInput(session_id: string, input_json: string, media_count: int) -> ()
+
 # Stream generation events. Session must have been created with a language generation use_case.
 # input_json is either content-part shorthand or a role-message array. A role-message
 # array is [{"role":"user|assistant|system|tool","content":[parts...]}].
@@ -209,6 +211,9 @@ method StreamClassify(session_id: string, text: string, questions_json: string, 
 # audio_path: readable path for 16 kHz mono f32le PCM bytes
 # The final reply has continues=false.
 method StreamTranscribe(session_id: string, audio_path: string, options: SpeechOptions, request_number: ?int) -> (token: string)
+
+# Independent 16 kHz mono f32le recordings. clip_index refers to input order.
+method StreamTranscribeClips(session_id: string, media_paths: []string, options: SpeechOptions, request_number: ?int) -> (clip_index: int, token: string, clip_done: bool)
 
 # Stream validated interleaved PCM chunks. Session must have been created with
 # use_case: speech.synthesize. The final reply has continues=false.
@@ -264,3 +269,4 @@ error UnsupportedLanguage(reason: string)
 error SafetyRefusal(reason: string)
 error RequestCancelled(reason: string)
 error InvalidInput(reason: string)
+error UnsupportedInput(reason: string)
