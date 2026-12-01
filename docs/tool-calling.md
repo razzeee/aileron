@@ -4,7 +4,7 @@ Aileron supports tool-call-shaped guided generation, but tool execution is app-o
 
 ## Boundary
 
-The portal and daemon enforce access to local model capabilities at the app/use-case level. For example, an app may need permission to create a `language.analyze` session.
+The portal and daemon enforce access per app and capability. For example, `language.analyze` and `language.extract` both require the `language.generate` capability, including for guided output and tool continuations.
 
 Tool calls are different. The daemon and runtime may return `ToolCall` objects from guided generation, but they do not execute those tools. The portal forwards the tool call to the app. The app decides whether to reject it, ask the user, validate arguments, execute app-local code, and submit `ToolResult` objects back to the model.
 

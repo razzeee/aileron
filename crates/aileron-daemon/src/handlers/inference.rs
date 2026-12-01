@@ -102,6 +102,7 @@ impl Drop for MediaBudget<'_> {
 
 #[derive(Clone)]
 struct ResolvedSessionRuntime {
+    image_input: bool,
     request_id: Uuid,
     cancellation: RequestCancellation,
     app_id: String,
@@ -335,7 +336,10 @@ impl VarlinkInterface for InferenceHandler {
                     });
                 }
                 if !guard.config.allow_all
-                    && matches!(guard.permissions.check(&app_id, &use_case), Some(false))
+                    && guard
+                        .permissions
+                        .check(&app_id, crate::permissions::capability(&use_case))
+                        == Some(false)
                 {
                     return call.reply(ModelAvailability {
                         is_available: false,
@@ -444,16 +448,45 @@ impl VarlinkInterface for InferenceHandler {
                     }
                     result
                 }
-                Err(CreateSessionError::PermissionPromptRequired(app_id, use_case)) => {
-                    call.reply_permission_prompt_required(app_id, use_case)
+                Err(error) => error.reply(call),
+            }
+        })
+    }
+
+    fn enable_image_input(
+        &self,
+        call: &mut dyn aileron_varlink::inference::Call_EnableImageInput,
+        session_id: String,
+        input_json: String,
+        media_count: i64,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            if let Err(reason) = check_image_references(&input_json, media_count) {
+                return call.reply_invalid_input(reason);
+            }
+            let mut guard = self.state.0.lock().await;
+            let Some(session) = guard.sessions.get(&session_id) else {
+                return call.reply_session_not_found(session_id);
+            };
+            if let Err(reason) = ensure_language_generation_use_case(&session.use_case) {
+                return call.reply_invalid_input(reason);
+            }
+            let profile = guard.profiles.get(&session.profile_id);
+            if !profile.is_some_and(|p| {
+                p.supports_use_case("vision.describe")
+                    || p.supports_use_case("vision.ocr")
+                    || p.artifact_hashes.iter().any(|a| a.role == "mmproj")
+            }) {
+                return call
+                    .reply_invalid_input("session profile does not support image input".into());
+            }
+            let app_id = session.app_id.clone();
+            match authorize_capability(&mut guard, &app_id, "vision.image_to_text") {
+                Ok(()) => {
+                    guard.sessions.get_mut(&session_id).unwrap().image_input = true;
+                    call.reply()
                 }
-                Err(CreateSessionError::PermissionDenied(app_id, use_case)) => {
-                    call.reply_permission_denied(app_id, use_case)
-                }
-                Err(CreateSessionError::ModelUnavailable(reason)) => {
-                    call.reply_model_unavailable(reason)
-                }
-                Err(CreateSessionError::InvalidInput(reason)) => call.reply_invalid_input(reason),
+                Err(error) => error.reply(call),
             }
         })
     }
@@ -801,11 +834,26 @@ impl VarlinkInterface for InferenceHandler {
     }
 }
 
-enum CreateSessionError {
+enum SessionAdmissionError {
     PermissionPromptRequired(String, String),
     PermissionDenied(String, String),
     ModelUnavailable(String),
     InvalidInput(String),
+}
+
+impl SessionAdmissionError {
+    fn reply(self, call: &mut dyn VarlinkCallError) -> varlink::Result<()> {
+        match self {
+            Self::PermissionPromptRequired(app, capability) => {
+                call.reply_permission_prompt_required(app, capability)
+            }
+            Self::PermissionDenied(app, capability) => {
+                call.reply_permission_denied(app, capability)
+            }
+            Self::ModelUnavailable(reason) => call.reply_model_unavailable(reason),
+            Self::InvalidInput(reason) => call.reply_invalid_input(reason),
+        }
+    }
 }
 
 async fn create_session_record(
@@ -813,54 +861,41 @@ async fn create_session_record(
     app_id: String,
     use_case: String,
     instructions: String,
-) -> Result<(String, String), CreateSessionError> {
+) -> Result<(String, String), SessionAdmissionError> {
     let mut guard = state.0.lock().await;
 
     if app_id.trim().is_empty() {
-        return Err(CreateSessionError::InvalidInput(
+        return Err(SessionAdmissionError::InvalidInput(
             "app id is required".to_string(),
         ));
     }
 
     if !is_supported_use_case(&use_case) {
-        return Err(CreateSessionError::InvalidInput(format!(
+        return Err(SessionAdmissionError::InvalidInput(format!(
             "unsupported use-case: {use_case}"
         )));
     }
 
     let profile_id = assigned_profile_id_for_use_case(&guard, &use_case).ok_or_else(|| {
-        CreateSessionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
+        SessionAdmissionError::ModelUnavailable(format!("no profile assigned for {use_case}"))
     })?;
-    if guard.profiles.get(&profile_id).is_none() {
-        return Err(CreateSessionError::ModelUnavailable(format!(
+    let profile = guard.profiles.get(&profile_id).ok_or_else(|| {
+        SessionAdmissionError::ModelUnavailable(format!(
             "assigned profile {profile_id} is not installed"
-        )));
-    }
+        ))
+    })?;
+    validate_runtime_profile_compatibility(&use_case, profile)
+        .map_err(SessionAdmissionError::ModelUnavailable)?;
 
-    if !guard.config.allow_all {
-        match guard.permissions.check(&app_id, &use_case) {
-            Some(true) => {}
-            Some(false) => return Err(CreateSessionError::PermissionDenied(app_id, use_case)),
-            None => {
-                if guard.config.auto_grant {
-                    tracing::info!("auto-granting {app_id} / {use_case} (AILERON_AUTO_GRANT)");
-                    if let Err(e) = guard
-                        .permissions
-                        .set(app_id.clone(), use_case.clone(), true)
-                    {
-                        tracing::warn!("failed to persist auto-grant: {e}");
-                    }
-                } else {
-                    return Err(CreateSessionError::PermissionPromptRequired(
-                        app_id, use_case,
-                    ));
-                }
-            }
-        }
-    }
+    authorize_capability(
+        &mut guard,
+        &app_id,
+        crate::permissions::capability(&use_case),
+    )?;
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
+        image_input: false,
         numbered_requests: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
@@ -883,6 +918,34 @@ async fn create_session_record(
 
 fn is_supported_use_case(use_case: &str) -> bool {
     crate::manifests::SUPPORTED_USE_CASES.contains(&use_case)
+}
+
+fn authorize_capability(
+    guard: &mut crate::state::Inner,
+    app: &str,
+    capability: &str,
+) -> Result<(), SessionAdmissionError> {
+    if guard.config.allow_all {
+        return Ok(());
+    }
+    match guard.permissions.check(app, capability) {
+        Some(true) => Ok(()),
+        Some(false) => Err(SessionAdmissionError::PermissionDenied(
+            app.into(),
+            capability.into(),
+        )),
+        None if guard.config.auto_grant => {
+            tracing::info!("auto-granting {app} / {capability} (AILERON_AUTO_GRANT)");
+            guard
+                .permissions
+                .set(app.into(), capability.into(), true)
+                .map_err(|e| SessionAdmissionError::ModelUnavailable(e.to_string()))
+        }
+        None => Err(SessionAdmissionError::PermissionPromptRequired(
+            app.into(),
+            capability.into(),
+        )),
+    }
 }
 
 fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str) -> Option<String> {
@@ -1493,6 +1556,40 @@ fn normalize_stream_input(
     media_paths: &[String],
     budget: &mut MediaBudget<'_>,
 ) -> Result<Vec<InputMessage>, String> {
+    parse_generation_input(input_json, &mut |fd_index, signature| {
+        let path = media_paths
+            .get(fd_index)
+            .ok_or_else(|| format!("media fd_index {fd_index} is out of range"))?;
+        let data = read_media_path(path, budget)
+            .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
+        if !data.starts_with(signature) {
+            return Err(format!(
+                "media fd_index {fd_index} does not match its declared image format"
+            ));
+        }
+        Ok(STANDARD.encode(data))
+    })
+}
+
+fn check_image_references(input_json: &str, media_count: i64) -> Result<(), String> {
+    let mut references = std::collections::HashSet::new();
+    parse_generation_input(input_json, &mut |index, _signature| {
+        if media_count <= 0 || index as u64 >= media_count as u64 {
+            return Err(format!("media fd_index {index} is out of range"));
+        }
+        references.insert(index);
+        Ok(String::new())
+    })?;
+    if references.is_empty() || references.len() as i64 != media_count {
+        return Err("image descriptors must be referenced by input_image parts".into());
+    }
+    Ok(())
+}
+
+fn parse_generation_input(
+    input_json: &str,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
+) -> Result<Vec<InputMessage>, String> {
     let value: Value =
         serde_json::from_str(input_json).map_err(|e| format!("invalid input_json: {e}"))?;
     let items = value
@@ -1511,7 +1608,7 @@ fn normalize_stream_input(
         items
             .iter()
             .enumerate()
-            .map(|(index, item)| normalize_message(item, media_paths, index, budget))
+            .map(|(index, item)| normalize_message(item, index, image_data))
             .collect()
     } else {
         Ok(vec![InputMessage {
@@ -1519,7 +1616,7 @@ fn normalize_stream_input(
             content: items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| normalize_part(item, media_paths, index, budget))
+                .map(|(index, item)| normalize_part(item, index, image_data))
                 .collect::<Result<Vec<_>, _>>()?,
         }])
     }
@@ -1548,9 +1645,8 @@ fn normalize_guided_input(
 
 fn normalize_message(
     value: &Value,
-    media_paths: &[String],
     index: usize,
-    budget: &mut MediaBudget<'_>,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
 ) -> Result<InputMessage, String> {
     let object = value
         .as_object()
@@ -1575,16 +1671,15 @@ fn normalize_message(
         content: content
             .iter()
             .enumerate()
-            .map(|(part_index, part)| normalize_part(part, media_paths, part_index, budget))
+            .map(|(part_index, part)| normalize_part(part, part_index, image_data))
             .collect::<Result<Vec<_>, _>>()?,
     })
 }
 
 fn normalize_part(
     value: &Value,
-    media_paths: &[String],
     index: usize,
-    budget: &mut MediaBudget<'_>,
+    image_data: &mut impl FnMut(usize, &[u8]) -> Result<String, String>,
 ) -> Result<InputPart, String> {
     let object = value
         .as_object()
@@ -1604,28 +1699,28 @@ fn normalize_part(
         "output_text" => Ok(InputPart::OutputText {
             text: non_empty_string(object, "text", index)?,
         }),
-        "input_image" => media_part(
-            object,
-            media_paths,
-            index,
-            budget,
-            "image/",
-            |data, mime_type| InputPart::InputImage {
-                image: data,
+        "input_image" => {
+            let fd_index = object
+                .get("fd_index")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| format!("content part {index} is missing a valid fd_index"))?;
+            let mime_type = non_empty_string(object, "mime_type", index)?;
+            let signature: &[u8] = if mime_type.eq_ignore_ascii_case("image/png") {
+                b"\x89PNG\r\n\x1a\n"
+            } else if mime_type.eq_ignore_ascii_case("image/jpeg") {
+                b"\xff\xd8\xff"
+            } else {
+                return Err(format!(
+                    "content part {index} has unsupported MIME type {mime_type}"
+                ));
+            };
+            Ok(InputPart::InputImage {
+                image: image_data(fd_index, signature)?,
                 mime_type,
-            },
-        ),
-        "input_audio" => media_part(
-            object,
-            media_paths,
-            index,
-            budget,
-            "audio/",
-            |data, mime_type| InputPart::InputAudio {
-                audio: data,
-                mime_type,
-            },
-        ),
+            })
+        }
+        "input_audio" => Err("audio input is not supported for language generation".into()),
         other => Err(format!("content part {index} has unsupported type {other}")),
     }
 }
@@ -1643,33 +1738,6 @@ fn non_empty_string(
         return Err(format!("content part {index} {key} must not be empty"));
     }
     Ok(value.to_string())
-}
-
-fn media_part(
-    object: &Map<String, Value>,
-    media_paths: &[String],
-    index: usize,
-    budget: &mut MediaBudget<'_>,
-    mime_prefix: &str,
-    build: impl FnOnce(String, String) -> InputPart,
-) -> Result<InputPart, String> {
-    let fd_index = object
-        .get("fd_index")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| format!("content part {index} is missing fd_index"))?
-        as usize;
-    let mime_type = non_empty_string(object, "mime_type", index)?;
-    if !mime_type.starts_with(mime_prefix) {
-        return Err(format!(
-            "content part {index} has unsupported MIME type {mime_type}"
-        ));
-    }
-    let path = media_paths
-        .get(fd_index)
-        .ok_or_else(|| format!("content part {index} fd_index {fd_index} is out of range"))?;
-    let data = read_media_path(path, budget)
-        .map_err(|error| format!("media fd_index {fd_index}: {error}"))?;
-    Ok(build(STANDARD.encode(&data), mime_type))
 }
 
 fn render_text_prompt(input: &[InputMessage]) -> String {
@@ -1950,6 +2018,7 @@ async fn resolve_request_runtime(
             ) = profile_runtime(&guard, &session.profile_id, &session.use_case)
                 .map_err(ResolveSessionError::ModelUnavailable)?;
             ResolvedSessionRuntime {
+                image_input: session.image_input,
                 request_id,
                 cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
                 app_id: session.app_id.clone(),
@@ -1968,9 +2037,10 @@ async fn resolve_request_runtime(
         }
         None => return Err(ResolveSessionError::SessionNotFound(session_id.to_string())),
     };
-    let _ = guard
-        .permissions
-        .touch(&resolved.app_id, &resolved.use_case);
+    let _ = guard.permissions.touch(
+        &resolved.app_id,
+        crate::permissions::capability(&resolved.use_case),
+    );
     drop(guard);
     tracing::info!(event = "inference_resolved", session_id, request_id = %resolved.request_id, profile_id = %resolved.profile_id,
         resolve_ms = observability::elapsed_ms(started_at), "resolved inference session");
@@ -2709,6 +2779,9 @@ fn validate_runtime_profile_compatibility(
             profile.profile_id
         ));
     }
+    if !super::models::runtime_can_handle_use_case(&profile.runtime_id, use_case) {
+        return Err(format!("{use_case} requires a dedicated vision backend"));
+    }
     if profile.runtime_id != "vision-foundation" {
         return Ok(());
     }
@@ -2946,15 +3019,8 @@ fn parse_execution_mode(value: &str) -> Result<RequestExecutionMode, String> {
 }
 
 fn is_language_generation_use_case(use_case: &str) -> bool {
-    matches!(
-        use_case,
-        "language.summarize"
-            | "language.translate"
-            | "language.rephrase"
-            | "language.classify"
-            | "language.extract"
-            | "language.analyze"
-    )
+    is_supported_use_case(use_case)
+        && crate::permissions::capability(use_case) == "language.generate"
 }
 
 fn ensure_language_generation_use_case(use_case: &str) -> Result<(), String> {
@@ -3148,11 +3214,13 @@ mod tests {
         assert_eq!(render_text_prompt(&input), "hello");
     }
 
+    const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+
     #[test]
     fn stream_input_embeds_media_fd_parts() {
         let dir = tempfile::tempdir().unwrap();
         let media_path = dir.path().join("image.png");
-        std::fs::write(&media_path, [1_u8, 2, 3]).unwrap();
+        std::fs::write(&media_path, STANDARD.decode(PIXEL_PNG).unwrap()).unwrap();
         let media_paths = vec![media_path.display().to_string()];
 
         let input = normalize_stream_input(
@@ -3165,16 +3233,49 @@ mod tests {
         assert_eq!(
             input[0].content,
             vec![InputPart::InputImage {
-                image: "AQID".to_string(),
+                image: PIXEL_PNG.to_string(),
                 mime_type: "image/png".to_string()
             }]
         );
     }
 
     #[test]
+    fn stream_input_rejects_mislabeled_images() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let paths = [file.path().display().to_string()];
+        for bytes in [
+            b"not an image".to_vec(),
+            STANDARD.decode(PIXEL_PNG).unwrap(),
+        ] {
+            std::fs::write(file.path(), bytes).unwrap();
+            let error = normalize_stream_input(
+                r#"[{"type":"input_image","fd_index":0,"mime_type":"image/jpeg"}]"#,
+                &paths,
+                &mut MediaBudget::default(),
+            )
+            .unwrap_err();
+            assert!(error.contains("does not match its declared image format"));
+        }
+    }
+
+    #[test]
+    fn image_preflight_rejects_audio_and_unreferenced_descriptors() {
+        let audio = r#"[{"role":"user","content":[{"type":"input_audio","mime_type":"audio/wav","fd_index":0}]}]"#;
+        let image = r#"[{"role":"user","content":[{"type":"input_image","mime_type":"image/png","fd_index":0}]}]"#;
+        assert!(check_image_references(audio, 1).is_err());
+        assert!(check_image_references(&image.replace("image/png", "image/gif"), 1).is_err());
+        assert!(check_image_references(&image.replace("image/png", "image/jpeg"), 1).is_ok());
+        assert!(check_image_references(&image.replace("image/png", "Image/PnG"), 1).is_ok());
+        assert!(check_image_references(&image.replace("image/png", "image/JPEG"), 1).is_ok());
+        assert!(check_image_references(image, 2).is_err());
+        assert!(check_image_references(image, 0).is_err());
+        assert!(check_image_references(image, 1).is_ok());
+    }
+
+    #[test]
     fn stream_input_rejects_out_of_range_fd_index() {
         let error = normalize_stream_input(
-            r#"[{"type":"input_audio","fd_index":1,"mime_type":"audio/wav"}]"#,
+            r#"[{"type":"input_image","fd_index":1,"mime_type":"image/png"}]"#,
             &[],
             &mut MediaBudget::default(),
         )
@@ -3801,7 +3902,8 @@ mod tests {
     #[test]
     fn media_budget_retains_normalized_media_until_request_drop() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), [1_u8, 2, 3]).unwrap();
+        let png = STANDARD.decode(PIXEL_PNG).unwrap();
+        std::fs::write(file.path(), &png).unwrap();
         let used = AtomicUsize::new(0);
         let mut budget = MediaBudget {
             used: &used,
@@ -3813,7 +3915,7 @@ mod tests {
             &paths,
             &mut budget,
         ).unwrap();
-        assert!(used.load(Ordering::Relaxed) >= 2 * (3 + 3 * 4));
+        assert!(used.load(Ordering::Relaxed) >= 2 * (png.len() + 3 * PIXEL_PNG.len()));
         drop(input);
         assert!(used.load(Ordering::Relaxed) > 0);
         drop(budget);
@@ -3823,7 +3925,8 @@ mod tests {
     #[test]
     fn media_budget_releases_after_partial_normalization_error() {
         let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(file.path(), [1_u8, 2, 3]).unwrap();
+        let png = STANDARD.decode(PIXEL_PNG).unwrap();
+        std::fs::write(file.path(), &png).unwrap();
         let used = AtomicUsize::new(0);
         {
             let mut budget = MediaBudget {

@@ -232,7 +232,9 @@ def handle_detect(request: dict[str, Any]) -> dict[str, Any]:
             for box in boxes:
                 xyxy = box.xyxy[0].tolist()
                 cls = int(box.cls[0].item()) if getattr(box, "cls", None) is not None else -1
-                label = str(names.get(cls, cls if cls >= 0 else "object"))
+                label = names.get(cls)
+                if cls < 0 or not isinstance(label, str) or not label.strip():
+                    continue
                 confidence = float(box.conf[0].item()) if getattr(box, "conf", None) is not None else 0.0
                 detections.append({"label": label, "confidence": clamp01(confidence), **normalize_box(*xyxy, decoded.width, decoded.height)})
         return result_response(str(request.get("id", "unknown")), {"detections": detections})

@@ -304,7 +304,7 @@ The first time an app requests inference through the portal, Aileron prompts and
 ```
 aileron.Permissions.SetAppPermission(
     app_id:   "org.example.MyApp",
-    use_case: "language.summarize",
+    capability: "language.generate",
     allowed:  true
 )
 ```
@@ -334,7 +334,7 @@ flatpak run --command=gsettings org.aileron.Demo set org.monotonous.libspiel def
 
 ## Use-case tokens
 
-Use-case tokens are the daemon's routing and policy keys. A token maps to one assigned profile, permissions are granted per app and token, and warm containers are pooled per profile. Assigning the same profile to multiple declared tokens is valid.
+Use-case tokens select assigned profiles. Permissions are granted per app and capability. All six language generation tasks share `language.generate`; OCR and image description share `vision.image_to_text`. Embeddings, each speech task, detection, segmentation and depth each have a separate capability named after their use case. Sharing a profile or a warm container does not share grants.
 
 Use-cases describe the task intent and modality; methods describe the operation shape. All inference results are exposed through stream-named methods. `StreamResponse`, `StreamRespondGuided`, and `StreamSubmitToolResultsGuided` are for language generation use-cases other than `language.embed`. `StreamEmbed` is for `language.embed`. `StreamTranscribe` serves both `speech.transcribe` and `speech.translate` (the daemon runs the whisper transcribe or translate-to-English task based on the session use-case), while `StreamSynthesize` is exclusive to independently assigned `speech.synthesize` sessions. `StreamDescribe` is for `vision.describe`, `StreamOcr` is for `vision.ocr`, `StreamDetect` is for `vision.detect`, `StreamSegment` is for mask-capable `vision.segment`, and `StreamDepth` is for `vision.depth`. There is intentionally no separate `language.guided` token: guided generation is an output constraint for a real language task use-case, not a task intent of its own. Use `language.analyze` when one guided response combines multiple analytical intents, such as summary, extraction, and classification fields.
 
@@ -352,7 +352,7 @@ Use-cases describe the task intent and modality; methods describe the operation 
 | `speech.synthesize` | Stream text as interleaved PCM audio | Assigned TTS runtime |
 | `vision.describe` | Describe image contents (PNG/JPEG) | llava / llama.cpp |
 | `vision.ocr` | Extract text from an image (PNG/JPEG) | llama.cpp multimodal |
-| `vision.detect` | Identify objects with normalized boxes | llama.cpp multimodal |
+| `vision.detect` | Identify objects with model-defined labels and normalized boxes | Dedicated object detector |
 | `vision.segment` | Return promptable instance masks | CV runtimes |
 | `vision.depth` | Estimate a dense depth map | CV runtimes |
 
@@ -387,6 +387,7 @@ type VisionDepthMap (width: int, height: int, values: []float, unit: string, min
 method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability: ModelAvailability)
 method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
 method Prewarm(session_id: string) -> ()
+method EnableImageInput(session_id: string, input_json: string, media_count: int) -> ()
 method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 method StreamRespondGuided(session_id: string, prompt: string, media_paths: []string, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 method StreamSubmitToolResultsGuided(session_id: string, prompt: string, media_paths: []string, results: []ToolResult, fields: []GuidedField, tools: []ToolDefinition, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
@@ -407,7 +408,7 @@ method EndSession(session_id: string) -> ()
 
 Token-generating option structs require `maximum_response_tokens` to be greater than zero and fit in `u32`; `temperature` must be finite and non-negative. `ResponseOptions.source_language_hint` and `target_language_hint` are optional strings for `language.translate`; pass empty strings when unspecified. The daemon forwards `maximum_response_tokens` to containers as `max_tokens` and folds translation hints into the session instructions for `language.translate`.
 
-`StreamResponse.input_json` accepts either a content-part shorthand array or a role-message array. The shorthand form is treated as one `user` message, for example `[{"type":"input_text","text":"Summarize this"}]`. A role-message array is an ordered transcript where each entry is an object with `role` and `content`: `[{"role":"user","content":[{"type":"input_text","text":"Hello"}]},{"role":"assistant","content":[{"type":"output_text","text":"Hi"}]}]`. Supported roles are `system`, `user`, `assistant`, and `tool`. `content` must be a non-empty array of content parts. Supported part types are `input_text`, `output_text`, `input_image`, and `input_audio`; media parts use `fd_index` and `mime_type` to reference `media_paths` or portal `media_fds`. Do not mix top-level shorthand parts and role messages in one array.
+`StreamResponse.input_json` accepts either a content-part shorthand array or a role-message array. The shorthand form is treated as one `user` message, for example `[{"type":"input_text","text":"Summarize this"}]`. A role-message array is an ordered transcript where each entry is an object with `role` and `content`: `[{"role":"user","content":[{"type":"input_text","text":"Hello"}]},{"role":"assistant","content":[{"type":"output_text","text":"Hi"}]}]`. Supported roles are `system`, `user`, `assistant`, and `tool`. `content` must be a non-empty array of content parts. Supported part types are `input_text`, `output_text`, and `input_image`; image parts use `fd_index` and `mime_type` to reference `media_paths` or portal `media_fds`. Before sending media paths, enable image input on the session via `EnableImageInput`; the portal does this automatically, prompting for `vision.image_to_text` when needed. Do not mix top-level shorthand parts and role messages in one array.
 
 `GuidedField.kind` supports `string`, `number`, `integer`, `boolean`, and `string_array`. The daemon converts guided fields into a JSON Schema object with `additionalProperties: false`, sends it to the container as `response_format.schema`, then validates the returned JSON before replying. `StreamRespondGuided` returns validated JSON snapshots or app-mediated tool calls rather than token deltas. Guided `prompt` may be plain text or the same content-part/role-message JSON accepted by `StreamResponse`; media parts reference `media_paths` by `fd_index`.
 
@@ -446,11 +447,12 @@ error UnsupportedUseCase(profile_id: string, use_case: string)
 
 ### `aileron.Permissions`
 
-Manage per-app, per-use-case access grants.
+Manage per-app capability grants. Denying a capability also closes every session that depends on it, including language sessions enabled for image input.
 
 ```varlink
 method ListAppPermissions() -> (permissions: []AppPermission)
-method SetAppPermission(app_id: string, use_case: string, allowed: bool) -> ()
+method GetAppPermission(app_id: string, capability: string) -> (allowed: ?bool)
+method SetAppPermission(app_id: string, capability: string, allowed: bool, only_if_unset: ?bool) -> ()
 ```
 
 ### `aileron.Sessions`
@@ -728,7 +730,7 @@ Running the daemon as a user service means `crun` executes runtime bundles rootl
 | File | Contents |
 |---|---|
 | `$XDG_DATA_HOME/aileron/assignments.json` | Use-case → installed profile mapping |
-| `$XDG_DATA_HOME/aileron/permissions.json` | Per-app, per-use-case permission grants |
+| `$XDG_DATA_HOME/aileron/permissions.json` | Per-app capability grants |
 | `$XDG_DATA_HOME/aileron/profiles/*.json` | Installed user profile records |
 | `$XDG_DATA_HOME/aileron/oci/rootfs/*` | Rendered runtime root filesystems |
 | `$XDG_DATA_HOME/aileron/oci/metadata/*.json` | Runtime image metadata used for listing and cleanup |

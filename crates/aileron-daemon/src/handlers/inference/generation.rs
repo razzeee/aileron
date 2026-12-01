@@ -205,6 +205,11 @@ async fn generate(
     .await
     .map_err(GenerationError::from)?;
     let guided = request.fields.is_some();
+    if !request.media_paths.is_empty() && !resolved.image_input {
+        return Err(GenerationError::InvalidInput(
+            "image input requires an authorized image-to-text session capability".into(),
+        ));
+    }
     let mut media_budget = MediaBudget::default();
     let input = if guided {
         normalize_guided_input(&request.input, &request.media_paths, &mut media_budget)
@@ -221,15 +226,20 @@ async fn generate(
         options.response_schema.as_deref(),
     )
     .map_err(GenerationError::InvalidOptions)?;
-    let conversation = state
-        .0
-        .lock()
-        .await
-        .sessions
-        .get(&request.session_id)
-        .ok_or_else(|| GenerationError::SessionNotFound(request.session_id.clone()))?
-        .tools
-        .clone();
+    let conversation = {
+        let mut guard = state.0.lock().await;
+        let session = guard
+            .sessions
+            .get(&request.session_id)
+            .ok_or_else(|| GenerationError::SessionNotFound(request.session_id.clone()))?;
+        let conversation = session.tools.clone();
+        if !request.media_paths.is_empty() {
+            let _ = guard
+                .permissions
+                .touch(&resolved.app_id, "vision.image_to_text");
+        }
+        conversation
+    };
     with_locked_container(
         "Generate2",
         state,

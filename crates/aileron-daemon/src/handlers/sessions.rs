@@ -155,6 +155,7 @@ mod tests {
 
     fn session(session_id: &str, profile_id: &str) -> Session {
         Session {
+            image_input: false,
             numbered_requests: Default::default(),
             tools: Default::default(),
             session_id: session_id.to_string(),

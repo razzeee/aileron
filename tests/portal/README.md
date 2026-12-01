@@ -52,9 +52,10 @@ inside the daemon's real crun container wrapper. Its CI checks cover:
 The host app identity comes from the frontend's existing test override. This does
 not test real Flatpak identity discovery or a graphical permission prompt. The
 rootfs contains the compiled stub and its ELF libraries, not the shipped Docker
-image. GPU runtimes, in-flight disconnect, revocation during active
-inference, failed permission persistence, model installation and post-cancellation
-streaming recovery are not covered by the real-stack check.
+image. With `--check-cancellation`, the stack check also covers in-flight disconnect,
+revocation with active and queued inference, and post-cancellation streaming
+recovery. GPU runtimes, failed permission persistence and model installation
+are not covered.
 
 The harness uses a private bus with no service activation directories, temporary
 HOME/XDG/Aileron paths, a memory GSettings backend, and no inherited Aileron

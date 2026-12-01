@@ -13,8 +13,7 @@ pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
 pub(crate) const WHISPER_RUNTIME_ID: &str = "whisper-cpp";
 pub(crate) const COMBINED_RUNTIME_ID: &str = "llm-vision-whisper";
 pub(crate) const WHISPER_USE_CASES: [&str; 2] = ["speech.transcribe", "speech.translate"];
-pub(crate) const LLAMA_VISION_USE_CASES: [&str; 3] =
-    ["vision.describe", "vision.detect", "vision.ocr"];
+pub(crate) const LLAMA_VISION_USE_CASES: [&str; 2] = ["vision.describe", "vision.ocr"];
 pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
 
 #[derive(Debug, Clone, Default)]
@@ -1616,7 +1615,7 @@ mod tests {
         let manifest = parse_model_manifest_json(data).expect("mmproj use-cases should derive");
 
         assert!(manifest.use_cases.contains(&"vision.describe".to_string()));
-        assert!(manifest.use_cases.contains(&"vision.detect".to_string()));
+        assert!(!manifest.use_cases.contains(&"vision.detect".to_string()));
         assert!(manifest.use_cases.contains(&"vision.ocr".to_string()));
         assert!(!manifest.use_cases.contains(&"vision.segment".to_string()));
     }

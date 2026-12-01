@@ -109,10 +109,7 @@ impl SimpleComponent for OverviewPage {
             append_detail(
                 &widgets.details,
                 "Permissions recorded",
-                &format!(
-                    "{} app/use-case permission entries",
-                    self.summary.permissions
-                ),
+                &format!("{} app capability decisions", self.summary.permissions),
             );
         } else {
             for error in &self.summary.errors {

@@ -22,6 +22,24 @@ impl PermissionsHandler {
 }
 
 impl VarlinkInterface for PermissionsHandler {
+    fn get_app_permission(
+        &self,
+        call: &mut dyn aileron_varlink::permissions::Call_GetAppPermission,
+        app_id: String,
+        capability: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            call.reply(
+                self.state
+                    .0
+                    .lock()
+                    .await
+                    .permissions
+                    .check(&app_id, &capability),
+            )
+        })
+    }
+
     fn list_app_permissions(&self, call: &mut dyn Call_ListAppPermissions) -> varlink::Result<()> {
         self.rt.block_on(async {
             let guard = self.state.0.lock().await;
@@ -33,11 +51,29 @@ impl VarlinkInterface for PermissionsHandler {
         &self,
         call: &mut dyn Call_SetAppPermission,
         app_id: String,
-        use_case: String,
+        capability: String,
         allowed: bool,
+        only_if_unset: Option<bool>,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match set_permission(&self.state, &app_id, &use_case, allowed, &self.path).await {
+            if !crate::manifests::SUPPORTED_USE_CASES
+                .iter()
+                .any(|u| crate::permissions::capability(u) == capability)
+            {
+                return call
+                    .reply_update_failed(format!("unknown capability: {capability}"), false);
+            }
+            match set_permission_with_sync(
+                &self.state,
+                &app_id,
+                &capability,
+                allowed,
+                only_if_unset.unwrap_or(false),
+                &self.path,
+                std::fs::File::sync_all,
+            )
+            .await
+            {
                 Ok(()) => call.reply(),
                 Err(error) => call.reply_update_failed(
                     error.to_string(),
@@ -48,18 +84,20 @@ impl VarlinkInterface for PermissionsHandler {
     }
 }
 
+#[cfg(test)]
 async fn set_permission(
     state: &SharedState,
     app_id: &str,
-    use_case: &str,
+    capability: &str,
     allowed: bool,
     path: &std::path::Path,
 ) -> anyhow::Result<()> {
     set_permission_with_sync(
         state,
         app_id,
-        use_case,
+        capability,
         allowed,
+        false,
         path,
         std::fs::File::sync_all,
     )
@@ -69,16 +107,24 @@ async fn set_permission(
 async fn set_permission_with_sync(
     state: &SharedState,
     app_id: &str,
-    use_case: &str,
+    capability: &str,
     allowed: bool,
+    only_if_unset: bool,
     path: &std::path::Path,
     sync_directory: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     let (removed, result) = {
         let mut guard = state.0.lock().await;
+        if only_if_unset && let Some(previous) = guard.permissions.check(app_id, capability) {
+            anyhow::ensure!(
+                previous == allowed,
+                "permission changed while the dialog was open"
+            );
+            return Ok(());
+        }
         let result = guard.permissions.set_to_path_with_sync(
             app_id,
-            use_case,
+            capability,
             allowed,
             path,
             sync_directory,
@@ -92,7 +138,10 @@ async fn set_permission_with_sync(
         let mut removed = Vec::new();
         if !allowed {
             guard.sessions.retain(|session_id, session| {
-                if session.app_id == app_id && session.use_case == use_case {
+                if session.app_id == app_id
+                    && (crate::permissions::capability(&session.use_case) == capability
+                        || (capability == "vision.image_to_text" && session.image_input))
+                {
                     request_execution::mark_session_closed(state, session_id);
                     removed.push(session.clone());
                     false
@@ -125,9 +174,9 @@ fn app_permissions(store: &crate::permissions::PermissionStore) -> Vec<AppPermis
     store
         .list()
         .into_iter()
-        .map(|(app_id, use_case, entry)| AppPermission {
+        .map(|(app_id, capability, entry)| AppPermission {
             app_id,
-            use_case,
+            capability,
             allowed: entry.allowed,
             last_used: entry.last_used.clone(),
         })
@@ -157,7 +206,7 @@ mod tests {
         let request = varlink::Request::create(
             "aileron.Permissions.SetAppPermission",
             Some(serde_json::json!({
-                "app_id": "app", "use_case": "language.analyze", "allowed": false
+                "app_id": "app", "capability": "language.generate", "allowed": false
             })),
         );
         let mut response = Vec::new();
@@ -179,7 +228,7 @@ mod tests {
                     .lock()
                     .await
                     .permissions
-                    .check("app", "language.analyze")
+                    .check("app", "language.generate")
             }),
             None
         );
@@ -226,15 +275,16 @@ mod tests {
     async fn populate_sessions(state: &SharedState) {
         let mut guard = state.0.lock().await;
         for (id, app, case, profile) in [
-            ("active", "app", "case", "shared"),
-            ("queued", "app", "case", "shared"),
-            ("cold", "app", "case", "cold-profile"),
-            ("other-app", "other", "case", "shared"),
-            ("other-case", "app", "other", "shared"),
+            ("active", "app", "language.summarize", "shared"),
+            ("queued", "app", "language.translate", "shared"),
+            ("cold", "app", "language.extract", "cold-profile"),
+            ("other-app", "other", "language.summarize", "shared"),
+            ("other-case", "app", "language.embed", "shared"),
         ] {
             guard.sessions.insert(
                 id.into(),
                 crate::state::Session {
+                    image_input: false,
                     numbered_requests: Default::default(),
                     session_id: id.into(),
                     app_id: app.into(),
@@ -261,7 +311,7 @@ mod tests {
             assert!(token.ensure_not_cancelled().is_ok());
         }
 
-        set_permission(&state, "app", "case", false, &path)
+        set_permission(&state, "app", "language.generate", false, &path)
             .await
             .unwrap();
 
@@ -277,23 +327,65 @@ mod tests {
             assert!(guard.sessions.contains_key(id));
             assert!(!state.is_session_cancelled(id));
         }
-        assert_eq!(guard.permissions.check("app", "case"), Some(false));
+        assert_eq!(
+            guard.permissions.check("app", "language.generate"),
+            Some(false)
+        );
         drop(guard);
         let saved: PermissionStore =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.check("app", "case"), Some(false));
+        assert_eq!(saved.check("app", "language.generate"), Some(false));
 
         // Repeated denial is harmless; regranting never revives retained session IDs.
-        set_permission(&state, "app", "case", false, &path)
+        set_permission(&state, "app", "language.generate", false, &path)
             .await
             .unwrap();
-        set_permission(&state, "app", "case", true, &path)
+        set_permission(&state, "app", "language.generate", true, &path)
             .await
             .unwrap();
         assert_eq!(state.0.lock().await.sessions.len(), 2);
         for token in &tokens {
             assert!(token.is_cancelled());
         }
+    }
+
+    #[tokio::test]
+    async fn revoking_image_access_retires_only_sessions_that_use_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state();
+        populate_sessions(&state).await;
+        {
+            let mut guard = state.0.lock().await;
+            guard.sessions.get_mut("cold").unwrap().use_case = "vision.ocr".into();
+            guard.sessions.get_mut("active").unwrap().image_input = true;
+            guard.sessions.get_mut("other-app").unwrap().image_input = true;
+        }
+        let path = dir.path().join("permissions.json");
+        set_permission(&state, "app", "vision.image_to_text", false, &path)
+            .await
+            .unwrap();
+        assert!(
+            set_permission_with_sync(
+                &state,
+                "app",
+                "vision.image_to_text",
+                true,
+                true,
+                &path,
+                std::fs::File::sync_all
+            )
+            .await
+            .is_err()
+        );
+        let guard = state.0.lock().await;
+        assert!(!guard.sessions.contains_key("cold"));
+        assert!(!guard.sessions.contains_key("active"));
+        assert!(guard.sessions.contains_key("other-app"));
+        assert!(guard.sessions.contains_key("queued"));
+        assert_eq!(
+            guard.permissions.check("app", "vision.image_to_text"),
+            Some(false)
+        );
     }
 
     #[tokio::test]
@@ -304,18 +396,27 @@ mod tests {
         let path = dir.path().join("permissions.json");
         let state = test_state();
         populate_sessions(&state).await;
-        set_permission(&state, "app", "case", true, &path)
+        set_permission(&state, "app", "language.generate", true, &path)
             .await
             .unwrap();
         let tokens =
             ["active", "queued", "cold"].map(|id| RequestCancellation::for_session(&state, id));
 
-        let error = set_permission_with_sync(&state, "app", "case", false, &path, |directory| {
-            assert!(directory.metadata()?.is_dir());
-            let saved: PermissionStore = serde_json::from_slice(&std::fs::read(&path)?).unwrap();
-            assert_eq!(saved.check("app", "case"), Some(false));
-            Err(std::io::Error::other("injected directory sync failure"))
-        })
+        let error = set_permission_with_sync(
+            &state,
+            "app",
+            "language.generate",
+            false,
+            false,
+            &path,
+            |directory| {
+                assert!(directory.metadata()?.is_dir());
+                let saved: PermissionStore =
+                    serde_json::from_slice(&std::fs::read(&path)?).unwrap();
+                assert_eq!(saved.check("app", "language.generate"), Some(false));
+                Err(std::io::Error::other("injected directory sync failure"))
+            },
+        )
         .await
         .unwrap_err();
 
@@ -324,7 +425,10 @@ mod tests {
             assert!(token.is_cancelled());
         }
         let guard = state.0.lock().await;
-        assert_eq!(guard.permissions.check("app", "case"), Some(false));
+        assert_eq!(
+            guard.permissions.check("app", "language.generate"),
+            Some(false)
+        );
         assert_eq!(guard.sessions.len(), 2);
         for id in ["other-app", "other-case"] {
             assert!(guard.sessions.contains_key(id));
@@ -332,7 +436,7 @@ mod tests {
         }
         let saved: PermissionStore =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.check("app", "case"), Some(false));
+        assert_eq!(saved.check("app", "language.generate"), Some(false));
     }
 
     #[tokio::test]
@@ -381,7 +485,7 @@ mod tests {
         // The pool is busy, but revocation must still publish cancellation.
         tokio::time::timeout(
             Duration::from_secs(2),
-            set_permission(&state, "app", "case", false, &path),
+            set_permission(&state, "app", "language.generate", false, &path),
         )
         .await
         .unwrap()
@@ -404,24 +508,33 @@ mod tests {
         let state = test_state();
         populate_sessions(&state).await;
 
-        set_permission(&state, "app", "case", true, &path)
+        set_permission(&state, "app", "language.generate", true, &path)
             .await
             .unwrap();
         assert!(
-            set_permission(&state, "app", "case", false, &path.join("blocked"))
-                .await
-                .is_err()
+            set_permission(
+                &state,
+                "app",
+                "language.generate",
+                false,
+                &path.join("blocked")
+            )
+            .await
+            .is_err()
         );
 
         let guard = state.0.lock().await;
-        assert_eq!(guard.permissions.check("app", "case"), Some(true));
+        assert_eq!(
+            guard.permissions.check("app", "language.generate"),
+            Some(true)
+        );
         assert_eq!(guard.sessions.len(), 5);
         for id in guard.sessions.keys() {
             assert!(!state.is_session_cancelled(id));
         }
         let saved: PermissionStore =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved.check("app", "case"), Some(true));
+        assert_eq!(saved.check("app", "language.generate"), Some(true));
     }
 
     #[hegel::test]
@@ -432,7 +545,7 @@ mod tests {
             "2026-06-20T01:02:03Z".to_string(),
         ])));
         let store = PermissionStore(HashMap::from([(
-            "org.aileron.Demo/language.extract".to_string(),
+            "org.aileron.Demo/language.generate".to_string(),
             PermissionEntry {
                 allowed,
                 last_used: last_used.clone(),
@@ -443,7 +556,7 @@ mod tests {
 
         assert_eq!(permissions.len(), 1);
         assert_eq!(permissions[0].app_id, "org.aileron.Demo");
-        assert_eq!(permissions[0].use_case, "language.extract");
+        assert_eq!(permissions[0].capability, "language.generate");
         assert_eq!(permissions[0].allowed, allowed);
         assert_eq!(permissions[0].last_used, last_used);
     }

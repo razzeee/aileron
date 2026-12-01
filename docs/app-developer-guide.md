@@ -38,7 +38,7 @@ finish-args:
 
 The `\x20` in the double-quoted YAML string is a space. Flatpak 1.18 writes policy values as lists in `/.flatpak-info`. Without the space the frontend reads `1;` instead of an integer and falls back to entitlement version 0.
 
-Include grants for each portal your app uses, including non-model portals such as the file chooser. With version-1 entitlements, a missing interface grant causes `org.freedesktop.portal.Error.NotAllowed` before the request reaches Aileron. A grant still leaves the user's per-app, per-use-case permission decision to Aileron.
+Include grants for each portal your app uses, including non-model portals such as the file chooser. Sending images through `Language1` requires both the `Language1` and `Vision1` entitlements. With version-1 entitlements, a missing grant causes `org.freedesktop.portal.Error.NotAllowed` before inference. Aileron separately records the user's decision for each app and capability.
 
 ## Use Cases
 
@@ -108,7 +108,7 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-Supported content part types are `input_text`, `output_text`, `input_image`, and `input_audio`. Media parts reference the method's media fd array by `fd_index` and include a matching `mime_type`, such as `image/png` or `audio/wav`. Do not mix top-level shorthand parts and role-message objects in the same array.
+All six prompt-driven language tasks require the same text-generation permission. Supported content parts are `input_text`, `output_text` and `input_image`. An image references the method's media fd array by `fd_index` and includes a matching `mime_type` (`image/png` or `image/jpeg`). The first image-bearing request can prompt for image-to-text access, including when measuring a request or continuing a tool call. Use the speech interface for audio. Do not mix top-level shorthand parts and role-message objects in the same array.
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 
