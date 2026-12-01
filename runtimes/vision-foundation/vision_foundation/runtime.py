@@ -209,19 +209,25 @@ def yolo_model_path() -> Path | None:
     return path if path.is_file() else None
 
 
+def ultralytics_loader(name: str) -> Callable[[str], Any]:
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            import ultralytics
+
+            return getattr(ultralytics, name)
+    except Exception as exc:
+        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics {name}: {exc}") from exc
+
+
 def handle_detect(request: dict[str, Any]) -> dict[str, Any]:
     decoded = decode_image(request.get("image"))
     model_path = yolo_model_path()
     if model_path is None:
         raise RuntimeErrorCode("model_unavailable", "YOLO artifact /model/model.pt is required")
+    loader = ultralytics_loader("YOLO")
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            from ultralytics import YOLO
-    except Exception as exc:
-        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics YOLO: {exc}") from exc
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            model = _model_cache.get("yolo", model_path, YOLO)
+            model = _model_cache.get("yolo", model_path, loader)
             results = model.predict(decoded.image, verbose=False)
 
         detections: list[dict[str, Any]] = []
@@ -258,14 +264,10 @@ def handle_segment(request: dict[str, Any]) -> dict[str, Any]:
     checkpoint = MODEL_DIR / "model.pt"
     if not checkpoint.is_file():
         raise RuntimeErrorCode("model_unavailable", "SAM artifact /model/model.pt is required")
+    loader = ultralytics_loader("SAM")
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            from ultralytics import SAM
-    except Exception as exc:
-        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics SAM: {exc}") from exc
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            model = _model_cache.get("sam", checkpoint, SAM)
+            model = _model_cache.get("sam", checkpoint, loader)
             try:
                 reset_sam_request(model)
                 results = model.predict(
@@ -335,14 +337,10 @@ def handle_depth(request: dict[str, Any]) -> dict[str, Any]:
     model_path = yolo_model_path()
     if model_path is None:
         raise RuntimeErrorCode("model_unavailable", "YOLO depth artifact /model/model.pt is required")
+    loader = ultralytics_loader("YOLO")
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            from ultralytics import YOLO
-    except Exception as exc:
-        raise RuntimeErrorCode("model_unavailable", f"could not import Ultralytics YOLO: {exc}") from exc
-    try:
-        with contextlib.redirect_stdout(sys.stderr):
-            model = _model_cache.get("yolo", model_path, YOLO)
+            model = _model_cache.get("yolo", model_path, loader)
             results = model.predict(decoded.image, verbose=False)
 
         if len(results) != 1:
