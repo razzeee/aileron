@@ -27,6 +27,14 @@ fn exchange(first: &Path, second: &Path) -> Result<()> {
     Ok(())
 }
 
+fn journal_dir(store: &Path) -> PathBuf {
+    store.join("activations")
+}
+
+pub(crate) fn activation_journal(store: &Path, key: &str) -> PathBuf {
+    journal_dir(store).join(key)
+}
+
 impl Activation {
     fn backup_path(&self, store: &Path) -> PathBuf {
         store
@@ -51,13 +59,13 @@ impl Activation {
         }
         remove_runtime_tree(&backup)
             .with_context(|| format!("failed to clean runtime image at {}", backup.display()))?;
-        fs::remove_file(store.join("activations").join(key))?;
+        fs::remove_file(activation_journal(store, key))?;
         Ok(())
     }
 }
 
 pub(super) fn recover(store: &Path, key: &str) -> Result<()> {
-    let journal = store.join("activations").join(key);
+    let journal = activation_journal(store, key);
     if !journal.try_exists()? {
         return Ok(());
     }
@@ -83,13 +91,19 @@ pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
     }
     let lock = pull_lock(store)?;
     lock.lock()?;
-    let dir = store.join("activations");
+    let dir = journal_dir(store);
     if dir.try_exists()? {
         for entry in fs::read_dir(dir)? {
             let key = entry?.file_name();
             if let Some(key) = key.to_str() {
                 recover(store, key)?;
             }
+        }
+    }
+    let removed = retired_images_dir(store);
+    if removed.try_exists()? {
+        for entry in fs::read_dir(removed)? {
+            finish_removal(store, &entry?.path())?;
         }
     }
     for entry in fs::read_dir(staging)? {
@@ -126,13 +140,34 @@ pub(crate) fn recover_runtime_activations(store: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn retired_images_dir(store: &Path) -> PathBuf {
+    store.join("tmp/removed")
+}
+
+pub(super) fn finish_removal(store: &Path, retired: &Path) -> Result<()> {
+    let key = retired.file_name().context("missing retired image key")?;
+    {
+        let _guard = super::blob_cache::lock();
+        if !store.join("rootfs").join(key).try_exists()? {
+            let mut filename = key.to_owned();
+            filename.push(".json");
+            match fs::remove_file(store.join("metadata").join(filename)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                result => result?,
+            }
+        }
+    }
+    remove_runtime_tree(retired)?;
+    Ok(())
+}
+
 pub(super) fn replace_runtime_rootfs(
     store: &Path,
     key: &str,
     staged: &Path,
     write_metadata: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let dir = store.join("activations");
+    let dir = journal_dir(store);
     fs::create_dir_all(&dir)?;
     recover(store, key)?;
     let live = store.join("rootfs").join(key);
@@ -144,7 +179,7 @@ pub(super) fn replace_runtime_rootfs(
     };
     let mut journal = tempfile::NamedTempFile::new_in(store.join("tmp"))?;
     serde_json::to_writer(&mut journal, &activation)?;
-    journal.persist(dir.join(key))?;
+    journal.persist(activation_journal(store, key))?;
     let backup = activation.backup_path(store);
     let result = (|| {
         if activation.had_rootfs {
@@ -172,6 +207,27 @@ pub(super) fn replace_runtime_rootfs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_completes_removal_without_erasing_reinstalled_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path();
+        for dir in [
+            "tmp/removed/gone",
+            "tmp/removed/back",
+            "rootfs/back",
+            "metadata",
+        ] {
+            fs::create_dir_all(store.join(dir)).unwrap();
+        }
+        for key in ["gone", "back"] {
+            fs::write(store.join(format!("metadata/{key}.json")), "{}").unwrap();
+        }
+        recover_runtime_activations(store).unwrap();
+        assert!(!store.join("metadata/gone.json").exists());
+        assert!(store.join("metadata/back.json").exists());
+        assert_eq!(fs::read_dir(store.join("tmp/removed")).unwrap().count(), 0);
+    }
 
     #[test]
     fn restart_recovers_interrupted_activation() {

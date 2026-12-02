@@ -1740,10 +1740,46 @@ pub(crate) fn installed_runtime_variant(
     config: &crate::Config,
 ) -> Option<Variant> {
     let store = config.oci_store.clone().unwrap_or_else(default_oci_store);
-    candidates
-        .iter()
-        .find(|candidate| runtime_rootfs_path(&store, &candidate.image_ref).is_some())
+    first_installed_candidate(candidates, &store, &default_system_oci_store())
         .map(|candidate| candidate.variant)
+}
+
+pub(crate) fn first_installed_candidate<'a>(
+    candidates: &'a [RuntimeCandidate],
+    user_store: &Path,
+    system_store: &Path,
+) -> Option<&'a RuntimeCandidate> {
+    candidates.iter().find(|candidate| {
+        let key = store_key(&candidate.image_ref);
+        system_store.join("rootfs").join(&key).is_dir() || committed_user_rootfs(user_store, &key)
+    })
+}
+
+fn committed_user_rootfs(store: &Path, key: &str) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let path = store.join("rootfs").join(key);
+    let Ok(rootfs) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::PATH | rustix::fs::OFlags::DIRECTORY).bits() as i32)
+        .open(&path)
+    else {
+        return false;
+    };
+    if !matches!(
+        crate::handlers::models::activation_journal(store, key).try_exists(),
+        Ok(false)
+    ) {
+        return false;
+    }
+    path_names_open_directory(&path, &rootfs)
+}
+
+fn path_names_open_directory(path: &Path, directory: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    matches!((directory.metadata(), path.metadata()), (Ok(opened), Ok(live))
+        if opened.is_dir() && opened.dev() == live.dev() && opened.ino() == live.ino())
 }
 
 pub fn runtime_rootfs_path_in_stores(
@@ -2508,9 +2544,56 @@ impl ContainerHandle {
     }
 }
 
+struct StartupReservation {
+    cancelled: AtomicBool,
+    image_refs: Vec<String>,
+}
+
+struct ProcessImage {
+    profile: String,
+    image: String,
+    process: std::sync::Weak<RuntimeProcessHandle>,
+}
+
+impl ProcessImage {
+    fn is_live(&self) -> bool {
+        self.process
+            .upgrade()
+            .is_some_and(|p| !*p.finished.borrow())
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProcessImages(Arc<Mutex<Vec<ProcessImage>>>);
+
+impl ProcessImages {
+    fn visit_live(&self, mut visit: impl FnMut(&str, &str)) {
+        for image in self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|image| image.is_live())
+        {
+            visit(&image.profile, &image.image);
+        }
+    }
+
+    fn track(&self, profile: &str, container: &Container) {
+        let mut images = self.0.lock().unwrap();
+        images.retain(ProcessImage::is_live);
+        images.push(ProcessImage {
+            profile: profile.to_owned(),
+            image: container.image_ref.clone(),
+            process: Arc::downgrade(&container.process),
+        });
+    }
+}
+
 pub struct ContainerPool {
+    process_images: ProcessImages,
     containers: HashMap<String, ContainerHandle>,
-    startups: HashMap<String, std::sync::Weak<AtomicBool>>,
+    startups: HashMap<String, std::sync::Weak<StartupReservation>>,
     /// Idle timeout in seconds (default 300 = 5 min).
     pub idle_timeout_secs: u64,
     /// OCI memory limit applied to each model runtime.
@@ -2528,6 +2611,17 @@ impl Default for ContainerPool {
 }
 
 impl ContainerPool {
+    pub(crate) fn visit_reserved_images(&self, mut visit: impl FnMut(&str, &str)) {
+        self.process_images.visit_live(&mut visit);
+        for (profile, reservation) in &self.startups {
+            if let Some(reservation) = reservation.upgrade() {
+                for image in &reservation.image_refs {
+                    visit(profile, image);
+                }
+            }
+        }
+    }
+
     pub(crate) fn loaded_fits(&self) -> HashMap<String, LoadedFit> {
         self.containers
             .iter()
@@ -2539,6 +2633,7 @@ impl ContainerPool {
     pub fn new() -> Self {
         Self {
             containers: HashMap::new(),
+            process_images: ProcessImages::default(),
             startups: HashMap::new(),
             idle_timeout_secs: 300,
             memory_limit: "8g".to_string(),
@@ -2607,6 +2702,7 @@ impl ContainerPool {
                 on_status,
                 || Ok(()),
             )?;
+            self.process_images.track(profile_id, &c);
             self.containers
                 .insert(profile_id.to_string(), ContainerHandle::new(c));
         } else if let Some(container) = self.containers.get(profile_id)
@@ -2744,13 +2840,18 @@ impl ContainerPool {
         } else {
             None
         };
-        let reservation_cancelled = Arc::new(AtomicBool::new(false));
+        let reservation = Arc::new(StartupReservation {
+            cancelled: AtomicBool::new(false),
+            image_refs: candidates
+                .iter()
+                .map(|candidate| candidate.image_ref.clone())
+                .collect(),
+        });
         self.startups.retain(|_, entry| entry.strong_count() > 0);
-        self.startups.insert(
-            profile_id.to_string(),
-            Arc::downgrade(&reservation_cancelled),
-        );
+        self.startups
+            .insert(profile_id.to_string(), Arc::downgrade(&reservation));
         Ok(PreparedStartup::Cold(Box::new(ContainerStartup {
+            process_images: self.process_images.clone(),
             profile_id: profile_id.to_string(),
             profile_epoch,
             runtime_id: runtime_id.to_string(),
@@ -2760,7 +2861,7 @@ impl ContainerPool {
             memory_limit: self.memory_limit.clone(),
             oci_store: self.oci_store.clone(),
             system_oci_store: self.system_oci_store.clone(),
-            reservation_cancelled,
+            reservation,
             previous,
         })))
     }
@@ -2770,7 +2871,7 @@ impl ContainerPool {
         plan: &ContainerStartup,
         handle: &ContainerHandle,
     ) -> Result<()> {
-        if plan.reservation_cancelled.load(Ordering::SeqCst) {
+        if plan.reservation.cancelled.load(Ordering::SeqCst) {
             bail!("container startup cancelled; retry request");
         }
         self.containers
@@ -2786,7 +2887,7 @@ impl ContainerPool {
             .get(profile_id)
             .and_then(|entry| entry.upgrade())
         {
-            startup.store(true, Ordering::SeqCst);
+            startup.cancelled.store(true, Ordering::SeqCst);
         }
         let container = self.containers.remove(profile_id);
         if let Some(container) = &container {
@@ -2803,6 +2904,7 @@ pub(crate) enum PreparedStartup {
 }
 
 pub(crate) struct ContainerStartup {
+    process_images: ProcessImages,
     profile_id: String,
     profile_epoch: u64,
     runtime_id: String,
@@ -2812,7 +2914,7 @@ pub(crate) struct ContainerStartup {
     memory_limit: String,
     oci_store: PathBuf,
     system_oci_store: PathBuf,
-    reservation_cancelled: Arc<AtomicBool>,
+    reservation: Arc<StartupReservation>,
     previous: Option<ContainerHandle>,
 }
 
@@ -2825,7 +2927,7 @@ impl ContainerStartup {
     ) -> Result<ContainerHandle> {
         let mut should_continue = || {
             should_continue()?;
-            if self.reservation_cancelled.load(Ordering::SeqCst) {
+            if self.reservation.cancelled.load(Ordering::SeqCst) {
                 return Err("container startup cancelled; retry request".to_string());
             }
             if std::time::Instant::now() >= deadline {
@@ -2896,6 +2998,7 @@ impl ContainerStartup {
                 &mut should_continue,
             ) {
                 Ok(container) => {
+                    self.process_images.track(profile_id, &container);
                     if let Err(reason) = should_continue() {
                         container.process.terminate();
                         container.process.wait_terminated_blocking();
@@ -2977,7 +3080,7 @@ impl ContainerPool {
     #[allow(dead_code)]
     pub fn kill_all(&mut self) {
         for startup in self.startups.values().filter_map(|entry| entry.upgrade()) {
-            startup.store(true, Ordering::SeqCst);
+            startup.cancelled.store(true, Ordering::SeqCst);
         }
         let keys: Vec<_> = self.containers.keys().cloned().collect();
         for k in keys {
@@ -3829,11 +3932,99 @@ mod tests {
     }
 
     #[test]
+    fn preferred_candidate_requires_a_committed_install() {
+        let store = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let candidates = [
+            RuntimeCandidate {
+                variant: Variant::Vulkan,
+                image_ref: "engine:vulkan".into(),
+            },
+            RuntimeCandidate {
+                variant: Variant::Cpu,
+                image_ref: "engine:cpu".into(),
+            },
+        ];
+        let preferred = || {
+            first_installed_candidate(&candidates, store.path(), system.path())
+                .unwrap()
+                .variant
+        };
+        for candidate in &candidates {
+            std::fs::create_dir_all(
+                store
+                    .path()
+                    .join("rootfs")
+                    .join(store_key(&candidate.image_ref)),
+            )
+            .unwrap();
+        }
+        std::fs::create_dir(store.path().join("activations")).unwrap();
+        let journal = store
+            .path()
+            .join("activations")
+            .join(store_key("engine:vulkan"));
+        std::fs::write(&journal, "{}").unwrap();
+        assert_eq!(preferred(), Variant::Cpu);
+        std::fs::remove_file(journal).unwrap();
+        assert_eq!(preferred(), Variant::Vulkan);
+    }
+
+    #[test]
+    fn image_reservations_follow_live_handles_and_cold_startups_without_profiles() {
+        let mut pool = ContainerPool::new();
+        let path = Path::new("/model");
+        let old = test_container(Variant::Cpu, "old:cpu", path);
+        pool.process_images.track("deleted", &old);
+        let old = ContainerHandle::new(old);
+        let process = old.process.clone();
+        let (finish_cleanup, wait) = std::sync::mpsc::channel();
+        process
+            .process
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .before_terminate = Some(Box::new(move || {
+            let _ = wait.recv();
+        }));
+        pool.containers.insert("deleted".into(), old);
+        let reserved = |pool: &ContainerPool| {
+            let mut images = Vec::new();
+            pool.visit_reserved_images(|_, image| images.push(image.to_owned()));
+            images.sort();
+            images
+        };
+        assert_eq!(reserved(&pool), ["old:cpu"]);
+        let candidates = [RuntimeCandidate {
+            variant: Variant::Cpu,
+            image_ref: "new:cpu".into(),
+        }];
+        let plan = pool
+            .prepare_startup(
+                "deleted",
+                1,
+                LLAMA_RUNTIME_ID,
+                &candidates,
+                path,
+                &runtime_spawn_attempts(LLAMA_RUNTIME_ID, &candidates, &HashMap::new()),
+            )
+            .unwrap();
+        assert_eq!(reserved(&pool), ["new:cpu", "old:cpu"]);
+        drop(plan);
+        assert_eq!(reserved(&pool), ["old:cpu"]);
+        finish_cleanup.send(()).unwrap();
+        process.wait_terminated_blocking();
+        assert!(reserved(&pool).is_empty());
+    }
+
+    #[test]
     fn container_reuse_requires_matching_variant() {
         let artifact_path = test_dir("variant-reuse-artifacts");
         let _ = std::fs::remove_dir_all(&artifact_path);
         std::fs::create_dir_all(&artifact_path).expect("create artifact path");
         let mut pool = ContainerPool {
+            process_images: ProcessImages::default(),
             containers: HashMap::from([(
                 "profile".to_string(),
                 ContainerHandle::new(test_container(
@@ -3884,6 +4075,7 @@ mod tests {
         std::fs::create_dir_all(&artifact_path).expect("create artifact path");
         let mut pool = ContainerPool {
             containers: HashMap::new(),
+            process_images: ProcessImages::default(),
             startups: HashMap::new(),
             idle_timeout_secs: 300,
             memory_limit: "512m".to_string(),

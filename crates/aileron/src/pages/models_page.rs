@@ -157,11 +157,12 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     let lists = ModelLists {
         profiles: list_box.clone(),
         readiness: readiness_box.clone(),
+        readiness_refresh_generation: RefreshGeneration::default(),
         library: library_box.clone(),
         library_profiles: Rc::new(RefCell::new(None)),
         library_query: Rc::new(RefCell::new(String::new())),
         library_type_filter: Rc::new(Cell::new(LibraryTypeFilter::All)),
-        library_refresh_generation: Rc::new(Cell::new(0)),
+        library_refresh_generation: RefreshGeneration::default(),
         downloads: downloads_box.clone(),
         install_poll_active: Rc::new(Cell::new(false)),
         runtime_images_changed,
@@ -173,7 +174,6 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
             match stack.visible_child_name().as_deref() {
                 Some("installed") => refresh_model_list(&lists),
                 Some("profile-library") => refresh_library_list(&lists),
-                Some("tasks") => refresh_readiness_list(&lists),
                 _ => {}
             }
         });
@@ -235,7 +235,10 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     models_group.add(&scroll);
     installed_page.append(&models_group);
 
-    refresh_readiness_list(&lists);
+    tasks_page.connect_map({
+        let lists = lists.clone();
+        move |_| refresh_readiness_list(&lists)
+    });
     refresh_downloads_list(&lists);
     if has_active_installs() {
         start_install_poll(&lists);
@@ -252,15 +255,31 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     root.upcast()
 }
 
+#[derive(Clone, Default)]
+struct RefreshGeneration(Rc<Cell<u64>>);
+
+impl RefreshGeneration {
+    fn begin(&self) -> u64 {
+        let next = self.0.get().wrapping_add(1);
+        self.0.set(next);
+        next
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.0.get() == generation
+    }
+}
+
 #[derive(Clone)]
 struct ModelLists {
     profiles: ListBox,
     readiness: ListBox,
+    readiness_refresh_generation: RefreshGeneration,
     library: ListBox,
     library_profiles: Rc<RefCell<Option<Vec<aileron_varlink::aileron_Models::CatalogProfileInfo>>>>,
     library_query: Rc<RefCell<String>>,
     library_type_filter: Rc<Cell<LibraryTypeFilter>>,
-    library_refresh_generation: Rc<Cell<u64>>,
+    library_refresh_generation: RefreshGeneration,
     downloads: ListBox,
     install_poll_active: Rc<Cell<bool>>,
     runtime_images_changed: Rc<dyn Fn()>,
@@ -437,8 +456,7 @@ fn show_url_install_dialog(window: Option<&gtk4::Window>, lists: ModelLists) {
 
 fn refresh_library_list(lists: &ModelLists) {
     let library = &lists.library;
-    let generation = lists.library_refresh_generation.get().wrapping_add(1);
-    lists.library_refresh_generation.set(generation);
+    let generation = lists.library_refresh_generation.begin();
     *lists.library_profiles.borrow_mut() = None;
     while let Some(child) = library.first_child() {
         library.remove(&child);
@@ -464,7 +482,7 @@ fn refresh_library_list(lists: &ModelLists) {
         .map_err(|_| "Profile library task failed".to_string())
         .and_then(|result| result);
 
-        if lists.library_refresh_generation.get() == generation {
+        if lists.library_refresh_generation.is_current(generation) {
             render_library_list(&lists, profiles);
         }
     });
@@ -1328,6 +1346,7 @@ fn has_active_installs() -> bool {
 }
 
 fn refresh_readiness_list(lists: &ModelLists) {
+    let generation = lists.readiness_refresh_generation.begin();
     let list_box = &lists.readiness;
     while let Some(child) = list_box.first_child() {
         list_box.remove(&child);
@@ -1359,7 +1378,9 @@ fn refresh_readiness_list(lists: &ModelLists) {
         .map_err(|_| "Task readiness check failed".to_string())
         .and_then(|result| result);
 
-        render_readiness_list(&lists, result);
+        if lists.readiness_refresh_generation.is_current(generation) {
+            render_readiness_list(&lists, result);
+        }
     });
 }
 
@@ -1382,8 +1403,15 @@ fn render_readiness_list(
         Ok(data) => data,
         Err(reason) => {
             let row = ActionRow::new();
-            row.set_title("Cannot check use-case readiness");
-            row.set_subtitle(&reason);
+            row.set_title("Cannot load task readiness");
+            row.set_subtitle(&format!(
+                "Could not retrieve profiles from the Aileron daemon: {reason}"
+            ));
+            let retry = Button::with_label("Retry");
+            retry.set_valign(gtk4::Align::Center);
+            let lists = lists.clone();
+            retry.connect_clicked(move |_| refresh_readiness_list(&lists));
+            row.add_suffix(&retry);
             list_box.append(&row);
             return;
         }

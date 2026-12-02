@@ -36,6 +36,7 @@ type OciRuntimeImage (
     size_bytes: int,
     in_use: bool,
     used_by_profiles: []string,
+    removable_fallback: ?bool,
     update_available: bool,
     update_status: string,
     source: string
@@ -102,7 +103,7 @@ method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
 method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 
-method RemoveRuntimeImage(image_id: string) -> ()
+method RemoveRuntimeImage(image_id: string, confirm_fallback: ?bool) -> ()
 
 method UpdateRuntimeImage(image_ref: string) -> ()
 
@@ -178,4 +179,5 @@ method AssignUseCase(profile_id: string, use_case: string) -> ()
 error ProfileNotFound(profile_id: string)
 error ProfileInUse(profile_id: string)
 error InstallFailed(profile_id: string, reason: string)
+error RuntimeImageRemovalFailed(image_id: string, reason: string)
 error UnsupportedUseCase(profile_id: string, use_case: string)

@@ -232,7 +232,10 @@ fn append_runtime_image_row(
     image_ref.add_css_class("dim-label");
     details.append(&image_ref);
 
-    let usage = if !image.used_by_profiles.is_empty() {
+    let removable_fallback = image.removable_fallback == Some(true);
+    let usage = if removable_fallback {
+        format!("fallback for {}", image.used_by_profiles.join(", "))
+    } else if !image.used_by_profiles.is_empty() {
         format!("in use by {}", image.used_by_profiles.join(", "))
     } else if image.in_use {
         "in use".to_string()
@@ -281,7 +284,7 @@ fn append_runtime_image_row(
         actions.append(&update_button);
     }
 
-    if !image.in_use && image.source != "system" {
+    if (!image.in_use || removable_fallback) && image.source != "system" {
         let remove_button = Button::with_label("Remove");
         remove_button.add_css_class("destructive-action");
         remove_button.set_sensitive(active_download.is_none());
@@ -289,7 +292,7 @@ fn append_runtime_image_row(
         let image_id = image.image_id.clone();
         remove_button.connect_clicked(move |btn| {
             let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            confirm_remove_runtime_image(&list_box, &image_id, window.as_ref());
+            confirm_remove_runtime_image(&list_box, &image_id, removable_fallback, window.as_ref());
         });
         actions.append(&remove_button);
     }
@@ -429,7 +432,7 @@ fn confirm_prune_unused_runtime_images(list_box: &ListBox, window: Option<&gtk4:
     dialog.present(window);
 }
 
-fn remove_runtime_image(list_box: &ListBox, image_id: &str) {
+fn remove_runtime_image(list_box: &ListBox, image_id: &str, fallback: bool) {
     clear_list(list_box);
     append_message(list_box, "Removing runtime image");
 
@@ -444,7 +447,7 @@ fn remove_runtime_image(list_box: &ListBox, image_id: &str) {
                 .and_then(|conn| {
                     let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
                     client
-                        .remove_runtime_image(image_id)
+                        .remove_runtime_image(image_id, fallback.then_some(true))
                         .call()
                         .map(|_| ())
                         .map_err(|e| e.to_string())
@@ -464,10 +467,19 @@ fn remove_runtime_image(list_box: &ListBox, image_id: &str) {
     });
 }
 
-fn confirm_remove_runtime_image(list_box: &ListBox, image_id: &str, window: Option<&gtk4::Window>) {
+fn confirm_remove_runtime_image(
+    list_box: &ListBox,
+    image_id: &str,
+    fallback: bool,
+    window: Option<&gtk4::Window>,
+) {
     let dialog = AlertDialog::builder()
         .heading("Remove runtime image?")
-        .body("This removes the selected runtime image from local storage.")
+        .body(if fallback {
+            "The preferred runtime remains installed. If it fails to start, Aileron will no longer be able to try this fallback."
+        } else {
+            "This removes the selected runtime image from local storage."
+        })
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("remove", "Remove");
@@ -478,7 +490,7 @@ fn confirm_remove_runtime_image(list_box: &ListBox, image_id: &str, window: Opti
     let image_id = image_id.to_string();
     dialog.connect_response(None, move |_, response| {
         if response == "remove" {
-            remove_runtime_image(&list_box, &image_id);
+            remove_runtime_image(&list_box, &image_id, fallback);
         }
     });
     dialog.present(window);
@@ -562,6 +574,7 @@ mod tests {
     fn hides_update_action_for_unchecked_runtime_status() {
         let image = OciRuntimeImage {
             image_id: "runtime".to_string(),
+            removable_fallback: None,
             image_ref: "ghcr.io/example/runtime:cpu".to_string(),
             runtime_id: "llm-vision-whisper".to_string(),
             variant: "cpu".to_string(),
@@ -580,6 +593,7 @@ mod tests {
     #[test]
     fn shows_update_action_when_update_is_available() {
         let image = OciRuntimeImage {
+            removable_fallback: None,
             image_id: "runtime".to_string(),
             image_ref: "ghcr.io/example/runtime:cpu".to_string(),
             runtime_id: "llm-vision-whisper".to_string(),
