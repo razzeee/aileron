@@ -198,7 +198,7 @@ def check(root, registry, daemon):
         )
     )
 
-    def call(method, **params):
+    def request(method, **params):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(30)
             conn.connect(str(endpoint))
@@ -211,11 +211,15 @@ def check(root, registry, daemon):
             response = bytearray()
             while b"\0" not in response:
                 chunk = conn.recv(65536)
-                assert chunk, "daemon disconnected"
+                if not chunk:
+                    raise EOFError("daemon disconnected before replying")
                 response.extend(chunk)
-            reply = json.loads(response.rstrip(b"\0"))
-            assert "error" not in reply, reply
-            return reply.get("parameters", {})
+            return json.loads(response.rstrip(b"\0"))
+
+    def call(method, **params):
+        reply = request(method, **params)
+        assert "error" not in reply, reply
+        return reply.get("parameters", {})
 
     bin_dir = root / "bin"
     bin_dir.mkdir()
@@ -314,6 +318,30 @@ exec "$REAL_SKOPEO" "$@"
             if item["image_ref"] == image_ref
         )
         entry = store / "rootfs" / metadata["image_id"] / "entrypoint"
+        original_mode = entry.parent.stat().st_mode
+        entry.parent.chmod(0o111)
+        journal = store / "activations" / metadata["image_id"]
+        try:
+            for provisional in [False, True]:
+                if provisional:
+                    journal.touch(exist_ok=False)
+                row = next(
+                    item for item in call("ListRuntimeImages")["images"]
+                    if item["image_id"] == metadata["image_id"]
+                )
+                assert row["in_use"] and not row["removable_fallback"]
+                reply = request(
+                    "RemoveRuntimeImage", image_id=row["image_id"], confirm_fallback=True
+                )
+                assert reply.get("error") == "aileron.Models.RuntimeImageRemovalFailed", reply
+                assert reply["parameters"] == {
+                    "image_id": row["image_id"],
+                    "reason": f"runtime image is in use: {image_ref}",
+                }, reply
+                assert entry.exists()
+        finally:
+            journal.unlink(missing_ok=True)
+            entry.parent.chmod(original_mode)
         for new_base, version in [(base, b"v2"), (("lib/base", b"patched"), b"v2")]:
             before = set(initial)
             initial = publish("llama-cpp", [new_base, engine, ("entrypoint", version)])
