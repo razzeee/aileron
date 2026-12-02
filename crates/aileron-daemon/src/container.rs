@@ -66,23 +66,16 @@ const VULKAN_ICD_DIRS: &[&str] = &[
     "/usr/local/share/vulkan/icd.d",
     "/usr/share/vulkan/icd.d",
 ];
-/// A running container for a single use-case.
 pub struct Container {
     #[cfg(test)]
     container_id: Option<String>,
     pub runtime_metadata: Option<Value>,
     pub image_identity: String,
-    #[allow(dead_code)]
     pub variant: Variant,
-    #[allow(dead_code)]
     runtime_id: String,
-    #[allow(dead_code)]
     profile_epoch: u64,
-    #[allow(dead_code)]
     pub image_ref: String,
-    #[allow(dead_code)]
     pub artifact_path: PathBuf,
-    #[allow(dead_code)]
     runtime_options: HashMap<String, String>,
     process: Arc<RuntimeProcessHandle>,
     socket: UnixStream,
@@ -328,7 +321,7 @@ pub struct AudioChunk {
     pub sample_format: String,
 }
 
-pub(crate) fn runtime_is_ready(line: &str) -> bool {
+pub(crate) fn is_runtime_ready_record(line: &str) -> bool {
     let mut words = line.split_whitespace();
     words
         .next()
@@ -428,16 +421,9 @@ impl Container {
             })
     }
 
-    /// Spawn a hardened OCI runtime bundle for the given image and block until the
-    /// entrypoint signals it is ready by writing `ready` to stderr.
-    ///
     /// The `on_status` callback is called with human-readable progress lines
     /// from the container's stderr while we wait (e.g. model loading messages).
     /// It may be called from a background thread.
-    ///
-    /// Isolation is encoded in the generated OCI `config.json`: no network
-    /// namespace, read-only rootfs, tmpfs `/tmp`, no capabilities, no new
-    /// privileges, PID limit, memory limit, and `/model` mounted read-only.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         runtime_id: &str,
@@ -543,7 +529,7 @@ impl Container {
                             recent.pop_front();
                         }
                         recent.push_back(l.clone());
-                        if !signalled && runtime_is_ready(&l) {
+                        if !signalled && is_runtime_ready_record(&l) {
                             let _ = ready_tx.send(Ok(()));
                             signalled = true;
                         } else if !signalled {
@@ -3077,7 +3063,6 @@ impl ContainerPool {
     }
 
     /// Kill all containers.
-    #[allow(dead_code)]
     pub fn kill_all(&mut self) {
         for startup in self.startups.values().filter_map(|entry| entry.upgrade()) {
             startup.cancelled.store(true, Ordering::SeqCst);
@@ -3312,10 +3297,12 @@ mod tests {
 
     #[test]
     fn readiness_ignores_progress_logs() {
-        assert!(!runtime_is_ready("[llama-server] child: already loaded"));
-        assert!(!runtime_is_ready("[model] weights not ready yet"));
-        assert!(!runtime_is_ready("[] ready"));
-        assert!(runtime_is_ready("[adapter] ready model=test"));
+        assert!(!is_runtime_ready_record(
+            "[llama-server] child: already loaded"
+        ));
+        assert!(!is_runtime_ready_record("[model] weights not ready yet"));
+        assert!(!is_runtime_ready_record("[] ready"));
+        assert!(is_runtime_ready_record("[adapter] ready model=test"));
     }
 
     #[test]

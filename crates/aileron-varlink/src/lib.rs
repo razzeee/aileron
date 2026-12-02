@@ -5,7 +5,7 @@
     non_camel_case_types,
     dead_code,
     unused_imports,
-    clippy::all
+    clippy::too_many_arguments
 )]
 pub mod aileron_Inference {
     include!(concat!(env!("OUT_DIR"), "/aileron.Inference.rs"));
@@ -16,30 +16,18 @@ pub mod aileron_Inference {
     non_camel_case_types,
     dead_code,
     unused_imports,
-    clippy::all
+    clippy::too_many_arguments
 )]
 pub mod aileron_Models {
     include!(concat!(env!("OUT_DIR"), "/aileron.Models.rs"));
 }
 
-#[allow(
-    non_snake_case,
-    non_camel_case_types,
-    dead_code,
-    unused_imports,
-    clippy::all
-)]
+#[allow(non_snake_case, non_camel_case_types, dead_code, unused_imports)]
 pub mod aileron_Permissions {
     include!(concat!(env!("OUT_DIR"), "/aileron.Permissions.rs"));
 }
 
-#[allow(
-    non_snake_case,
-    non_camel_case_types,
-    dead_code,
-    unused_imports,
-    clippy::all
-)]
+#[allow(non_snake_case, non_camel_case_types, dead_code, unused_imports)]
 pub mod aileron_Sessions {
     include!(concat!(env!("OUT_DIR"), "/aileron.Sessions.rs"));
 }

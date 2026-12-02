@@ -58,13 +58,11 @@ pub struct RuntimeUpdateCheck {
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Protected by the session table lock. The inference task owns the strong
-/// flag; once it exits, no retirement callback or per-request tombstone is needed.
 #[derive(Debug, Clone, Default)]
 pub struct NumberedRequests {
     last_admitted: i64,
     cancelled_through: i64,
-    active: HashMap<i64, Weak<AtomicBool>>,
+    cancellation_flags: HashMap<i64, Weak<AtomicBool>>,
 }
 
 pub enum AdmissionError {
@@ -83,19 +81,25 @@ impl NumberedRequests {
         if number <= self.last_admitted {
             return Err(AdmissionError::Invalid("request_number must increase"));
         }
-        self.active.retain(|_, flag| flag.strong_count() != 0);
-        if self.active.len() >= 16 {
+        self.cancellation_flags
+            .retain(|_, flag| flag.strong_count() != 0);
+        if self.cancellation_flags.len() >= 16 {
             return Err(AdmissionError::Invalid("too many active numbered requests"));
         }
         let flag = Arc::new(AtomicBool::new(false));
         self.last_admitted = number;
-        self.active.insert(number, Arc::downgrade(&flag));
+        self.cancellation_flags
+            .insert(number, Arc::downgrade(&flag));
         Ok(flag)
     }
 
     pub fn cancel(&mut self, number: i64) {
         self.cancelled_through = self.cancelled_through.max(number);
-        if let Some(flag) = self.active.remove(&number).and_then(|flag| flag.upgrade()) {
+        if let Some(flag) = self
+            .cancellation_flags
+            .remove(&number)
+            .and_then(|flag| flag.upgrade())
+        {
             flag.store(true, Ordering::Release);
         }
     }
@@ -159,19 +163,22 @@ pub struct SharedState(
     pub Arc<StdMutex<HashMap<String, u64>>>,
 );
 
+fn remove_unsupported_classify_assignment(assignments: &mut Assignments, profiles: &ProfileStore) {
+    if assignments
+        .get("language.classify")
+        .and_then(|id| profiles.get(id))
+        .is_none_or(|profile| !profile.supports_use_case("language.classify"))
+    {
+        assignments.0.remove("language.classify");
+    }
+}
+
 impl SharedState {
     pub async fn load(config: Config) -> anyhow::Result<Self> {
         let permissions = PermissionStore::load()?;
         let mut assignments = Assignments::load()?;
         let profiles = ProfileStore::load()?;
-        // Old installations could assign an ordinary generation model to classify.
-        if assignments
-            .get("language.classify")
-            .and_then(|id| profiles.get(id))
-            .is_none_or(|profile| !profile.supports_use_case("language.classify"))
-        {
-            assignments.0.remove("language.classify");
-        }
+        remove_unsupported_classify_assignment(&mut assignments, &profiles);
         let runtimes = RuntimeManifestStore::load()?;
         let mut containers = ContainerPool::new();
         containers.idle_timeout_secs = config.idle_timeout_secs;

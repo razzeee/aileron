@@ -18,14 +18,13 @@ use crate::request_execution;
 use crate::state::{
     InstallRecord, InstallSample, RuntimeUpdateCheck as CachedRuntimeUpdateCheck, SharedState,
 };
-#[allow(unused_imports)]
 use aileron_varlink::aileron_Models::{
     Call_AssignUseCase, Call_CancelInstall, Call_DeleteProfile, Call_InstallManifest,
     Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls, Call_ListRuntimeImages,
     Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages, Call_RemoveRuntimeImage,
     Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents, InstallProgress,
     InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage, RuntimeImageCleanupError,
-    RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore, VarlinkCallError, VarlinkInterface,
+    RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore, VarlinkInterface,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

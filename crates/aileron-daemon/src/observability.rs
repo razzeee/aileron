@@ -295,7 +295,7 @@ pub(crate) fn elapsed_ms(started_at: Instant) -> u64 {
 
 fn runtime_status_kind(line: &str) -> &'static str {
     let lower = line.to_ascii_lowercase();
-    if crate::container::runtime_is_ready(line) {
+    if crate::container::is_runtime_ready_record(line) {
         "ready"
     } else if lower.contains("error") || lower.contains("failed") || lower.contains("panic") {
         "error"

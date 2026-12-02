@@ -229,7 +229,7 @@ pub enum InputMedia<'a> {
     non_camel_case_types,
     dead_code,
     unused_imports,
-    clippy::all
+    clippy::too_many_arguments
 )]
 mod idl {
     include!(concat!(env!("OUT_DIR"), "/aileron.Runtime.rs"));

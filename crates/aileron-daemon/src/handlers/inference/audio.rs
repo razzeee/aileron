@@ -73,9 +73,10 @@ pub(super) fn wav_samples(wav: &[u8]) -> Result<usize, String> {
         let chunk = payload.get(..len).ok_or(invalid)?;
         match &header[..4] {
             b"fmt " => {
-                // PCM, mono, rate 16000, byte rate 32000, frame size 2, 16 bits.
+                const MONO_PCM_16_BIT_16_KHZ: &[u8] =
+                    &[1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0];
                 if format
-                    || !chunk.starts_with(&[1, 0, 1, 0, 128, 62, 0, 0, 0, 125, 0, 0, 2, 0, 16, 0])
+                    || !chunk.starts_with(MONO_PCM_16_BIT_16_KHZ)
                     || !(len == 16
                         || (len >= 18
                             && usize::from(u16::from_le_bytes([chunk[16], chunk[17]])) == len - 18))

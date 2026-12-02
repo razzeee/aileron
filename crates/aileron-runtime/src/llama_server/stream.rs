@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail, ensure};
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
 
-/// SSE framing over bytes. Decode UTF-8 only once a full event is available.
 pub(super) fn read_events(
     mut input: impl BufRead,
     mut event: impl FnMut(&str) -> Result<()>,

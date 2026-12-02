@@ -42,9 +42,7 @@ fn number(name: &str, default: i32, min: i32) -> Result<i32> {
     Ok(value)
 }
 
-fn single_gpu_vram_bytes() -> Option<u64> {
-    // With multiple render nodes we cannot tell which device llama-server
-    // will use. Unknown capacity keeps the existing launch configuration.
+fn single_render_node_vram_bytes() -> Option<u64> {
     let mut devices = std::fs::read_dir("/dev/dri").ok()?.filter_map(|entry| {
         let name = entry.ok()?.file_name();
         name.to_str()?
@@ -143,7 +141,11 @@ impl Server {
             && !has_vision
             && env::var("AILERON_TEXT_GENERATION_ONLY").as_deref() == Ok("1")
         {
-            physical_batch_size(ctx, model.metadata()?.len(), single_gpu_vram_bytes())
+            physical_batch_size(
+                ctx,
+                model.metadata()?.len(),
+                single_render_node_vram_bytes(),
+            )
         } else {
             ctx
         };

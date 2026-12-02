@@ -693,8 +693,8 @@ struct ChatMessage {
 struct GuidedChatResponse {
     answer: String,
     memory: String,
-    #[allow(dead_code)]
-    confidence: i64,
+    #[serde(rename = "confidence")]
+    _confidence: i64,
 }
 
 #[derive(Clone, Copy)]
