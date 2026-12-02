@@ -1,5 +1,3 @@
-# aileron.Inference — Foundation Models-style inference sessions
-
 interface aileron.Inference
 
 type ModelAvailability (

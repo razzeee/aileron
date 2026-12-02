@@ -1,10 +1,9 @@
 use crate::observability;
 use crate::request_execution;
 use crate::state::SharedState;
-#[allow(unused_imports)]
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects
 use aileron_varlink::aileron_Sessions::{
-    Call_KillSession, Call_ListActive, SessionInfo, VarlinkCallError, VarlinkInterface,
+    Call_KillSession, Call_ListActive, SessionInfo, VarlinkInterface,
 };
 
 pub struct SessionsHandler {

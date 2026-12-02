@@ -23,7 +23,6 @@ use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
 use crate::request_execution::{self, ActiveContainerRequest, RequestCancellation};
 use crate::state::{AdmissionError, PromptInput, SharedState};
-#[allow(unused_imports)]
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects.
 use aileron_varlink::aileron_Inference::{
     AudioChunk, Call_CancelActiveRequest, Call_CreateSession, Call_EndSession,
@@ -32,8 +31,8 @@ use aileron_varlink::aileron_Inference::{
     Call_StreamResponse, Call_StreamSegment, Call_StreamSubmitToolResultsGuided,
     Call_StreamSynthesize, Call_StreamTranscribe, EmbedOptions, GuidedField, ModelAvailability,
     SpeechOptions, SynthesisOptions, ToolCall, ToolDefinition, ToolResult, VarlinkCallError,
-    VarlinkInterface, VisionBoxPrompt, VisionDepthMap, VisionDetection, VisionMask, VisionOptions,
-    VisionPointPrompt, VisionSegmentOptions,
+    VarlinkInterface, VisionDepthMap, VisionDetection, VisionMask, VisionOptions,
+    VisionSegmentOptions,
 };
 
 pub struct InferenceHandler {
@@ -3383,8 +3382,6 @@ fn ensure_exact_use_case(use_case: &str, expected: &str, method: &str) -> Result
     }
 }
 
-/// Validate the session use-case for the StreamTranscribe method and return the
-/// whisper task to run: "transcribe" (verbatim) or "translate" (to English).
 fn ensure_speech_use_case(use_case: &str) -> Result<&'static str, String> {
     match use_case {
         "speech.transcribe" => Ok("transcribe"),

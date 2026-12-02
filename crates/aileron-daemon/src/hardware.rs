@@ -39,8 +39,6 @@ impl Variant {
 }
 
 /// Run the hardware probe and return the best variant.
-/// This is cheap to call but involves subprocess spawns — call it once and
-/// store the result in [`crate::state::Inner`].
 /// Detection order (highest priority first):
 ///   1. `AILERON_VARIANT` env var — explicit override
 ///   2. CUDA  — `nvidia-smi` reports a GPU

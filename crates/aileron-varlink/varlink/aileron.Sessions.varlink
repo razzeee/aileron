@@ -1,5 +1,3 @@
-# aileron.Sessions — active session inspection
-
 interface aileron.Sessions
 
 type SessionInfo (

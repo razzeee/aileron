@@ -1,5 +1,3 @@
-# aileron.Permissions — per-app capability grants
-
 interface aileron.Permissions
 
 type AppPermission (
