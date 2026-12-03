@@ -3056,7 +3056,6 @@ impl ContainerStartup {
                     {
                         return Err(error);
                     }
-                    let error_text = format!("{error:#}");
                     observability::log_runtime_start_failed(
                         profile_id,
                         runtime_id,
@@ -3074,7 +3073,7 @@ impl ContainerStartup {
                         "fallback"
                     };
                     errors.push(format!(
-                        "{role} runtime image {} failed to start: {error_text}",
+                        "{role} runtime image {} failed to start: {error:#}",
                         describe_spawn_attempt(attempt)
                     ));
                 }
