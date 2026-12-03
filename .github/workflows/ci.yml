@@ -34,7 +34,7 @@ jobs:
           restore-keys: core-${{ runner.os }}-
 
       - name: Install system deps
-        run: sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config skopeo
+        run: sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config skopeo
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
@@ -42,6 +42,7 @@ jobs:
       - name: cargo check (core crates only)
         run: >
           cargo check --locked
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
@@ -51,6 +52,7 @@ jobs:
       - name: cargo test (core crates only)
         run: >
           cargo test --locked
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
@@ -60,6 +62,7 @@ jobs:
       - name: cargo clippy (core crates only)
         run: >
           cargo clippy --locked
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon

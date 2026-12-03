@@ -1,6 +1,4 @@
-use super::super::{
-    ChatEvent, ChatMessage, end_guided_chat_session, friendly_error, guided_chat_turn,
-};
+use super::super::{ChatEvent, ChatMessage, friendly_error, guided_chat_turn};
 use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{
@@ -105,7 +103,9 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
     let history = Rc::new(RefCell::new(Vec::<ChatMessage>::new()));
     let memory = Rc::new(RefCell::new(Vec::<String>::new()));
-    let session_id = Rc::new(RefCell::new(None::<String>));
+    let session = Rc::new(RefCell::new(
+        None::<std::sync::Arc<aileron_portal_client::Session>>,
+    ));
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
 
     {
@@ -156,7 +156,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     {
         let history = history.clone();
         let memory = memory.clone();
-        let session_id = session_id.clone();
+        let session = session.clone();
         let input_entry = input_entry.clone();
         let send_button_for_click = send_button.clone();
         let send_button = send_button.clone();
@@ -200,12 +200,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
             let messages = history.borrow().clone();
             let memories = memory.borrow().clone();
-            let existing_session = session_id.borrow().clone();
+            let existing_session = session.borrow().clone();
             let (tx, rx) = std::sync::mpsc::channel::<ChatEvent>();
 
             let history_for_rx = history.clone();
             let memory_for_rx = memory.clone();
-            let session_for_rx = session_id.clone();
+            let session_for_rx = session.clone();
             let chat_box_for_rx = chat_box.clone();
             let send_button_for_rx = send_button.clone();
             let clear_button_for_rx = clear_button.clone();
@@ -218,8 +218,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
                 loop {
                     match rx.try_recv() {
-                        Ok(ChatEvent::SessionReady(id)) => {
-                            *session_for_rx.borrow_mut() = Some(id);
+                        Ok(ChatEvent::SessionReady(session)) => {
+                            *session_for_rx.borrow_mut() = Some(session);
                             status_title_for_rx.set_text("Guided session ready");
                             status_detail_for_rx.set_text(
                                 "Reusing this language.extract session for future turns.",
@@ -314,7 +314,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     {
         let history = history.clone();
         let memory = memory.clone();
-        let session_id = session_id.clone();
+        let session = session.clone();
         let chat_box = chat_box.clone();
         let status_spinner = status_spinner.clone();
         let status_title = status_title.clone();
@@ -323,11 +323,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let attachment_label = attachment_label.clone();
         let clear_image_button = clear_image_button.clone();
         clear_button.connect_clicked(move |_| {
-            if let Some(id) = session_id.borrow_mut().take() {
-                std::thread::spawn(move || {
-                    let _ = end_guided_chat_session(&id);
-                });
-            }
+            session.borrow_mut().take();
             history.borrow_mut().clear();
             memory.borrow_mut().clear();
             *selected_image.borrow_mut() = None;

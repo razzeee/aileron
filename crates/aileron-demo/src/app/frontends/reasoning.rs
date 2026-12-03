@@ -1,22 +1,17 @@
 use super::super::{
-    LANGUAGE_IFACE, PORTAL_BUS, PORTAL_PATH, PortalOptions, REQUEST_IFACE, SESSION_IFACE,
-    close_public_session, execution_options, friendly_error, portal_connection,
-    string_option_value, text_shorthand_json,
+    execution_options, friendly_error, portal_client, string_option_value, text_shorthand_json,
 };
-use futures_lite::StreamExt;
+use aileron_portal_client::{ModelPortal, Session, TextEvent};
 use gtk4::prelude::*;
 use gtk4::{
     Box, Button, CheckButton, DropDown, Label, Orientation, ScrolledWindow, SpinButton, StringList,
     StringObject, TextBuffer, TextView,
 };
-use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, mpsc};
-use zbus::{OwnedFd, OwnedObjectPath};
 
 #[derive(Default)]
 struct State {
-    session: Option<OwnedObjectPath>,
-    request: Option<OwnedObjectPath>,
+    session: Option<Arc<Session>>,
     cancel: Option<tokio::sync::watch::Sender<bool>>,
 }
 
@@ -26,57 +21,6 @@ enum Event {
     Answer(String),
     Finished(String),
     Error(String),
-}
-
-fn request_options(
-    connection: &zbus::Connection,
-    prefix: &str,
-) -> anyhow::Result<(OwnedObjectPath, PortalOptions)> {
-    let token = format!(
-        "{prefix}_{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
-    );
-    let unique = connection
-        .unique_name()
-        .ok_or_else(|| anyhow::anyhow!("portal connection has no bus name"))?
-        .as_str()
-        .trim_start_matches(':')
-        .replace('.', "_");
-    let path = OwnedObjectPath::try_from(format!("{PORTAL_PATH}/request/{unique}/{token}"))?;
-    let mut options = execution_options();
-    options.insert("handle_token".into(), string_option_value(&token));
-    Ok((path, options))
-}
-
-async fn connection() -> anyhow::Result<zbus::Connection> {
-    Ok(relm4::spawn_blocking(portal_connection).await??)
-}
-
-async fn close_path(path: Option<OwnedObjectPath>, interface: &'static str) {
-    if let Some(path) = path {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            let connection = connection().await?;
-            let proxy = zbus::Proxy::new(&connection, PORTAL_BUS, path.as_str(), interface).await?;
-            proxy.call::<_, _, ()>("Close", &()).await?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
-    }
-}
-
-fn response_values(message: zbus::Message) -> anyhow::Result<PortalOptions> {
-    let (code, values): (u32, PortalOptions) = message.body().deserialize()?;
-    anyhow::ensure!(
-        code == 0,
-        "{}",
-        values
-            .get("error")
-            .and_then(|value| <&str>::try_from(value).ok())
-            .unwrap_or("Request failed or was cancelled")
-    );
-    Ok(values)
 }
 
 fn begin_operation(state: &Arc<Mutex<State>>) -> tokio::sync::watch::Receiver<bool> {
@@ -97,102 +41,38 @@ async fn run_operation(
         _ = cancelled.wait_for(|cancelled| *cancelled) => Err(anyhow::anyhow!("Request cancelled")),
         result = operation => result,
     };
-    let (request, session) = {
+    {
         let mut state = state.lock().unwrap();
         state.cancel = None;
-        let session = if result.is_err() && discard_session_on_error {
-            state.session.take()
-        } else {
-            None
-        };
-        (state.request.take(), session)
-    };
-    if result.is_err() {
-        // Close is best-effort and bounded. Never wait for a Response signal
-        // after cancellation: the portal is allowed to unexport silently.
-        tokio::join!(
-            close_path(request, REQUEST_IFACE),
-            close_path(session, SESSION_IFACE)
-        );
+        if result.is_err() && discard_session_on_error {
+            state.session.take();
+        }
     }
     let _ = tx.send(result.unwrap_or_else(|error| Event::Error(friendly_error(&error))));
 }
 
 async fn discover(state: &Arc<Mutex<State>>) -> anyhow::Result<Event> {
-    let connection = connection().await?;
-    let proxy = zbus::Proxy::new(&connection, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE).await?;
-    let version: u32 = proxy.get_property("version").await?;
+    let client = relm4::spawn_blocking(portal_client).await??;
     anyhow::ensure!(
-        version >= 1,
+        client.version(ModelPortal::Language).await? >= 1,
         "The Language portal needs version 1 for reasoning controls."
     );
-    let old = state.lock().unwrap().session.clone();
-    close_path(old, SESSION_IFACE).await;
-    state.lock().unwrap().session = None;
-    let (path, mut options) = request_options(&connection, "reasoning_session")?;
-    options.remove("execution_mode");
-    options.insert(
-        "session_handle_token".into(),
-        string_option_value(path.as_str().rsplit('/').next().unwrap()),
-    );
-    state.lock().unwrap().request = Some(path.clone());
-    let request = zbus::Proxy::new(&connection, PORTAL_BUS, path.as_str(), REQUEST_IFACE).await?;
-    let mut response = request.receive_signal("Response").await?;
-    let returned: OwnedObjectPath = proxy
-        .call(
-            "CreateSession",
-            &(
-                "",
-                "language.analyze",
-                "Answer clearly and accurately.",
-                options,
-            ),
+    state.lock().unwrap().session.take();
+    let session = client
+        .create_session(
+            ModelPortal::Language,
+            "",
+            "language.analyze",
+            "Answer clearly and accurately.",
         )
         .await?;
-    anyhow::ensure!(returned == path, "unexpected session request handle");
-    let mut result = response_values(
-        response
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Session request closed"))?,
-    )?;
-    let session = OwnedObjectPath::try_from(
-        result
-            .remove("session_handle")
-            .ok_or_else(|| anyhow::anyhow!("missing session handle"))?,
-    )?;
-    state.lock().unwrap().session = Some(session.clone());
-    let (path, mut options) = request_options(&connection, "reasoning_caps")?;
-    options.remove("execution_mode");
-    state.lock().unwrap().request = Some(path.clone());
-    let request = zbus::Proxy::new(&connection, PORTAL_BUS, path.as_str(), REQUEST_IFACE).await?;
-    let mut response = request.receive_signal("Response").await?;
-    let returned: OwnedObjectPath = proxy
-        .call("GetReasoningCapabilities", &(&session, options))
-        .await?;
-    anyhow::ensure!(returned == path, "unexpected capability request handle");
-    let mut result = response_values(
-        response
-            .next()
-            .await
-            .ok_or_else(|| anyhow::anyhow!("Capability request closed"))?,
-    )?;
-    let modes = Vec::<String>::try_from(
-        result
-            .remove("thinking_modes")
-            .ok_or_else(|| anyhow::anyhow!("missing thinking modes"))?,
-    )?;
-    let efforts = Vec::<String>::try_from(
-        result
-            .remove("reasoning_efforts")
-            .ok_or_else(|| anyhow::anyhow!("missing effort levels"))?,
-    )?;
-    let output = bool::try_from(
-        result
-            .remove("reasoning_output")
-            .ok_or_else(|| anyhow::anyhow!("missing reasoning output capability"))?,
-    )?;
-    Ok(Event::Capabilities(modes, efforts, output))
+    let capabilities = session.reasoning_capabilities().await?;
+    state.lock().unwrap().session = Some(Arc::new(session));
+    Ok(Event::Capabilities(
+        capabilities.thinking_modes,
+        capabilities.reasoning_efforts,
+        capabilities.reasoning_output,
+    ))
 }
 
 async fn generate(
@@ -204,16 +84,13 @@ async fn generate(
     budget: i64,
     tx: &mpsc::Sender<Event>,
 ) -> anyhow::Result<Event> {
-    let connection = connection().await?;
     let session = state
         .lock()
         .unwrap()
         .session
         .clone()
         .ok_or_else(|| anyhow::anyhow!("Load capabilities first"))?;
-    let proxy = zbus::Proxy::new(&connection, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE).await?;
-    let (path, mut options) = request_options(&connection, "reasoning_run")?;
-    state.lock().unwrap().request = Some(path.clone());
+    let mut options = execution_options();
     options.insert("maximum_response_tokens".into(), budget.into());
     options.insert("include_reasoning".into(), include.into());
     if let Some(mode) = thinking {
@@ -222,71 +99,24 @@ async fn generate(
     if let Some(effort) = effort {
         options.insert("reasoning_effort".into(), string_option_value(&effort));
     }
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .sender(PORTAL_BUS)
-        .path_namespace(PORTAL_PATH)
-        .build()?;
-    let mut messages =
-        zbus::MessageStream::for_match_rule(rule, &connection, NonZeroUsize::new(1024)).await?;
-    let returned: OwnedObjectPath = proxy
-        .call(
-            "StreamResponse",
-            &(
-                &session,
-                text_shorthand_json(&prompt),
-                Vec::<OwnedFd>::new(),
-                options,
-            ),
-        )
+    let values = session
+        .respond(&text_shorthand_json(&prompt), &[], options, |event| {
+            match event {
+                TextEvent::Token { text, .. } => tx.send(Event::Answer(text))?,
+                TextEvent::Reasoning(text) => tx.send(Event::Reasoning(text))?,
+                TextEvent::Loading(_) => {}
+            }
+            Ok(())
+        })
         .await?;
-    anyhow::ensure!(returned == path, "unexpected generation request handle");
-    while let Some(message) = messages.next().await {
-        tokio::task::yield_now().await;
-        let message = message?;
-        let header = message.header();
-        let member = header.member().map(|v| v.as_str()).unwrap_or_default();
-        if header.path().is_some_and(|p| p.as_str() == path.as_str()) && member == "Response" {
-            let (code, values): (u32, PortalOptions) = message.body().deserialize()?;
-            if code != 0 {
-                anyhow::bail!(
-                    "{}",
-                    values
-                        .get("error")
-                        .and_then(|v| <&str>::try_from(v).ok())
-                        .unwrap_or("Request failed or was cancelled")
-                );
-            }
-            let reason = values
-                .get("finish_reason")
-                .and_then(|v| <&str>::try_from(v).ok())
-                .unwrap_or("completed");
-            return Ok(Event::Finished(format!(
-                "Finish: {reason}. Usage: {:?}",
-                values.get("usage")
-            )));
-        }
-        if header
-            .interface()
-            .is_none_or(|i| i.as_str() != LANGUAGE_IFACE)
-        {
-            continue;
-        }
-        if member == "ReasoningReceived" {
-            let (request, owner, text): (OwnedObjectPath, OwnedObjectPath, String) =
-                message.body().deserialize()?;
-            if request == path && owner == session {
-                tx.send(Event::Reasoning(text))?;
-            }
-        } else if member == "TokenReceived" {
-            let (request, owner, text, _): (OwnedObjectPath, OwnedObjectPath, String, bool) =
-                message.body().deserialize()?;
-            if request == path && owner == session {
-                tx.send(Event::Answer(text))?;
-            }
-        }
-    }
-    anyhow::bail!("Portal closed before completing the request")
+    let reason = values
+        .get("finish_reason")
+        .and_then(|v| <&str>::try_from(v).ok())
+        .unwrap_or("completed");
+    Ok(Event::Finished(format!(
+        "Finish: {reason}. Usage: {:?}",
+        values.get("usage")
+    )))
 }
 
 fn selection(dropdown: &DropDown) -> Option<String> {
@@ -456,11 +286,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
             if let Some(cancel) = &state.lock().unwrap().cancel {
                 cancel.send_replace(true);
             }
-            if let Some(session) = state.lock().unwrap().session.take() {
-                std::thread::spawn(move || {
-                    let _ = close_public_session(&session);
-                });
-            }
+            state.lock().unwrap().session.take();
         });
     }
     let root_weak = root.downgrade();
@@ -552,7 +378,6 @@ mod tests {
             matches!(rx.try_recv().unwrap(), Event::Error(message) if message.contains("cancelled"))
         );
         assert!(state.lock().unwrap().cancel.is_none());
-        assert!(state.lock().unwrap().request.is_none());
 
         let next = begin_operation(&state);
         run_operation(state, tx, next, false, async {
