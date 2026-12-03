@@ -2,8 +2,9 @@
 
 Linux apps ask the desktop portal for a task such as `language.summarize`.
 The user chooses the model and which apps can use it. Keep model names and
-file paths out of app requests. The daemon downloads models and runtime
-images at installation. Inference must work without network access.
+file paths out of app requests. The daemon reuses installed model files and
+runtime images. It downloads missing files when the user requests an online
+profile install or update. Inference must work without network access.
 
 ## Which interface to change
 
@@ -11,7 +12,8 @@ images at installation. Inference must work without network access.
   [`xdg-desktop-portal` submodule](xdg-desktop-portal). Start with the
   [app developer guide](docs/app-developer-guide.md) for task names, sandbox
   entitlements, and request signals. An entitlement and the user's consent
-  are separate checks. Test both when changing access to a task.
+  are separate checks. Test both when changing access to a task. If a change
+  spans both repositories, test Aileron with the portal commit that Aileron pins.
 - **The management app** uses the [daemon's Varlink interfaces](crates/aileron-varlink/varlink)
   to install profiles, assign tasks, and change permissions. Keep those
   operations available when the GTK app is closed.
@@ -22,7 +24,8 @@ images at installation. Inference must work without network access.
   Pass media as sealed file descriptors and mount model files read-only.
 
 For catalog or installation changes, check both user-installed and
-distribution-packaged models and runtimes. The [packaging guide](docs/distro-packaging.md)
+distribution-packaged models and runtimes. For runtime selection or packaging
+changes, check the affected CPU and GPU variants. The [packaging guide](docs/distro-packaging.md)
 defines their lookup order and which files belong to the user.
 
 ## Test without replacing the desktop portal
@@ -42,8 +45,10 @@ service, use a disposable login and follow the [development setup](docs/developm
 
 - When changing cancellation, close a request while it is running. Check that
   output stops and the same session can run the next request.
-- When changing revocation, revoke access during inference. Grant it again
-  and check that a new session works while the old handle stays invalid.
+- When changing revocation, revoke access with one request running and another
+  queued. Check that the running request stops and the queued request cannot
+  start. Grant access again and check that a new session works while the old
+  handle stays invalid.
 - When changing streaming performance, measure when the caller receives the
   first output. Check a cold start separately from a request that reuses the
   container. The [runtime protocol](docs/runtime-protocol.md#generation-latency)
@@ -58,5 +63,5 @@ For a bug fix, include a test that fails before the fix when practical.
 
 Open a pull request only when asked. Say which checks ran and which you
 skipped. For GTK changes, exercise the affected action in a GNOME Wayland
-session. Attach before and after screenshots to the pull request, or a short
-recording when the change affects motion or timing.
+session. For visible changes, attach before and after screenshots to the pull
+request. Use a short recording when the change affects motion or timing.
