@@ -20,6 +20,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 
 pub const INTERFACE: &str = include_str!("../aileron.Runtime.varlink");
+const RUNTIME_INTERFACE_NAME: &str = "aileron.Runtime";
+const GET_INFO_METHOD: &str = "org.varlink.service.GetInfo";
 const MAX_FRAME: usize = 128 << 20;
 pub const MAX_MEDIA: usize = 64 << 20;
 const MAX_FDS: usize = 253; // Linux SCM_MAX_FD
@@ -143,7 +145,7 @@ pub fn probe_runtime(
 ) -> Result<bool> {
     write_frame(
         socket,
-        &json!({"method": "org.varlink.service.GetInfo"}),
+        &json!({"method": GET_INFO_METHOD}),
         &Attachments::default(),
     )?;
     let (reply, _) = read_frame_after(socket, wait_for_readable)?
@@ -157,7 +159,10 @@ pub fn probe_runtime(
     let info: varlink::ServiceInfo =
         serde_json::from_value(reply.parameters.context("invalid Varlink GetInfo reply")?)
             .context("invalid Varlink GetInfo reply")?;
-    Ok(info.interfaces.iter().any(|name| name == "aileron.Runtime"))
+    Ok(info
+        .interfaces
+        .iter()
+        .any(|name| name == RUNTIME_INTERFACE_NAME))
 }
 
 fn read_frame_after(
@@ -433,11 +438,11 @@ pub fn next_request(socket: &UnixStream) -> Result<Option<(Value, Attachments)>>
             }
         } else {
             match frame["method"].as_str() {
-                Some("org.varlink.service.GetInfo") => json!({"parameters":{
+                Some(GET_INFO_METHOD) => json!({"parameters":{
                 "vendor":"Aileron","product":"Aileron runtime","version":env!("CARGO_PKG_VERSION"),
-                "url":"https://github.com/razzeee/aileron","interfaces":["org.varlink.service","aileron.Runtime"]}}),
+                "url":"https://github.com/razzeee/aileron","interfaces":["org.varlink.service",RUNTIME_INTERFACE_NAME]}}),
                 Some("org.varlink.service.GetInterfaceDescription")
-                    if frame["parameters"]["interface"] == "aileron.Runtime" =>
+                    if frame["parameters"]["interface"] == RUNTIME_INTERFACE_NAME =>
                 {
                     json!({"parameters":{"description":INTERFACE}})
                 }
