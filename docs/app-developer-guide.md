@@ -43,6 +43,8 @@ use aileron_portal_client::{Client, ModelPortal, Options, TextEvent};
 
 async fn summarize(article: &str) -> anyhow::Result<()> {
     let client = Client::connect().await?;
+    let availability = client.get_use_case_availability(ModelPortal::Language, "language.summarize").await?;
+    anyhow::ensure!(availability.is_available, "{}", availability.reason);
     let session = client.create_session(ModelPortal::Language, "", "language.summarize",
                                         "Summarize the article in three bullet points.").await?;
     let input = serde_json::json!([{"type": "input_text", "text": article}]);
@@ -55,6 +57,8 @@ async fn summarize(article: &str) -> anyhow::Result<()> {
 ```
 
 The client subscribes before sending each request and checks both request and session handles on streamed output. Drop the in-flight future to cancel. Dropping a session schedules best-effort cleanup; `close().await` waits for acknowledgement.
+
+For an unsuccessful request `Response`, downcast the error to `aileron_portal_client::PortalError` to inspect its `code`, optional `error_name`, and optional `message`.
 
 1. Call `GetUseCaseAvailability` for each use case your app needs.
 2. Create a session with stable instructions and read `session_handle` from the returned request's `Response` signal.

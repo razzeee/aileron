@@ -124,6 +124,66 @@ impl TestPortal {
 }
 
 #[tokio::test]
+async fn availability_preserves_unknown_status() -> Result<()> {
+    let mut portal = TestPortal::new().await?;
+    let client = portal.client.clone();
+    let app = client.get_use_case_availability(ModelPortal::Vision, "vision.describe");
+    let service = async {
+        let call = portal
+            .call(ModelPortal::Vision.interface(), "GetUseCaseAvailability")
+            .await?;
+        let (task, options): (String, Options) = call.body().deserialize()?;
+        assert_eq!(task, "vision.describe");
+        assert!(options.is_empty());
+        portal
+            .service
+            .reply(&call.header(), &((false, "future_status", "not ready"),))
+            .await?;
+        anyhow::Ok(())
+    };
+    let (availability, ()) = tokio::try_join!(app, service)?;
+    assert!(!availability.is_available);
+    assert_eq!(availability.status, "future_status");
+    assert_eq!(availability.reason, "not ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedding_preserves_pipeline_id() -> Result<()> {
+    let mut portal = TestPortal::new().await?;
+    let session = portal.session().await?;
+    let app = session.embed("sample", Options::new());
+    let service = async {
+        let call = portal
+            .call(ModelPortal::Language.interface(), "StreamEmbed")
+            .await?;
+        let (session, _, options): (OwnedObjectPath, String, Options) =
+            call.body().deserialize()?;
+        let path = portal.path("request", &options, "handle_token")?;
+        portal
+            .service
+            .emit_signal(
+                None::<()>,
+                PATH,
+                ModelPortal::Language.interface(),
+                "EmbeddingReceived",
+                &(&path, session, vec![0.25f64], "pipeline-a", true),
+            )
+            .await?;
+        portal.response(&path, 0, Options::new()).await?;
+        portal.service.reply(&call.header(), &path).await?;
+        anyhow::Ok(())
+    };
+    let (embedding, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(app, service)
+    })
+    .await??;
+    assert_eq!(embedding.vector, [0.25]);
+    assert_eq!(embedding.embedding_pipeline_id, "pipeline-a");
+    Ok(())
+}
+
+#[tokio::test]
 async fn fast_portal_can_finish_before_returning_the_handle() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut portal = TestPortal::new().await?;
@@ -137,7 +197,12 @@ async fn fast_portal_can_finish_before_returning_the_handle() -> Result<()> {
                 Ok(())
             });
             let service = async {
-                let (call, request, session) = portal.generation().await?;
+                let (call, predicted, session) = portal.generation().await?;
+                let request = OwnedObjectPath::try_from(format!("{predicted}/suffix"))?;
+                portal
+                    .token(&predicted, &session, "occupied request")
+                    .await?;
+                portal.response(&predicted, 1, Options::new()).await?;
                 let other = OwnedObjectPath::try_from("/other")?;
                 portal.token(&other, &session, "wrong request").await?;
                 portal.token(&request, &other, "wrong session").await?;
@@ -177,11 +242,37 @@ async fn abandoning_a_call_closes_the_request_without_waiting_for_a_response() -
             _ = app => panic!("request completed without a response"),
             call = portal.generation() => call?,
         };
+        let exported = OwnedObjectPath::try_from(format!("{path}/suffix"))?;
+        portal.service.reply(&call.header(), &exported).await?;
         let close = portal.call(REQUEST, "Close").await?;
-        assert_eq!(close.header().path().unwrap().as_str(), path.as_str());
+        assert_eq!(close.header().path().unwrap().as_str(), exported.as_str());
         portal.service.reply(&close.header(), &()).await?;
-        portal.service.reply(&call.header(), &path).await?;
 
+        let mut answer = String::new();
+        let app = session.respond("[]", &[], Options::new(), |event| {
+            if let TextEvent::Token { text, .. } = event {
+                answer.push_str(&text);
+            }
+            Ok(())
+        });
+        let service = async {
+            let (call, path, session) = portal.generation().await?;
+            portal.service.reply(&call.header(), &path).await?;
+            portal.token(&path, &session, "next answer").await?;
+            portal.response(&path, 0, Options::new()).await
+        };
+        tokio::try_join!(app, service)?;
+        assert_eq!(answer, "next answer");
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn request_errors_preserve_code_name_and_message() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut portal = TestPortal::new().await?;
+        let session = portal.session().await?;
         let app = session.respond("[]", &[], Options::new(), |_| Ok(()));
         let service = async {
             let (call, path, _) = portal.generation().await?;
@@ -189,7 +280,10 @@ async fn abandoning_a_call_closes_the_request_without_waiting_for_a_response() -
                 .response(
                     &path,
                     2,
-                    Options::from([("error".into(), string_option("failed"))]),
+                    Options::from([
+                        ("error".into(), string_option("failed")),
+                        ("error_name".into(), string_option("ContextWindowExceeded")),
+                    ]),
                 )
                 .await?;
             portal.service.reply(&call.header(), &path).await?;
@@ -197,7 +291,10 @@ async fn abandoning_a_call_closes_the_request_without_waiting_for_a_response() -
         };
         let (result, service) = tokio::join!(app, service);
         service?;
-        assert_eq!(result.unwrap_err().to_string(), "failed");
+        let error = result.unwrap_err().downcast::<PortalError>()?;
+        assert_eq!(error.to_string(), "failed");
+        assert_eq!(error.code, 2);
+        assert_eq!(error.error_name.as_deref(), Some("ContextWindowExceeded"));
         anyhow::Ok(())
     })
     .await?

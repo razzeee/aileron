@@ -1683,7 +1683,7 @@ fn embed_text(text: &str, tx: std::sync::mpsc::Sender<EmbedEvent>) -> anyhow::Re
     tx.send(EmbedEvent::Phase(EmbedPhase::LoadingModel))?;
     tx.send(EmbedEvent::Phase(EmbedPhase::Embedding))?;
     let embedding = block_on(session_handle.embed(text, execution_options()))?;
-    tx.send(EmbedEvent::Embedding(embedding))?;
+    tx.send(EmbedEvent::Embedding(embedding.vector))?;
 
     block_on(session_handle.close())?;
     tx.send(EmbedEvent::Done)?;

@@ -71,6 +71,25 @@ impl Client {
         Ok(proxy.get_property("version").await?)
     }
 
+    pub async fn get_use_case_availability(
+        &self,
+        portal: ModelPortal,
+        use_case: &str,
+    ) -> Result<Availability> {
+        let reply = self
+            .0
+            .call_method(
+                Some(BUS),
+                PATH,
+                Some(portal.interface()),
+                "GetUseCaseAvailability",
+                &(use_case, Options::new()),
+            )
+            .await?;
+        let (availability,): (Availability,) = reply.body().deserialize()?;
+        Ok(availability)
+    }
+
     pub async fn create_session(
         &self,
         portal: ModelPortal,
@@ -154,9 +173,9 @@ impl Session {
         self.handle.close().await
     }
 
-    async fn request<B: Serialize + DynamicType>(
+    async fn request<B: Serialize + DynamicType + Send + Sync + 'static>(
         &self,
-        method: &str,
+        method: &'static str,
         options: Options,
         body: impl FnOnce(Options) -> B,
     ) -> Result<Request> {
@@ -173,7 +192,7 @@ impl Session {
     pub async fn reasoning_capabilities(&self) -> Result<ReasoningCapabilities> {
         let mut result = self
             .request("GetReasoningCapabilities", Options::new(), |o| {
-                (&self.handle.path, o)
+                (self.handle.path.clone(), o)
             })
             .await?
             .response()
@@ -202,7 +221,12 @@ impl Session {
     ) -> Result<String> {
         let mut result = self
             .request("StreamClassify", options, |o| {
-                (&self.handle.path, text, questions_json, o)
+                (
+                    self.handle.path.clone(),
+                    text.to_owned(),
+                    questions_json.to_owned(),
+                    o,
+                )
             })
             .await?
             .response()
@@ -220,10 +244,13 @@ impl Session {
         options: Options,
         receive: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<Options> {
-        let files = media.iter().map(Fd::from).collect::<Vec<_>>();
+        let files = media
+            .iter()
+            .map(|file| Fd::from(file).try_to_owned())
+            .collect::<Result<Vec<_>, _>>()?;
         let request = self
             .request("StreamResponse", options, |o| {
-                (&self.handle.path, input_json, files, o)
+                (self.handle.path.clone(), input_json.to_owned(), files, o)
             })
             .await?;
         self.text(request, "TokenReceived", receive).await
@@ -235,9 +262,10 @@ impl Session {
         options: Options,
         receive: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<Options> {
+        let audio = Fd::from(audio).try_to_owned()?;
         let request = self
             .request("StreamTranscribe", options, |o| {
-                (&self.handle.path, Fd::from(audio), o)
+                (self.handle.path.clone(), audio, o)
             })
             .await?;
         self.text(request, "TranscriptionReceived", receive).await
@@ -289,24 +317,35 @@ impl Session {
         options: Options,
         mut snapshot: impl FnMut(&str) -> Result<()>,
     ) -> Result<GuidedOutput> {
-        let files = input.media.iter().map(Fd::from).collect::<Vec<_>>();
-        let path = &self.handle.path;
+        let files = input
+            .media
+            .iter()
+            .map(|file| Fd::from(file).try_to_owned())
+            .collect::<Result<Vec<_>, _>>()?;
+        let path = self.handle.path.clone();
         let request = if let Some(results) = input.tool_results {
             self.request("StreamSubmitToolResultsGuided", options, |o| {
                 (
                     path,
-                    input.prompt,
+                    input.prompt.to_owned(),
                     files,
-                    results,
-                    input.fields,
-                    input.tools,
+                    results.to_vec(),
+                    input.fields.to_vec(),
+                    input.tools.to_vec(),
                     o,
                 )
             })
             .await?
         } else {
             self.request("StreamRespondGuided", options, |o| {
-                (path, input.prompt, files, input.fields, input.tools, o)
+                (
+                    path,
+                    input.prompt.to_owned(),
+                    files,
+                    input.fields.to_vec(),
+                    input.tools.to_vec(),
+                    o,
+                )
             })
             .await?
         };
@@ -332,23 +371,30 @@ impl Session {
         Ok(output)
     }
 
-    pub async fn embed(&self, text: &str, options: Options) -> Result<Vec<f64>> {
+    pub async fn embed(&self, text: &str, options: Options) -> Result<Embedding> {
         let request = self
-            .request("StreamEmbed", options, |o| (&self.handle.path, text, o))
+            .request("StreamEmbed", options, |o| {
+                (self.handle.path.clone(), text.to_owned(), o)
+            })
             .await?;
         let (embedding, _) = request
             .stream(None, |member, msg, request| {
                 if member != "EmbeddingReceived" {
                     return Ok(None);
                 }
-                let (id, session, value, _, done): (
+                let (id, session, vector, embedding_pipeline_id, done): (
                     OwnedObjectPath,
                     OwnedObjectPath,
                     Vec<f64>,
                     String,
                     bool,
                 ) = msg.body().deserialize()?;
-                Ok((id == *request && session == self.handle.path && done).then_some(value))
+                Ok(
+                    (id == *request && session == self.handle.path && done).then_some(Embedding {
+                        vector,
+                        embedding_pipeline_id,
+                    }),
+                )
             })
             .await?;
         Ok(embedding)
@@ -356,13 +402,14 @@ impl Session {
 
     async fn vision_request(
         &self,
-        method: &str,
+        method: &'static str,
         image: &File,
         instructions: &str,
         options: Options,
     ) -> Result<Request> {
+        let image = Fd::from(image).try_to_owned()?;
         self.request(method, options, |o| {
-            (&self.handle.path, Fd::from(image), instructions, o)
+            (self.handle.path.clone(), image, instructions.to_owned(), o)
         })
         .await
     }
