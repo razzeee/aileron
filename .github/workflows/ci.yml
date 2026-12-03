@@ -103,9 +103,11 @@ jobs:
       - name: Install Fedora build deps
         run: |
           dnf install -y \
+            appstream \
             ca-certificates \
             curl \
             dbus-devel \
+            desktop-file-utils \
             gcc \
             git \
             gtk4-devel \
@@ -135,6 +137,14 @@ jobs:
 
       - name: cargo check (all crates)
         run: cargo check --locked --workspace
+
+      - name: Validate installed management app metadata
+        run: |
+          cargo build --locked -p aileron
+          root=$(mktemp -d)
+          DESTDIR="$root" PREFIX=/usr sh crates/aileron/install.sh target/debug/aileron
+          desktop-file-validate "$root"/usr/share/applications/*.desktop
+          appstreamcli validate-tree --strict --no-net "$root"
 
       - name: cargo clippy (GTK crates)
         run: >

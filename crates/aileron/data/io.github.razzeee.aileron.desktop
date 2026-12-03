@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Aileron
+Comment=Manage local AI models and app permissions
+Exec=aileron
+Icon=io.github.razzeee.aileron
+Terminal=false
+Categories=Settings;
+Keywords=AI;models;inference;permissions;

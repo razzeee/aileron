@@ -28,7 +28,7 @@ pub struct AppWidgets;
 
 pub fn run() {
     libadwaita::init().expect("failed to initialise libadwaita");
-    let app = RelmApp::new("org.aileron.Manager");
+    let app = RelmApp::new(crate::APP_ID);
     app.run::<AppModel>(());
 }
 
