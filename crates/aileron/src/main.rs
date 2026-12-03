@@ -1,7 +1,7 @@
 mod app;
 mod pages;
 
-const APP_ID: &str = "io.github.razzeee.aileron";
+use aileronctl::MANAGER_APP_ID as APP_ID;
 
 fn main() {
     tracing_subscriber::fmt()
