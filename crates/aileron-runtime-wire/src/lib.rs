@@ -138,7 +138,9 @@ pub fn read_frame(socket: &UnixStream) -> Result<Option<(Value, Attachments)>> {
     read_frame_after(socket, || Ok(()))
 }
 
-/// Probe a ready runtime. The caller waits for readability before each read.
+/// Probe a ready runtime, waiting for readability before each read.
+/// Returns `false` if a valid reply omits `aileron.Runtime`, or an error if
+/// the probe cannot obtain a valid reply.
 pub fn probe_runtime(
     socket: &UnixStream,
     wait_for_readable: impl FnMut() -> Result<()>,

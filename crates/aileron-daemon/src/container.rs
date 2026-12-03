@@ -3056,6 +3056,7 @@ impl ContainerStartup {
                     {
                         return Err(error);
                     }
+                    let error_text = format!("{error:#}");
                     observability::log_runtime_start_failed(
                         profile_id,
                         runtime_id,

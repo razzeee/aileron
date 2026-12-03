@@ -205,12 +205,15 @@ def main():
 
         from probe_crun import copy_trusted_executable
 
-        rootfs = root / "oci/rootfs/aileron_stub_ci"
-        rootfs.mkdir(parents=True)
+        def runtime_rootfs(name):
+            rootfs = root / "oci/rootfs" / name
+            for directory in ("proc", "tmp", "dev/shm", "model"):
+                (rootfs / directory).mkdir(parents=True, exist_ok=True)
+            return rootfs
+
+        rootfs = runtime_rootfs("aileron_stub_ci")
         stub = binaries / "aileron-runtime-stub"
         copy_trusted_executable(stub, rootfs, "entrypoint")
-        for directory in ("proc", "tmp", "dev/shm", "model"):
-            (rootfs / directory).mkdir(parents=True, exist_ok=True)
 
         data = Path(env["AILERON_DATA_HOME"]) / "aileron"
         (data / "profiles").mkdir(parents=True)
@@ -240,6 +243,7 @@ def main():
         else:
             for name, response in (
                 ("silent", ""),
+                ("closed", "IFS= read -r -d '' request\nexit 0\n"),
                 ("incompatible", (
                     "IFS= read -r -d '' request || exit 1\n"
                     "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
@@ -248,9 +252,7 @@ def main():
                     "\"interfaces\":[\"org.varlink.service\"]}}' >&0\n"
                 )),
             ):
-                fixture = rootfs.parent / f"aileron_{name}_ci"
-                for directory in ("proc", "tmp", "dev/shm", "model"):
-                    (fixture / directory).mkdir(parents=True, exist_ok=True)
+                fixture = runtime_rootfs(f"aileron_{name}_ci")
                 copy_trusted_executable(Path("/bin/bash"), fixture, "bin/bash")
                 entrypoint = fixture / "entrypoint"
                 entrypoint.write_text(
@@ -365,6 +367,10 @@ def main():
             else:
                 assert result.response == 2, result
                 assert "runtime did not answer the Varlink startup probe" in result.results.get("error", ""), result
+                management("aileron.Models.AssignUseCase", profile_id="ci-closed", use_case="language.classify")
+                result = classify("closed_classify", questions)
+                assert result.response == 2, result
+                assert "runtime closed the protocol socket" in result.results.get("error", ""), result
                 management("aileron.Models.AssignUseCase", profile_id="ci-incompatible", use_case="language.classify")
                 result = classify("incompatible_classify", questions)
                 assert result.response == 2, result
