@@ -1688,12 +1688,9 @@ fn read_runtime_rootfs_metadata(
 }
 
 fn image_ref_variant(image_ref: &str) -> Option<String> {
-    let image_ref = image_ref.split('@').next()?;
-    image_ref
-        .rsplit_once('/')
-        .map_or(image_ref, |(_, after_slash)| after_slash)
-        .rsplit_once(':')
-        .map(|(_, tag)| tag.to_string())
+    aileron_varlink::models::image_name_and_tag(image_ref)
+        .1
+        .map(str::to_owned)
 }
 
 fn profile_artifact_size_bytes(path: &Path) -> i64 {
@@ -2306,14 +2303,7 @@ async fn install_manifest_data_inner(
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
         }
-        for image in guard.runtimes.images_for(&profile.runtime_id) {
-            if image.image_ref.contains('@') {
-                profile
-                    .runtime_images
-                    .retain(|saved| saved.variant != image.variant);
-                profile.runtime_images.push(image);
-            }
-        }
+        guard.runtimes.record_runtime_images(&mut profile);
         guard
             .installing_profiles
             .get_mut(&profile.profile_id)
@@ -4496,6 +4486,7 @@ mod tests {
             runtime_options: HashMap::new(),
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images: Vec::new(),
+            runtime_images_resolved: false,
             use_cases: use_cases.iter().map(|value| value.to_string()).collect(),
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),

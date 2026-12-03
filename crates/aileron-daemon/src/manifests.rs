@@ -109,6 +109,7 @@ impl ModelManifest {
             runtime_options: self.runtime_options,
             artifact_path,
             runtime_images: self.runtime_images,
+            runtime_images_resolved: false,
             use_cases: self.use_cases,
             specializations: self.specializations,
             artifact_hashes: self
@@ -379,35 +380,55 @@ impl RuntimeManifestStore {
         candidates
     }
 
+    pub(crate) fn record_runtime_images(&self, profile: &mut crate::profiles::Profile) {
+        if let Some(catalog) = self.runtimes.get(&profile.runtime_id) {
+            // Model manifest refs apply only on hardware the runtime catalog cannot serve.
+            profile.runtime_images.retain(|hint| {
+                Variant::from_tag(&hint.variant).is_some_and(|variant| {
+                    !variant
+                        .fallback_tags()
+                        .iter()
+                        .any(|tag| catalog.images.contains_key(*tag))
+                })
+            });
+            profile
+                .runtime_images
+                .extend(self.images_for(&profile.runtime_id));
+        }
+        profile.runtime_images_resolved = true;
+    }
+
     pub(crate) fn local_candidates_for_profile(
         &self,
         profile: &crate::profiles::Profile,
         detected: Variant,
     ) -> Vec<RuntimeCandidate> {
+        if profile.runtime_images_resolved {
+            return profile.runtime_candidates(detected);
+        }
         let mut local = Vec::new();
-        for mut candidate in self.candidates_for_profile(profile, detected) {
-            let variant = candidate.variant;
-            let mut legacy = None;
-            if let Some((name, _)) = candidate.image_ref.split_once('@') {
-                if let Some(saved) = profile.runtime_images.iter().find(|image| {
-                    image.variant == variant.as_tag()
-                        && image
-                            .image_ref
-                            .split_once('@')
-                            .is_some_and(|(saved_name, _)| saved_name == name)
-                }) {
-                    candidate.image_ref.clone_from(&saved.image_ref);
-                } else if name
-                    .rsplit_once(':')
-                    .is_some_and(|(_, tag)| tag == variant.as_tag())
-                {
-                    // Profiles installed before release pins may have only a tag-keyed rootfs.
-                    legacy = Some(RuntimeCandidate {
-                        variant,
-                        image_ref: name.to_string(),
-                    });
+        for candidate in self.candidates_for_profile(profile, detected) {
+            // Before the installer recorded its choices, runtime_images held model
+            // manifest hints. The catalog could have installed the variant by tag.
+            let legacy = candidate.image_ref.split_once('@').and_then(|(name, _)| {
+                let catalog_has_ref = |id: &str| {
+                    self.runtimes
+                        .get(id)?
+                        .images
+                        .get(candidate.variant.as_tag())
+                };
+                let in_catalog = catalog_has_ref(&profile.runtime_id) == Some(&candidate.image_ref)
+                    || (profile.source == "system"
+                        && catalog_has_ref(COMBINED_RUNTIME_ID) == Some(&candidate.image_ref));
+                if !in_catalog {
+                    return None;
                 }
-            }
+                let (_, tag) = aileron_varlink::models::image_name_and_tag(name);
+                (tag == Some(candidate.variant.as_tag())).then(|| RuntimeCandidate {
+                    variant: candidate.variant,
+                    image_ref: name.to_owned(),
+                })
+            });
             local.push(candidate);
             local.extend(legacy);
         }
@@ -1758,17 +1779,58 @@ mod tests {
         assert_eq!(selected(&candidates).image_ref, legacy);
         assert_eq!(selected(&release).variant, Variant::Cpu);
 
-        // A profile installed from a pinned catalog retains that release after a refresh.
         let previous = format!("{legacy}@sha256:{}", "a".repeat(64));
         profile.runtime_images = vec![RuntimeImage {
             variant: "cuda".into(),
             image_ref: previous.clone(),
         }];
+        // A model manifest hint is not a record of what an older installer pulled.
+        let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(selected(&candidates).image_ref, legacy);
+
+        profile.runtime_images_resolved = true;
         install(user.path(), &previous);
         install(system.path(), &cuda.image_ref);
         let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
         assert_eq!(selected(&candidates).image_ref, previous);
         assert_eq!(selected(&release), *cuda);
+        let mut cpu_only = manifests.clone();
+        cpu_only
+            .runtimes
+            .get_mut(LLAMA_RUNTIME_ID)
+            .unwrap()
+            .images
+            .retain(|tag, _| tag == "cpu");
+        let candidates = cpu_only.local_candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(selected(&candidates).image_ref, previous);
+    }
+
+    #[test]
+    fn records_inline_variants_only_when_the_catalog_cannot_serve_them() {
+        let mut profile = parse_model_manifest_json(
+            r#"{"profile_id":"existing","runtime_id":"llama-cpp","use_cases":["language.summarize"],
+            "runtime_images":[{"variant":"cpu","image_ref":"model/runtime:cpu"},
+                              {"variant":"cuda","image_ref":"model/runtime:cuda"}]}"#,
+        )
+        .unwrap()
+        .into_profile(PathBuf::from("/model"));
+        let runtime = RuntimeManifest {
+            runtime_id: LLAMA_RUNTIME_ID.into(),
+            images: HashMap::from([("vulkan".into(), "catalog/runtime:vulkan".into())]),
+        };
+        let manifests = RuntimeManifestStore {
+            runtimes: HashMap::from([(runtime.runtime_id.clone(), runtime)]),
+        };
+        manifests.record_runtime_images(&mut profile);
+        let offline = RuntimeManifestStore::default();
+        let candidates = offline.local_candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|c| c.image_ref.as_str())
+                .collect::<Vec<_>>(),
+            ["catalog/runtime:vulkan", "model/runtime:cpu"]
+        );
     }
 
     #[test]

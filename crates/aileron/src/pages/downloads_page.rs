@@ -523,16 +523,10 @@ fn runtime_phase(status: &str) -> &'static str {
 }
 
 fn runtime_name_and_variant(image_ref: &str) -> (&str, &str) {
-    let image_ref = image_ref
-        .split_once('@')
-        .map_or(image_ref, |(name, _)| name);
-    let image = image_ref
-        .rsplit_once('/')
-        .map_or(image_ref, |(_, image)| image);
-    let (name, variant) = image.rsplit_once(':').unwrap_or((image, "runtime"));
+    let (name, variant) = aileron_varlink::models::image_name_and_tag(image_ref);
     (
         name.strip_prefix("aileron-runtime-").unwrap_or(name),
-        variant,
+        variant.unwrap_or("runtime"),
     )
 }
 

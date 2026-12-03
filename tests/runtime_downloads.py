@@ -137,13 +137,16 @@ def check(root, registry, daemon):
     whisper_pin = f"{registry}/whisper-cpp:cpu@" + digest(
         Registry.manifests["whisper-cpp:cpu"]
     )
-    for repo, use in [
-        ("llama-cpp", "language.summarize"),
-        ("whisper-cpp", "speech.transcribe"),
-    ]:
-        ref = whisper_pin if repo == "whisper-cpp" else f"{registry}/{repo}:cpu"
+    runtimes = {
+        "llama-cpp": ("language.summarize", {"cpu": f"{registry}/llama-cpp:cpu"}),
+        "whisper-cpp": (
+            "speech.transcribe",
+            {"cpu": whisper_pin, "cuda": f"{registry}/whisper-cpp:cuda"},
+        ),
+    }
+    for repo, (use, images) in runtimes.items():
         (root / "runtimes" / f"{repo}.json").write_text(
-            json.dumps({"runtime_id": repo, "images": {"cpu": ref}})
+            json.dumps({"runtime_id": repo, "images": images})
         )
         weights = data / "models" / repo
         weights.mkdir(parents=True)
@@ -308,7 +311,8 @@ exec "$REAL_SKOPEO" "$@"
         whisper_entry = store / "rootfs" / whisper["image_id"] / "entrypoint"
         assert whisper_entry.read_bytes() == b"whisper"
         saved = json.loads((data / "profiles/whisper-cpp.json").read_text())
-        assert saved["runtime_images"] == [{"variant": "cpu", "image_ref": whisper_pin}]
+        saved_images = {i["variant"]: i["image_ref"] for i in saved["runtime_images"]}
+        assert saved_images == runtimes["whisper-cpp"][1], saved_images
         call(
             "InstallUrlProfile",
             runtime_id="llama-cpp",
@@ -408,6 +412,11 @@ exec "$REAL_SKOPEO" "$@"
                     pass
                 else:
                     raise AssertionError("copy lost its staging lock")
+            mirror_catalog = {
+                "runtime_id": "whisper-cpp",
+                "images": {"cpu": whisper_pin.replace(registry, "mirror.invalid")},
+            }
+            (root / "runtimes/whisper-cpp.json").write_text(json.dumps(mirror_catalog))
             process = subprocess.Popen([daemon], env=env, cwd=root)
 
             def serving_profiles():
@@ -423,12 +432,13 @@ exec "$REAL_SKOPEO" "$@"
         finally:
             pause.unlink(missing_ok=True)
         wait_for(lambda: not abandoned.exists() and endpoint.exists())
+        assert not call("PruneUnusedRuntimeImages")["removed"]
+        assert whisper_entry.is_file()
         call("DeleteProfile", profile_id=legacy_id, force=True)
-        for repo in ["llama-cpp", "whisper-cpp"]:
+        for repo, (_, images) in runtimes.items():
             call("DeleteProfile", profile_id=repo, force=True)
             result = call("PruneUnusedRuntimeImages")
-            expected = whisper_pin if repo == "whisper-cpp" else f"{registry}/{repo}:cpu"
-            assert result["removed"] == [expected], result
+            assert result["removed"] == [images["cpu"]], result
         assert call("ListRuntimeImages")["cache_bytes"] == 0
         assert not any(p.is_file() and p.stat().st_size for p in store.rglob("*"))
     finally:

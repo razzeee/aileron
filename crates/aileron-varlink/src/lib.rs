@@ -20,6 +20,17 @@ pub mod aileron_Inference {
 )]
 pub mod aileron_Models {
     include!(concat!(env!("OUT_DIR"), "/aileron.Models.rs"));
+
+    /// Return the final repository component and optional tag of an OCI image ref.
+    pub fn image_name_and_tag(image_ref: &str) -> (&str, Option<&str>) {
+        let reference = image_ref
+            .split_once('@')
+            .map_or(image_ref, |(name, _)| name);
+        let image = reference.rsplit('/').next().unwrap_or(reference);
+        image
+            .rsplit_once(':')
+            .map_or((image, None), |(name, tag)| (name, Some(tag)))
+    }
 }
 
 #[allow(non_snake_case, non_camel_case_types, dead_code, unused_imports)]
@@ -42,6 +53,16 @@ mod tests {
     use crate::inference;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn image_tag_excludes_registry_port_and_digest() {
+        let parts = crate::models::image_name_and_tag;
+        assert_eq!(parts("localhost:5000/r/img@sha256:ab"), ("img", None));
+        assert_eq!(
+            parts("localhost:5000/r/img:cpu@sha256:ab"),
+            ("img", Some("cpu"))
+        );
+    }
 
     #[test]
     fn generation_api_has_only_original_method_names() {
