@@ -235,12 +235,15 @@ def main():
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
             catalog = Path(env["AILERON_MANIFEST_DIRS"])
-            for kind, name in [("models", "elephant-1-q4-k-m"), ("runtimes", "systemone")]:
-                (catalog / kind).mkdir()
-                shutil.copy2(source.parent / "manifests" / kind / f"{name}.json", catalog / kind)
+            (catalog / "models").mkdir()
+            shutil.copy2(source.parent / "manifests/models/elephant-1-q4-k-m.json", catalog / "models")
+            (catalog / "runtimes").mkdir()
+            (catalog / "runtimes/systemone.json").write_text(json.dumps({
+                "runtime_id": "systemone", "images": {"cpu": "localhost/systemone:cpu"}
+            }))
             (data / "models").mkdir()
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
-            (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
+            (rootfs.parent / "localhost_systemone_cpu").symlink_to(classifier_rootfs)
         else:
             classify_profile = dict(profile, profile_id="ci-classify", runtime_id="systemone",
                                     use_cases=["language.classify"])

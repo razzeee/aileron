@@ -132,14 +132,18 @@ def check(root, registry, daemon):
     for kind in ["models", "runtimes"]:
         (root / kind).mkdir()
     data = root / "aileron"
+    base = ("lib/base", b"base")
+    speech = publish("whisper-cpp", [base, ("entrypoint", b"whisper")])
+    whisper_pin = f"{registry}/whisper-cpp:cpu@" + digest(
+        Registry.manifests["whisper-cpp:cpu"]
+    )
     for repo, use in [
         ("llama-cpp", "language.summarize"),
         ("whisper-cpp", "speech.transcribe"),
     ]:
+        ref = whisper_pin if repo == "whisper-cpp" else f"{registry}/{repo}:cpu"
         (root / "runtimes" / f"{repo}.json").write_text(
-            json.dumps(
-                {"runtime_id": repo, "images": {"cpu": f"{registry}/{repo}:cpu"}}
-            )
+            json.dumps({"runtime_id": repo, "images": {"cpu": ref}})
         )
         weights = data / "models" / repo
         weights.mkdir(parents=True)
@@ -257,10 +261,9 @@ exec "$REAL_SKOPEO" "$@"
             profile["profile_id"] for profile in call("ListCatalog")["profiles"]
         }
         assert "whisper-cpp" in catalog_ids and "wrong-engine" not in catalog_ids
-        base = ("lib/base", b"base")
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
-        speech = publish("whisper-cpp", [base, ("entrypoint", b"whisper")])
+        publish("whisper-cpp", [base, ("entrypoint", b"moved tag")])
         all_layers = set(initial + speech)
 
         def transferred(expected):
@@ -291,10 +294,21 @@ exec "$REAL_SKOPEO" "$@"
         transferred(initial)
         call("InstallManifest", profile_id="llama-cpp")
         call("DeleteProfile", profile_id=held_id, force=True)
+        legacy_key = whisper_pin.partition("@")[0].translate(str.maketrans(":/", "__"))
+        legacy = root / "system/oci/rootfs" / legacy_key
+        legacy.mkdir(parents=True)
         (root / "skip-inspect").touch()
         call("InstallManifest", profile_id="whisper-cpp")
         (root / "skip-inspect").unlink()
         transferred(speech[1:])
+        whisper = next(
+            row for row in call("ListRuntimeImages")["images"]
+            if row["image_ref"] == whisper_pin
+        )
+        whisper_entry = store / "rootfs" / whisper["image_id"] / "entrypoint"
+        assert whisper_entry.read_bytes() == b"whisper"
+        saved = json.loads((data / "profiles/whisper-cpp.json").read_text())
+        assert saved["runtime_images"] == [{"variant": "cpu", "image_ref": whisper_pin}]
         call(
             "InstallUrlProfile",
             runtime_id="llama-cpp",
@@ -413,7 +427,8 @@ exec "$REAL_SKOPEO" "$@"
         for repo in ["llama-cpp", "whisper-cpp"]:
             call("DeleteProfile", profile_id=repo, force=True)
             result = call("PruneUnusedRuntimeImages")
-            assert result["removed"] == [f"{registry}/{repo}:cpu"], result
+            expected = whisper_pin if repo == "whisper-cpp" else f"{registry}/{repo}:cpu"
+            assert result["removed"] == [expected], result
         assert call("ListRuntimeImages")["cache_bytes"] == 0
         assert not any(p.is_file() and p.stat().st_size for p in store.rglob("*"))
     finally:

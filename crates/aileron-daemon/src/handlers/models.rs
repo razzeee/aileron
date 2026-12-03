@@ -356,7 +356,7 @@ impl VarlinkInterface for ModelsHandler {
             if let Some(loaded) = loaded_fits.get(&profile.profile_id) {
                 Some(loaded.variant)
             } else if let Some(saved) = installed.get(&profile.profile_id) {
-                let candidates = runtimes.candidates_for_profile(saved, variant);
+                let candidates = runtimes.local_candidates_for_profile(saved, variant);
                 crate::container::installed_runtime_variant(&candidates, &config)
             } else {
                 runtimes
@@ -1265,7 +1265,7 @@ async fn runtime_image_usage(
     for profile in guard.profiles.all() {
         let candidates = guard
             .runtimes
-            .candidates_for_profile(profile, guard.variant);
+            .local_candidates_for_profile(profile, guard.variant);
         let preferred = crate::container::first_installed_candidate(
             &candidates,
             &pool.oci_store,
@@ -1688,6 +1688,7 @@ fn read_runtime_rootfs_metadata(
 }
 
 fn image_ref_variant(image_ref: &str) -> Option<String> {
+    let image_ref = image_ref.split('@').next()?;
     image_ref
         .rsplit_once('/')
         .map_or(image_ref, |(_, after_slash)| after_slash)
@@ -2290,7 +2291,7 @@ async fn install_manifest_data_inner(
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_use_cases(&manifest.use_cases)?;
     let artifact_dir = crate::profiles::model_dir(&manifest.model_id);
-    let profile = manifest.clone().into_profile(artifact_dir.clone());
+    let mut profile = manifest.clone().into_profile(artifact_dir.clone());
     validate_profile_use_case_compatibility(&profile)?;
 
     let runtime_images = {
@@ -2304,6 +2305,14 @@ async fn install_manifest_data_inner(
             .collect::<Vec<_>>();
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
+        }
+        for image in guard.runtimes.images_for(&profile.runtime_id) {
+            if image.image_ref.contains('@') {
+                profile
+                    .runtime_images
+                    .retain(|saved| saved.variant != image.variant);
+                profile.runtime_images.push(image);
+            }
         }
         guard
             .installing_profiles
@@ -2825,11 +2834,7 @@ fn copy_image_to_oci_layout(
     manifest: Option<&OciManifest>,
     cancel_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> anyhow::Result<()> {
-    let source = if image_ref.contains("://") {
-        image_ref.to_string()
-    } else {
-        format!("docker://{image_ref}")
-    };
+    let source = transport_ref(image_ref);
     let destination = format!("oci:{}:image", oci_layout.display());
     let cached = sample_runtime_blob_bytes(oci_layout, manifest)?;
     std::fs::create_dir_all(oci_layout)?;
@@ -3178,6 +3183,12 @@ fn image_ref_with_digest(image_ref: &str, digest: &str) -> Option<String> {
 }
 
 fn transport_ref(image_ref: &str) -> String {
+    // containers/image accepts a digest or a tag, but not both.
+    if let Some((_, digest)) = image_ref.split_once('@')
+        && let Some(pinned) = image_ref_with_digest(image_ref, digest)
+    {
+        return format!("docker://{}", pinned.trim_start_matches("docker://"));
+    }
     if image_ref.contains("://") {
         image_ref.to_string()
     } else {

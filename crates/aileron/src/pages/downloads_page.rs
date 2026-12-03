@@ -482,15 +482,7 @@ fn runtime_download_image_ref(profile_id: &str) -> &str {
 
 fn runtime_download_runtime_id(profile_id: &str) -> Option<String> {
     let image_ref = profile_id.strip_prefix("runtime:")?;
-    let image = image_ref
-        .rsplit_once('/')
-        .map_or(image_ref, |(_, image)| image);
-    let name = image.rsplit_once(':').map_or(image, |(name, _)| name);
-    Some(
-        name.strip_prefix("aileron-runtime-")
-            .unwrap_or(name)
-            .to_string(),
-    )
+    Some(runtime_name_and_variant(image_ref).0.to_string())
 }
 
 fn catalog_profile_runtime_ids() -> HashMap<String, String> {
@@ -530,12 +522,22 @@ fn runtime_phase(status: &str) -> &'static str {
     }
 }
 
-fn runtime_name(image_ref: &str) -> String {
+fn runtime_name_and_variant(image_ref: &str) -> (&str, &str) {
+    let image_ref = image_ref
+        .split_once('@')
+        .map_or(image_ref, |(name, _)| name);
     let image = image_ref
         .rsplit_once('/')
         .map_or(image_ref, |(_, image)| image);
     let (name, variant) = image.rsplit_once(':').unwrap_or((image, "runtime"));
-    let name = name.strip_prefix("aileron-runtime-").unwrap_or(name);
+    (
+        name.strip_prefix("aileron-runtime-").unwrap_or(name),
+        variant,
+    )
+}
+
+fn runtime_name(image_ref: &str) -> String {
+    let (name, variant) = runtime_name_and_variant(image_ref);
     format!("{} runtime ({variant})", name.replace('-', " "))
 }
 
@@ -625,6 +627,12 @@ mod tests {
 
     #[test]
     fn runtime_name_is_human_readable() {
+        let pinned = "ghcr.io/example/aileron-runtime-whisper-cpp:cuda@sha256:abc";
+        assert_eq!(runtime_name(pinned), "whisper cpp runtime (cuda)");
+        assert_eq!(
+            runtime_download_runtime_id(&format!("runtime:{pinned}")).as_deref(),
+            Some("whisper-cpp")
+        );
         assert_eq!(
             runtime_name("ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:rocm"),
             "llm vision whisper runtime (rocm)"
