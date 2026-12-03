@@ -136,7 +136,7 @@ async fn set_permission_with_sync(
         }
         let mut removed = Vec::new();
         if !allowed {
-            guard.sessions.retain(|session_id, session| {
+            guard.sessions.retain(|_, session| {
                 if session.app_id == app_id
                     && (crate::permissions::capability(&session.use_case) == capability
                         || session
@@ -144,7 +144,7 @@ async fn set_permission_with_sync(
                             .iter()
                             .any(|grant| grant.capability() == capability))
                 {
-                    request_execution::mark_session_closed(state, session_id);
+                    session.cancellation.close();
                     removed.push(session.clone());
                     false
                 } else {
@@ -236,7 +236,7 @@ mod tests {
     }
 
     fn test_state() -> SharedState {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
         let inner = crate::state::Inner {
             config: crate::config::Config {
                 allow_all: false,
@@ -265,8 +265,6 @@ mod tests {
             Arc::new(tokio::sync::Mutex::new(
                 crate::container::ContainerPool::new(),
             )),
-            Arc::new(Mutex::new(Default::default())),
-            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),
@@ -287,6 +285,7 @@ mod tests {
                 crate::state::Session {
                     prompt_grants: Default::default(),
                     numbered_requests: Default::default(),
+                    cancellation: Default::default(),
                     session_id: id.into(),
                     app_id: app.into(),
                     use_case: case.into(),
@@ -306,8 +305,10 @@ mod tests {
         let path = dir.path().join("permissions.json");
         let state = test_state();
         populate_sessions(&state).await;
-        let tokens =
-            ["active", "queued", "cold"].map(|id| RequestCancellation::for_session(&state, id));
+        let guard = state.0.lock().await;
+        let tokens = ["active", "queued", "cold"]
+            .map(|id| RequestCancellation::new(&guard.sessions[id].cancellation, None));
+        drop(guard);
         for token in &tokens {
             assert!(token.ensure_not_cancelled().is_ok());
         }
@@ -326,7 +327,7 @@ mod tests {
         assert_eq!(guard.sessions.len(), 2);
         for id in ["other-app", "other-case"] {
             assert!(guard.sessions.contains_key(id));
-            assert!(!state.is_session_cancelled(id));
+            assert!(!guard.sessions[id].cancellation.is_closed());
         }
         assert_eq!(
             guard.permissions.check("app", "language.generate"),
@@ -409,8 +410,10 @@ mod tests {
         set_permission(&state, "app", "language.generate", true, &path)
             .await
             .unwrap();
-        let tokens =
-            ["active", "queued", "cold"].map(|id| RequestCancellation::for_session(&state, id));
+        let guard = state.0.lock().await;
+        let tokens = ["active", "queued", "cold"]
+            .map(|id| RequestCancellation::new(&guard.sessions[id].cancellation, None));
+        drop(guard);
 
         let error = set_permission_with_sync(
             &state,
@@ -442,7 +445,7 @@ mod tests {
         assert_eq!(guard.sessions.len(), 2);
         for id in ["other-app", "other-case"] {
             assert!(guard.sessions.contains_key(id));
-            assert!(!state.is_session_cancelled(id));
+            assert!(!guard.sessions[id].cancellation.is_closed());
         }
         let saved: PermissionStore =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
@@ -466,7 +469,10 @@ mod tests {
         let artifact = dir.path().join("model");
         let (waiting, ready) = tokio::sync::oneshot::channel();
         let queued = tokio::spawn(async move {
-            let cancellation = RequestCancellation::for_session(&queued_state, "queued");
+            let cancellation = RequestCancellation::new(
+                &queued_state.0.lock().await.sessions["queued"].cancellation,
+                None,
+            );
             assert!(cancellation.ensure_not_cancelled().is_ok());
             waiting.send(()).unwrap();
             queued_state
@@ -539,7 +545,7 @@ mod tests {
         );
         assert_eq!(guard.sessions.len(), 5);
         for id in guard.sessions.keys() {
-            assert!(!state.is_session_cancelled(id));
+            assert!(!guard.sessions[id].cancellation.is_closed());
         }
         let saved: PermissionStore =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

@@ -54,7 +54,7 @@ pub struct RuntimeUpdateCheck {
     pub local_digest: String,
     pub available: bool,
     pub status: String,
-    pub checking: bool,
+    pub claim: Option<uuid::Uuid>,
     pub checked_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -120,8 +120,40 @@ impl PromptInput {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct SessionCancellation {
+    epoch: AtomicU64,
+    closed: AtomicBool,
+}
+
+impl SessionCancellation {
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn cancel_active(&self) {
+        self.epoch
+            .update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
+                epoch.saturating_add(1)
+            });
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn is_cancelled(&self, captured: u64) -> bool {
+        self.is_closed() || captured == u64::MAX || self.epoch() != captured
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
+    pub cancellation: Arc<SessionCancellation>,
     pub prompt_grants: HashSet<PromptInput>,
     pub numbered_requests: NumberedRequests,
     pub tools: Arc<StdMutex<crate::tool_conversations::ToolConversation>>,
@@ -151,16 +183,22 @@ pub struct Inner {
     pub variant: Variant,
 }
 
+impl Inner {
+    pub fn remove_session(&mut self, id: &str) -> Option<Session> {
+        let session = self.sessions.remove(id)?;
+        session.cancellation.close();
+        Some(session)
+    }
+}
+
 #[derive(Clone)]
 pub struct SharedState(
     pub Arc<Mutex<Inner>>,
     pub Arc<StdMutex<HashMap<String, u64>>>,
     pub Arc<Mutex<ContainerPool>>,
-    pub Arc<StdMutex<HashSet<String>>>,
     pub SharedActiveContainerRequests,
     pub Arc<StdMutex<HashMap<String, u64>>>,
     pub SharedProfileExecutionStates,
-    pub Arc<StdMutex<HashMap<String, u64>>>,
 );
 
 fn remove_unsupported_classify_assignment(assignments: &mut Assignments, profiles: &ProfileStore) {
@@ -207,33 +245,19 @@ impl SharedState {
             })),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(Mutex::new(containers)),
-            Arc::new(StdMutex::new(HashSet::new())),
-            Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
         ))
     }
 
-    pub fn cancel_session_requests(&self, session_id: &str) {
-        let mut epochs = self.7.lock().expect("request epoch mutex poisoned");
-        self.3
-            .lock()
-            .expect("session cancellation mutex poisoned")
-            .insert(session_id.to_string());
-        let epoch = epochs.entry(session_id.to_owned()).or_default();
-        *epoch = epoch.saturating_add(1);
-    }
-
-    pub fn request_epoch(&self, session_id: &str) -> u64 {
-        self.7.lock().unwrap().get(session_id).copied().unwrap_or(0)
-    }
-
-    pub fn cancel_active_requests(&self, session_id: &str) -> Vec<ContainerHandle> {
-        let mut epochs = self.7.lock().unwrap();
-        let epoch = epochs.entry(session_id.to_owned()).or_default();
-        *epoch = epoch.saturating_add(1);
-        let active = self.4.lock().expect("active request mutex poisoned");
+    pub fn cancel_active_requests(
+        &self,
+        session_id: &str,
+        cancellation: &SessionCancellation,
+    ) -> Vec<ContainerHandle> {
+        let active = self.3.lock().expect("active request mutex poisoned");
+        cancellation.cancel_active();
         let handles: Vec<_> = active
             .get(session_id)
             .into_iter()
@@ -246,37 +270,15 @@ impl SharedState {
         handles
     }
 
-    pub fn is_request_cancelled(&self, session_id: &str, captured: u64) -> bool {
-        let epochs = self.7.lock().expect("request epoch mutex poisoned");
-        let closed = self.3.lock().expect("session cancellation mutex poisoned");
-        let current = epochs.get(session_id).copied().unwrap_or(0);
-        closed.contains(session_id) || current == u64::MAX || current != captured
-    }
-
-    pub fn is_session_cancelled(&self, session_id: &str) -> bool {
-        self.3
-            .lock()
-            .expect("session cancellation mutex poisoned")
-            .contains(session_id)
-    }
-
-    pub fn clear_session_cancelled(&self, session_id: &str) {
-        let _epochs = self.7.lock().expect("request epoch mutex poisoned");
-        self.3
-            .lock()
-            .expect("session cancellation mutex poisoned")
-            .remove(session_id);
-    }
-
     pub fn set_profile_epoch(&self, profile_id: &str, epoch: u64) {
-        self.5
+        self.4
             .lock()
             .expect("profile epoch mutex poisoned")
             .insert(profile_id.to_string(), epoch);
     }
 
     pub fn current_profile_epoch(&self, profile_id: &str) -> u64 {
-        self.5
+        self.4
             .lock()
             .expect("profile epoch mutex poisoned")
             .get(profile_id)
@@ -295,7 +297,7 @@ impl SharedState {
                 current.checked_add(1)
             })
             .expect("request registration IDs exhausted");
-        self.4
+        self.3
             .lock()
             .expect("active request mutex poisoned")
             .entry(session_id.to_string())
@@ -305,7 +307,7 @@ impl SharedState {
     }
 
     pub fn end_container_request(&self, session_id: &str, registration: u64) {
-        let mut active = self.4.lock().expect("active request mutex poisoned");
+        let mut active = self.3.lock().expect("active request mutex poisoned");
         let Some(handles) = active.get_mut(session_id) else {
             return;
         };
@@ -320,7 +322,7 @@ impl SharedState {
         profile_id: &str,
         session_id: &str,
     ) -> Vec<ContainerHandle> {
-        self.4
+        self.3
             .lock()
             .expect("active request mutex poisoned")
             .get(session_id)
@@ -339,7 +341,7 @@ impl SharedState {
         profile_id: &str,
         session_id: &str,
     ) -> Vec<ContainerHandle> {
-        let active = self.4.lock().expect("active request mutex poisoned");
+        let active = self.3.lock().expect("active request mutex poisoned");
         let handles: Vec<ContainerHandle> = active
             .get(session_id)
             .map(|handles| {
@@ -357,7 +359,7 @@ impl SharedState {
     }
 
     pub fn begin_interactive_execution(&self, profile_id: &str) {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let state = states.entry(profile_id.to_string()).or_default();
         state.pending_interactive = state.pending_interactive.saturating_add(1);
         for background in &state.active_background {
@@ -367,14 +369,14 @@ impl SharedState {
     }
 
     pub fn activate_interactive_execution(&self, profile_id: &str) {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let state = states.entry(profile_id.to_string()).or_default();
         state.pending_interactive = state.pending_interactive.saturating_sub(1);
         state.active_interactive = state.active_interactive.saturating_add(1);
     }
 
     pub fn cancel_pending_interactive_execution(&self, profile_id: &str) {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let Some(state) = states.get_mut(profile_id) else {
             return;
         };
@@ -388,7 +390,7 @@ impl SharedState {
     }
 
     pub fn end_interactive_execution(&self, profile_id: &str) {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let Some(state) = states.get_mut(profile_id) else {
             return;
         };
@@ -402,7 +404,7 @@ impl SharedState {
     }
 
     pub fn background_execution_can_start(&self, profile_id: &str) -> bool {
-        self.6
+        self.5
             .lock()
             .expect("execution state mutex poisoned")
             .get(profile_id)
@@ -414,7 +416,7 @@ impl SharedState {
         profile_id: &str,
         handle: ContainerHandle,
     ) -> Option<Arc<AtomicBool>> {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let state = states.entry(profile_id.to_string()).or_default();
         if state.pending_interactive > 0 || state.active_interactive > 0 {
             return None;
@@ -428,7 +430,7 @@ impl SharedState {
     }
 
     pub fn end_background_execution(&self, profile_id: &str, handle: &ContainerHandle) {
-        let mut states = self.6.lock().expect("execution state mutex poisoned");
+        let mut states = self.5.lock().expect("execution state mutex poisoned");
         let Some(state) = states.get_mut(profile_id) else {
             return;
         };
@@ -447,6 +449,20 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_exhaustion_permanently_cancels_requests() {
+        let session = SessionCancellation {
+            epoch: AtomicU64::new(u64::MAX - 1),
+            ..Default::default()
+        };
+        let before = session.epoch();
+        session.cancel_active();
+        session.cancel_active();
+        assert_eq!(session.epoch(), u64::MAX);
+        assert!(session.is_cancelled(before));
+        assert!(session.is_cancelled(session.epoch()));
+    }
 
     #[test]
     fn registration_allocator_stops_before_reusing_an_id() {

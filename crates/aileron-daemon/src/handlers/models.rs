@@ -749,8 +749,7 @@ impl VarlinkInterface for ModelsHandler {
 
                 let mut cancelled_sessions = Vec::new();
                 for session_id in &active_sessions {
-                    request_execution::mark_session_closed(&self.state, session_id);
-                    if let Some(session) = guard.sessions.remove(session_id.as_str()) {
+                    if let Some(session) = guard.remove_session(session_id.as_str()) {
                         cancelled_sessions.push(session);
                     }
                 }
@@ -1310,12 +1309,12 @@ async fn list_runtime_images_for_state(
     state: &SharedState,
 ) -> anyhow::Result<(Vec<OciRuntimeImage>, i64)> {
     let (usage, store) = runtime_image_snapshot(state).await;
+    let stored = stored_aileron_runtime_images(&store)?;
+    schedule_runtime_update_checks(state, &stored).await;
     let update_checks = {
         let guard = state.0.lock().await;
         guard.runtime_update_checks.clone()
     };
-    let stored = stored_aileron_runtime_images(&store)?;
-    schedule_runtime_update_checks(state, &stored, &update_checks).await;
     let cache_bytes = directory_size_bytes(&store.join("cache")).unwrap_or(0);
     Ok((
         build_aileron_runtime_images(stored, &usage, &update_checks),
@@ -1424,7 +1423,7 @@ fn runtime_image_cached_status(
         };
     };
 
-    if !cached.checking && runtime_update_check_expired(cached) {
+    if cached.claim.is_none() && runtime_update_check_expired(cached) {
         return RuntimeImageUpdateCheck {
             available: false,
             status: "checking for updates".to_string(),
@@ -1432,7 +1431,7 @@ fn runtime_image_cached_status(
     }
 
     RuntimeImageUpdateCheck {
-        available: cached.available && !cached.checking,
+        available: cached.available && cached.claim.is_none(),
         status: cached.status.clone(),
     }
 }
@@ -1444,26 +1443,18 @@ fn runtime_update_check_expired(cached: &CachedRuntimeUpdateCheck) -> bool {
     chrono::Utc::now().signed_duration_since(cached.checked_at) >= ttl
 }
 
-async fn schedule_runtime_update_checks(
-    state: &SharedState,
-    images: &[StoredRuntimeImage],
-    update_checks: &HashMap<String, CachedRuntimeUpdateCheck>,
-) {
+async fn schedule_runtime_update_checks(state: &SharedState, images: &[StoredRuntimeImage]) {
     for image in images {
         if image.source == "system" || !remote_tag_is_checkable(&image.image_ref) {
             continue;
         }
-        let Some(local_digest) = image.digest.clone() else {
+        let Some(local_digest) = image.digest.as_deref() else {
             continue;
         };
-        if let Some(check) = update_checks.get(&image.image_ref)
-            && check.local_digest == local_digest
-            && (check.checking || !runtime_update_check_expired(check))
-        {
+        let Some(claim) = claim_runtime_update_check(state, &image.image_ref, local_digest).await
+        else {
             continue;
-        }
-
-        mark_runtime_update_checking(state, &image.image_ref, &local_digest).await;
+        };
         let state = state.clone();
         let image_ref = image.image_ref.clone();
         tokio::spawn(async move {
@@ -1474,58 +1465,59 @@ async fn schedule_runtime_update_checks(
             .await
             .map_err(|error| anyhow::anyhow!("runtime update check task failed: {error}"))
             .and_then(|result| result);
-            finish_runtime_update_check(&state, &image_ref, &local_digest, result).await;
+            finish_runtime_update_check(&state, &image_ref, claim, result).await;
         });
     }
 }
 
-async fn mark_runtime_update_checking(state: &SharedState, image_ref: &str, local_digest: &str) {
+async fn claim_runtime_update_check(
+    state: &SharedState,
+    image_ref: &str,
+    local_digest: &str,
+) -> Option<Uuid> {
     let mut guard = state.0.lock().await;
+    if let Some(check) = guard.runtime_update_checks.get(image_ref)
+        && check.local_digest == local_digest
+        && (check.claim.is_some() || !runtime_update_check_expired(check))
+    {
+        return None;
+    }
+    let claim = Uuid::new_v4();
     guard.runtime_update_checks.insert(
         image_ref.to_string(),
         CachedRuntimeUpdateCheck {
             local_digest: local_digest.to_string(),
             available: false,
             status: "checking for updates".to_string(),
-            checking: true,
+            claim: Some(claim),
             checked_at: chrono::Utc::now(),
         },
     );
+    Some(claim)
 }
 
 async fn finish_runtime_update_check(
     state: &SharedState,
     image_ref: &str,
-    local_digest: &str,
+    claim: Uuid,
     result: anyhow::Result<String>,
 ) {
-    let check = match result {
-        Ok(remote_digest) if remote_digest == local_digest => CachedRuntimeUpdateCheck {
-            local_digest: local_digest.to_string(),
-            available: false,
-            status: "up to date".to_string(),
-            checking: false,
-            checked_at: chrono::Utc::now(),
-        },
-        Ok(_) => CachedRuntimeUpdateCheck {
-            local_digest: local_digest.to_string(),
-            available: true,
-            status: "update available".to_string(),
-            checking: false,
-            checked_at: chrono::Utc::now(),
-        },
-        Err(_) => CachedRuntimeUpdateCheck {
-            local_digest: local_digest.to_string(),
-            available: false,
-            status: "update check failed".to_string(),
-            checking: false,
-            checked_at: chrono::Utc::now(),
-        },
-    };
     let mut guard = state.0.lock().await;
-    guard
-        .runtime_update_checks
-        .insert(image_ref.to_string(), check);
+    let Some(check) = guard.runtime_update_checks.get_mut(image_ref) else {
+        return;
+    };
+    if check.claim != Some(claim) {
+        return;
+    }
+    let (available, status) = match result {
+        Ok(remote_digest) if remote_digest == check.local_digest => (false, "up to date"),
+        Ok(_) => (true, "update available"),
+        Err(_) => (false, "update check failed"),
+    };
+    check.available = available;
+    check.status = status.to_owned();
+    check.claim = None;
+    check.checked_at = chrono::Utc::now();
 }
 
 #[cfg(test)]
@@ -3980,8 +3972,6 @@ mod tests {
             Default::default(),
             Default::default(),
             Default::default(),
-            Default::default(),
-            Default::default(),
         )
     }
 
@@ -5306,6 +5296,39 @@ mod tests {
         assert_eq!(status.status, "installed: digest unavailable");
     }
 
+    #[tokio::test]
+    async fn only_the_current_runtime_update_claim_can_finish() {
+        let state = install_test_state();
+        let image = "ghcr.io/example/runtime:cpu";
+        let (first, duplicate) = tokio::join!(
+            claim_runtime_update_check(&state, image, "a"),
+            claim_runtime_update_check(&state, image, "a"),
+        );
+        let first = first.xor(duplicate).expect("exactly one check claimed");
+        let second = claim_runtime_update_check(&state, image, "b")
+            .await
+            .unwrap();
+        let current = claim_runtime_update_check(&state, image, "a")
+            .await
+            .unwrap();
+        finish_runtime_update_check(&state, image, first, Ok("old".into())).await;
+        assert_eq!(
+            state.0.lock().await.runtime_update_checks[image].claim,
+            Some(current)
+        );
+        finish_runtime_update_check(&state, image, current, Ok("a".into())).await;
+        finish_runtime_update_check(&state, image, second, Ok("old".into())).await;
+        assert!(
+            claim_runtime_update_check(&state, image, "a")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            state.0.lock().await.runtime_update_checks[image].status,
+            "up to date"
+        );
+    }
+
     #[test]
     fn remote_tag_cached_status_checks_when_no_cache_exists() {
         let image = StoredRuntimeImage {
@@ -5341,7 +5364,7 @@ mod tests {
             local_digest: "sha256:abc".to_string(),
             available: true,
             status: "update available".to_string(),
-            checking: false,
+            claim: None,
             checked_at: chrono::Utc::now(),
         };
 
@@ -5367,7 +5390,7 @@ mod tests {
             local_digest: "sha256:old".to_string(),
             available: true,
             status: "update available".to_string(),
-            checking: false,
+            claim: None,
             checked_at: chrono::Utc::now(),
         };
 
@@ -5393,7 +5416,7 @@ mod tests {
             local_digest: "sha256:abc".to_string(),
             available: false,
             status: "up to date".to_string(),
-            checking: false,
+            claim: None,
             checked_at: chrono::Utc::now()
                 - chrono::Duration::from_std(RUNTIME_UPDATE_CHECK_TTL).unwrap()
                 - chrono::Duration::seconds(1),

@@ -40,10 +40,7 @@ impl VarlinkInterface for SessionsHandler {
                         use_case,
                         profile_id,
                         unused_profile_id,
-                    } => {
-                        request_execution::mark_session_closed(&self.state, &session_id);
-                        (app_id, use_case, profile_id, unused_profile_id)
-                    }
+                    } => (app_id, use_case, profile_id, unused_profile_id),
                 }
             };
             request_execution::terminate_active_container_handles_for_session(
@@ -95,10 +92,11 @@ fn active_sessions(guard: &crate::state::Inner) -> Vec<SessionInfo> {
 }
 
 fn kill_session(guard: &mut crate::state::Inner, session_id: &str) -> KillSessionResult {
-    let session = match guard.sessions.remove(session_id) {
+    let session = match guard.remove_session(session_id) {
         Some(s) => s,
         None => return KillSessionResult::NotFound,
     };
+
     session.tools.lock().unwrap().cancel();
     let profile_still_used = guard
         .sessions
@@ -155,6 +153,7 @@ mod tests {
         Session {
             prompt_grants: Default::default(),
             numbered_requests: Default::default(),
+            cancellation: Default::default(),
             tools: Default::default(),
             session_id: session_id.to_string(),
             app_id: "org.aileron.Test".to_string(),
@@ -210,6 +209,21 @@ mod tests {
         actual.sort();
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn removed_session_cancellation_lives_only_as_long_as_its_requests() {
+        let mut inner = test_inner();
+        let original = session("a", "profile");
+        let weak = std::sync::Arc::downgrade(&original.cancellation);
+        let request = request_execution::RequestCancellation::new(&original.cancellation, None);
+        inner.sessions.insert("a".into(), original);
+        kill_session(&mut inner, "a");
+        inner.sessions.insert("a".into(), session("a", "profile"));
+        assert!(request.is_cancelled());
+        assert!(!inner.sessions["a"].cancellation.is_closed());
+        drop(request);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
