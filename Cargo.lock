@@ -37,6 +37,7 @@ version = "0.1.0"
 dependencies = [
  "aileron-ipc",
  "aileron-varlink",
+ "aileronctl",
  "anyhow",
  "chrono",
  "gio",
@@ -117,6 +118,7 @@ dependencies = [
  "hegeltest",
  "serde",
  "serde_json",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -182,6 +184,18 @@ dependencies = [
  "serde_json",
  "varlink",
  "varlink_generator",
+]
+
+[[package]]
+name = "aileronctl"
+version = "0.1.0"
+dependencies = [
+ "aileron-ipc",
+ "aileron-varlink",
+ "clap",
+ "gio",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,4 +1,4 @@
-use aileron_varlink::aileron_Models::InstallStatus;
+use aileron_varlink::{SUPPORTED_USE_CASES as USE_CASES, aileron_Models::InstallStatus};
 use gtk4::prelude::*;
 use gtk4::{Box, Button, Label, ListBox, Orientation, ScrolledWindow};
 use libadwaita::prelude::*;
@@ -6,24 +6,6 @@ use libadwaita::{ActionRow, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
 use super::install_is_terminal_status;
-
-const USE_CASES: &[&str] = &[
-    "language.summarize",
-    "language.translate",
-    "language.rephrase",
-    "language.classify",
-    "language.extract",
-    "language.analyze",
-    "language.embed",
-    "speech.transcribe",
-    "speech.translate",
-    "speech.synthesize",
-    "vision.describe",
-    "vision.detect",
-    "vision.segment",
-    "vision.depth",
-    "vision.ocr",
-];
 
 #[derive(Default)]
 pub struct OverviewPage {
@@ -162,6 +144,36 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
     grid.append(&scroll);
     group.add(&grid);
     page.add(&group);
+
+    let diagnostics = PreferencesGroup::new();
+    let row = ActionRow::builder()
+        .title("Local diagnostics")
+        .subtitle("Check the portal, daemon and task availability. No model is run or downloaded.")
+        .build();
+    let copy = Button::with_label("Copy diagnostics");
+    copy.set_valign(gtk4::Align::Center);
+    row.add_suffix(&copy);
+    diagnostics.add(&row);
+    page.add(&diagnostics);
+    let weak_row = row.downgrade();
+    copy.connect_clicked(move |button| {
+        let Some(row) = weak_row.upgrade() else {
+            return;
+        };
+        button.set_sensitive(false);
+        row.set_subtitle("Checking local setup…");
+        let button = button.clone();
+        glib::spawn_future_local(async move {
+            match gio::spawn_blocking(aileronctl::doctor).await {
+                Ok(report) => {
+                    button.clipboard().set_text(&report.text);
+                    row.set_subtitle("Diagnostics copied to the clipboard.");
+                }
+                Err(_) => row.set_subtitle("Could not collect diagnostics. Try again."),
+            }
+            button.set_sensitive(true);
+        });
+    });
 
     OverviewWidgets {
         readiness_value,

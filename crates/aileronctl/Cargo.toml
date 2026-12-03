@@ -1,0 +1,15 @@
+[package]
+name = "aileronctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aileron-ipc.workspace = true
+aileron-varlink.workspace = true
+clap.workspace = true
+gio.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"

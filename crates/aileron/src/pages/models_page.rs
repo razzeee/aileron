@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use aileron_varlink::aileron_Models::InstallStatus;
+use aileron_varlink::{SUPPORTED_USE_CASES as USE_CASES, aileron_Models::InstallStatus};
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
@@ -16,24 +16,6 @@ use libadwaita::{
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
 use super::{format_duration, format_speed, install_is_terminal_status, source_label};
-
-const USE_CASES: &[&str] = &[
-    "language.summarize",
-    "language.translate",
-    "language.rephrase",
-    "language.classify",
-    "language.extract",
-    "language.analyze",
-    "language.embed",
-    "speech.transcribe",
-    "speech.translate",
-    "speech.synthesize",
-    "vision.describe",
-    "vision.detect",
-    "vision.segment",
-    "vision.depth",
-    "vision.ocr",
-];
 
 pub struct ModelsPage;
 

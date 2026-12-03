@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+pub use aileron_varlink::SUPPORTED_USE_CASES;
 use anyhow::{Context, Result, bail};
 use llmfit_core::{Capability, LlmModel, ModelFormat, UseCase};
 use serde::Deserialize;
@@ -1098,24 +1099,6 @@ pub fn validate_use_cases(use_cases: &[String]) -> Result<()> {
     }
     Ok(())
 }
-
-pub const SUPPORTED_USE_CASES: &[&str] = &[
-    "language.summarize",
-    "language.translate",
-    "language.rephrase",
-    "language.classify",
-    "language.extract",
-    "language.analyze",
-    "language.embed",
-    "speech.transcribe",
-    "speech.translate",
-    "speech.synthesize",
-    "vision.describe",
-    "vision.detect",
-    "vision.segment",
-    "vision.depth",
-    "vision.ocr",
-];
 
 fn validate_artifact(artifact: &ManifestArtifact) -> Result<()> {
     if !artifact.role.is_empty() {

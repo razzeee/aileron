@@ -20,6 +20,14 @@ For a persistent installation, see the [user service and install paths](distro-p
 To try classification, install `elephant-1-q4-k-m`, assign it to `language.classify`,
 and select **Classify** on the demo’s Text page.
 
+Run `./target/release/aileronctl doctor` in the same login as the app, or select
+**Overview → Copy diagnostics** in the manager. Both check the active portal,
+local helper executables, daemon connectivity, and the profile and runtime
+available to the manager for each task. Neither downloads a model, starts a
+session, or sends the report anywhere. The report omits paths, model and app
+IDs, and raw service errors. The CLI exits with status 1 for a failed check;
+unassigned optional tasks alone do not cause failure.
+
 ## Enable the experimental portal
 
 In another terminal, build the patched frontend. Its build requires Meson

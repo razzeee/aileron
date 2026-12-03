@@ -10,6 +10,7 @@ Package these binaries from the Rust workspace:
 |---|---|
 | `aileron-daemon` | User service, Varlink API, model/runtime manager, OCI bundle launcher |
 | `aileron` | GTK/libadwaita management UI |
+| `aileronctl` | Local diagnostics CLI (no GTK or display required) |
 | `aileron-demo` | Optional demo app |
 
 The daemon and portal are useful without the management UI on headless or minimal installs.
@@ -71,6 +72,7 @@ Suggested install locations:
 |---|---|
 | `target/release/aileron-daemon` | `/usr/bin/aileron-daemon` |
 | `target/release/aileron` | `/usr/bin/aileron` |
+| `target/release/aileronctl` | `/usr/bin/aileronctl` |
 | `target/release/aileron-demo` | `/usr/bin/aileron-demo` |
 | `systemd/aileron-daemon.service` | `/usr/lib/systemd/user/aileron-daemon.service` |
 | `manifests/` | `/usr/share/aileron/manifests/` |

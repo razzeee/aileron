@@ -143,11 +143,12 @@ jobs:
         run: >
           cargo clippy --locked
           -p aileron
+          -p aileronctl
           -p aileron-demo
           -- -D warnings
 
       - name: cargo test (display-independent UI tests)
-        run: cargo test --locked -p aileron -p aileron-demo
+        run: cargo test --locked -p aileron -p aileronctl -p aileron-demo
 
   model-portals:
     name: Patched frontend and real stub stack
