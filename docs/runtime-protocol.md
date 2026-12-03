@@ -20,12 +20,13 @@ overall startup deadline.
 ## Frames and file descriptors
 
 - Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
-- Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data. Return errors using the `aileron.Runtime.Failed` error with the error fields in `parameters`.
+- Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data.
 - Send media bytes using `SCM_RIGHTS` with the frame. Replace `audio` and `image` inputs, including multimodal parts, with `{"fd":0,"size":12345}` (zero-based fd index, exact byte length). Nonempty PCM replies also use this shape. A large structured-generation `result` can instead be carried in `result_fd` as a UTF-8 attachment; the decoded result retains its operation-specific schema.
 - A file must be sealed against writes, growth and shrinkage. Read from offset zero without changing the sender's offset. Limit each attachment to 64 MiB (256 KiB for synthesized PCM), total attachments to 512 MiB and 253 fds per frame, and the control frame to 128 MiB. Close received descriptors including on errors. No path supplied by a runtime is opened on the host.
 - Requests with more than 253 media parts may pack several parts into one sealed file. A reference with `offset` names the byte range `[offset, offset + size)` within that file. Validate the range before reading; references without `offset` must match the entire file.
 - For `aileron.Runtime` calls, preserve the request `id` in every response,
-  send `done: true` on the final response, and use
+  send `done: true` on the final response, and return errors using
+  `aileron.Runtime.Failed` with
   `{"id":"...","error":"code","reason":"human-readable detail","done":true}`
   as the error parameters.
 - Do not write protocol messages to stderr.

@@ -148,10 +148,16 @@ pub fn probe_runtime(
     )?;
     let (reply, _) =
         read_frame_after(socket, wait_for_reply)?.context("runtime closed the protocol socket")?;
-    let interfaces = reply["parameters"]["interfaces"]
-        .as_array()
-        .context("invalid Varlink GetInfo reply")?;
-    Ok(interfaces.iter().any(|name| name == "aileron.Runtime"))
+    let reply: varlink::Reply =
+        serde_json::from_value(reply).context("invalid Varlink GetInfo reply")?;
+    ensure!(
+        reply.error.is_none() && reply.continues != Some(true),
+        "invalid Varlink GetInfo reply"
+    );
+    let info: varlink::ServiceInfo =
+        serde_json::from_value(reply.parameters.context("invalid Varlink GetInfo reply")?)
+            .context("invalid Varlink GetInfo reply")?;
+    Ok(info.interfaces.iter().any(|name| name == "aileron.Runtime"))
 }
 
 fn read_frame_after(
@@ -644,6 +650,24 @@ pub fn read_event(socket: &UnixStream) -> Result<RuntimeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_probe_rejects_malformed_interface_names() {
+        let (client, server) = UnixStream::pair().unwrap();
+        write_frame(
+            &server,
+            &json!({"parameters":{
+                "vendor":"Test", "product":"Test runtime", "version":"1",
+                "url":"https://example.org", "interfaces":[42]
+            }}),
+            &Attachments::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            probe_runtime(&client, || Ok(())).unwrap_err().to_string(),
+            "invalid Varlink GetInfo reply"
+        );
+    }
 
     #[test]
     fn adjacent_frames_keep_their_own_descriptors() {
