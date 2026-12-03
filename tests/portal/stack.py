@@ -106,7 +106,8 @@ def main():
     sys.path.insert(0, str(source))
     import dbus
     if args.systemone:
-        os.environ.setdefault("XDP_DBUS_TIMEOUT", "180000")
+        # A cold CPU run spends this budget on both model loading and inference.
+        os.environ.setdefault("XDP_DBUS_TIMEOUT", "360000")
     import tests.xdp_utils as xdp
 
     app_id = "org.aileron.StackTest"
@@ -203,16 +204,19 @@ def main():
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
+        def copy_executable(executable, rootfs, executable_path):
+            shutil.copy2(executable, rootfs / executable_path)
+            libraries = subprocess.check_output(["ldd", str(executable)], text=True)
+            assert "not found" not in libraries, libraries
+            for library in set(re.findall(r"/[^\s()]+", libraries)):
+                path = rootfs / library.lstrip("/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(library, path)
+
         rootfs = root / "oci/rootfs/aileron_stub_ci"
         rootfs.mkdir(parents=True)
         stub = binaries / "aileron-runtime-stub"
-        shutil.copy2(stub, rootfs / "entrypoint")
-        libraries = subprocess.check_output(["ldd", str(stub)], text=True)
-        assert "not found" not in libraries, libraries
-        for library in set(re.findall(r"/[^\s()]+", libraries)):
-            destination = rootfs / library.lstrip("/")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(library, destination)
+        copy_executable(stub, rootfs, "entrypoint")
         for directory in ("proc", "tmp", "dev/shm", "model"):
             (rootfs / directory).mkdir(parents=True, exist_ok=True)
 
@@ -242,7 +246,19 @@ def main():
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
         else:
+            legacy = rootfs.parent / "aileron_legacy_ci"
+            for directory in ("bin", "proc", "tmp", "dev/shm", "model"):
+                (legacy / directory).mkdir(parents=True, exist_ok=True)
+            copy_executable(Path("/bin/sh"), legacy, "bin/sh")
+            entrypoint = legacy / "entrypoint"
+            entrypoint.write_text(
+                "#!/bin/sh\n"
+                "printf '[legacy-runtime] ready\\n' >&2\n"
+                "while IFS= read -r line; do :; done\n"
+            )
+            entrypoint.chmod(0o755)
             classify_profile = dict(profile, profile_id="ci-classify", runtime_id="systemone",
+                                    runtime_images=[dict(variant="cpu", image_ref="aileron/legacy:ci")],
                                     use_cases=["language.classify"])
             (data / "profiles/ci-classify.json").write_text(json.dumps(classify_profile))
             assignments["language.classify"] = "ci-classify"
@@ -334,6 +350,20 @@ def main():
                 assert 0 <= answers["urgent"]["noul"] <= 1 and 0 <= answers["priority"]["score"] <= 2, answers
                 session.session_interface.Close(timeout=5)
                 print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
+            else:
+                created = create_session(bus, "legacy_classify", task="language.classify")
+                assert created.response == 0, created
+                session = xdp.Session.from_response(bus, created)
+                result = xdp.Request(bus, interface).call(
+                    "StreamClassify", session_handle=session.handle,
+                    text="Please refund the duplicate charge.",
+                    questions_json='{"urgent":{"type":"noul","instructions":"Is immediate action required?"}}',
+                    options={},
+                )
+                assert result.response == 2, result
+                assert "update the runtime image" in result.results.get("error", ""), result
+                session.session_interface.Close(timeout=5)
+                print("PASS: incompatible cached runtime returns an update error through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",
                 app_id=app_id,

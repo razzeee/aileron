@@ -32,6 +32,7 @@ pub const MAX_AUDIO_CHUNK_DECODED_BYTES: usize = 256 * 1024;
 pub const MAX_AUDIO_CHANNELS: i64 = 2;
 pub const MAX_AUDIO_SAMPLE_RATE: i64 = 192_000;
 pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const RUNTIME_PROTOCOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const MIN_AUDIO_SAMPLE_RATE: i64 = 8_000;
 const NVIDIA_DRIVER_LIBRARIES: &[&str] = &[
     "libcuda.so.1",
@@ -330,6 +331,37 @@ pub(crate) fn is_runtime_ready_record(line: &str) -> bool {
 }
 
 impl Container {
+    fn check_runtime_protocol(&self, deadline: std::time::Instant) -> Result<()> {
+        let timeout = RUNTIME_PROTOCOL_TIMEOUT.min(
+            deadline
+                .checked_duration_since(std::time::Instant::now())
+                .context("container startup timed out")?,
+        );
+        self.socket.set_read_timeout(Some(timeout))?;
+        self.socket.set_write_timeout(Some(timeout))?;
+        let result = (|| {
+            aileron_runtime_wire::write_frame(
+                &self.socket,
+                &serde_json::json!({"method": "org.varlink.service.GetInfo"}),
+                &Default::default(),
+            )?;
+            let (reply, _) = aileron_runtime_wire::read_frame(&self.socket)?
+                .context("runtime closed the protocol socket")?;
+            anyhow::ensure!(
+                reply["parameters"]["interfaces"]
+                    .as_array()
+                    .is_some_and(|interfaces| interfaces
+                        .iter()
+                        .any(|name| name == "aileron.Runtime")),
+                "runtime did not advertise aileron.Runtime"
+            );
+            Ok(())
+        })();
+        self.socket.set_read_timeout(None)?;
+        self.socket.set_write_timeout(None)?;
+        result.context("runtime protocol is incompatible; update the runtime image")
+    }
+
     fn call(&self, req: &ContainerRequest, media: Option<InputMedia<'_>>) -> Result<()> {
         let (frame, files) = aileron_runtime_wire::prepare_call(serde_json::to_value(req)?, media)?;
         aileron_runtime_wire::write_frame(&self.socket, &frame, &files)
@@ -556,7 +588,9 @@ impl Container {
             }
         });
 
-        if let Err(error) = wait_for_runtime_ready(&ready_rx, &mut should_continue, deadline) {
+        let readiness = wait_for_runtime_ready(&ready_rx, &mut should_continue, deadline)
+            .and_then(|()| container.check_runtime_protocol(deadline));
+        if let Err(error) = readiness {
             container.process.terminate();
             container.process.wait_terminated_blocking();
             return Err(error);

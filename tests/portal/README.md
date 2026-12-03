@@ -19,7 +19,9 @@ GLib 2.88 or newer is also required. Nothing is installed into system directorie
 For a local CPU classification check, add `--systemone MODEL_DIR ROOTFS` to the stack command.
 `MODEL_DIR` must contain the pinned Elephant `model.gguf`; `ROOTFS` must be the unpacked
 System One CPU image. This exercises manifest installation, automatic assignment and all
-three decision types through the public portal.
+three decision types through the public portal. The harness allows six minutes
+for a portal response in this mode. Override that client-side wait with
+`XDP_DBUS_TIMEOUT` (milliseconds); the daemon's startup limit is separate.
 
 ## Coverage
 
@@ -39,6 +41,7 @@ and uses the real frontend, daemon, and compiled Rust stub
 inside the daemon's real crun container wrapper. Its CI checks cover:
 
 - Persisted permission denial returned through public D-Bus, with no daemon session.
+- A cached runtime without Varlink returns an update error through public D-Bus.
 - Permission grant through the management API followed by public session creation.
 - Language `StreamResponse` tokens, request/session correlation and terminal success.
 - Guided snapshots, terminal tool calls, and `StreamSubmitToolResultsGuided`
