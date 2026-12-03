@@ -26,7 +26,7 @@ use tts::{CancellationToken, PcmFanout, PwPlayback, WavSink, run_ordered_synthes
 use zbus::block_on;
 use zbus::{OwnedVariant, Variant};
 
-const APP_ID: &str = "org.aileron.Demo";
+const APP_ID: &str = "io.github.razzeee.aileron.Demo";
 static PORTAL: OnceLock<Client> = OnceLock::new();
 static USE_BACKGROUND_EXECUTION: AtomicBool = AtomicBool::new(false);
 
@@ -130,6 +130,7 @@ pub struct AppWidgets;
 
 pub fn run() {
     libadwaita::init().expect("failed to initialise libadwaita");
+    gtk4::Window::set_default_icon_name(APP_ID);
     let app = RelmApp::new(APP_ID);
     app.run::<AppModel>(());
 }
@@ -887,7 +888,9 @@ fn friendly_error_text(message: &str) -> String {
 
 fn concise_error(message: &str) -> String {
     if message == "app id is required" {
-        return "The portal could not identify Aileron Demo. Install its org.aileron.Demo.desktop entry or launch it from the desktop menu.".to_string();
+        return format!(
+            "The portal could not identify Aileron Demo. Install its {APP_ID}.desktop entry and relaunch the demo."
+        );
     }
 
     if message.contains("org.freedesktop.portal.Desktop")

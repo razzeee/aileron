@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.razzeee.aileron.Demo</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Aileron Demo</name>
+  <summary>Try local text, speech and vision models</summary>
+  <developer id="io.github.razzeee">
+    <name>razze</name>
+  </developer>
+  <description>
+    <p>
+      Summarize an article, transcribe a recording or describe an image
+      using the models you have set up in Aileron. Each example requests a
+      task through the experimental desktop portal, just as another app would.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.razzeee.aileron.Demo.desktop</launchable>
+  <provides>
+    <binary>aileron-demo</binary>
+  </provides>
+  <url type="homepage">https://github.com/razzeee/aileron</url>
+  <url type="bugtracker">https://github.com/razzeee/aileron/issues</url>
+  <content_rating type="oars-1.1"/>
+</component>

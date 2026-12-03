@@ -101,6 +101,16 @@ and the AppStream component in
 `io.github.razzeee.aileron`. Include them with the UI binary and use the distribution's
 usual icon and desktop database triggers.
 
+Stage the optional demo in its own package with the same layout:
+
+```sh
+cargo build --locked --release -p aileron-demo
+DESTDIR="$pkgdir" PREFIX=/usr sh crates/aileron-demo/install.sh target/release/aileron-demo
+```
+
+Its desktop files use `io.github.razzeee.aileron.Demo`, the ID the demo
+registers with the host portal.
+
 ## Package manifests, runtimes and models
 
 Distributions should normally ship runtime manifests and the curated model manifest catalog. Distributions may also ship read-only runtime rootfs trees and model weights for offline systems.
@@ -111,6 +121,7 @@ Recommended package split:
 |---|---|---|
 | `aileron-daemon` | daemon binary, user service, Varlink support files | Depends on `skopeo` and `crun` |
 | `aileron` | management UI, launcher, icon and AppStream metainfo | Uses `aileron-daemon`; optional on minimal/headless systems |
+| `aileron-demo` | demo, launcher, icons and AppStream metainfo | Uses the model portals; optional |
 | `aileron-manifests` | curated model and runtime manifests under `/usr/share/aileron/manifests/` | Recommended default catalog package |
 | `aileron-runtimes-*` | optional runtime manifests or pre-rendered rootfs trees | Use this when the distro wants offline runtime availability or curated image refs |
 | `aileron-models-*` | optional model manifests and model weights when license/size policy allows | Keep large or restricted models opt-in |

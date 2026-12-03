@@ -14,8 +14,8 @@ this repository and is not ready for production use.
 
 Follow the [development setup](docs/development.md) to build Aileron and enable
 the portal. Open `aileron` to install a profile and assign it to
-`language.summarize`. Run `cargo run -p aileron-demo`, enter an article and
-select **Summarize**.
+`language.summarize`. [Install and open Aileron Demo](docs/development.md#run-the-demo),
+enter an article and select **Summarize**.
 
 To try the portal without downloading a model, run the
 [integration tests with the stub runtime](tests/portal/README.md).

@@ -65,10 +65,46 @@ You can also run `./target/release/aileron` directly.
 ## Run the demo
 
 In the manager, install a profile that supports `language.summarize` and
-assign it to that task. Run
-`cargo run -p aileron-demo` and select **Summarize**. On first use, the portal
+assign it to that task. Install the demo for the current user:
+
+```sh
+PREFIX="$HOME/.local" sh crates/aileron-demo/install.sh target/release/aileron-demo
+```
+
+With `~/.local/bin` on the desktop session's `PATH`, open **Aileron Demo**
+from the application menu. You can also use `cargo run -p aileron-demo`
+with the desktop entry installed so the host portal can identify the app.
+Enter an article in **Text lab** and select **Summarize**. On first use, the portal
 asks whether the app can generate text. You can change the decision on the
 Permissions page.
+
+### Build the sandboxed demo
+
+To try the same demo as a Flatpak, run these commands from the repository
+root with the `flathub` remote configured. Regenerate the Cargo sources
+whenever `Cargo.lock` changes.
+
+```sh
+flatpak install --user flathub org.flatpak.Builder
+demo=crates/aileron-demo/flatpak
+flatpak run --command=flatpak-cargo-generator org.flatpak.Builder \
+    Cargo.lock -o "$demo/cargo-sources.json"
+flatpak run org.flatpak.Builder --user --install-deps-from=flathub \
+    --state-dir=target/flatpak-builder --force-clean --install \
+    target/flatpak-demo "$demo/io.github.razzeee.aileron.Demo.yml"
+flatpak run io.github.razzeee.aileron.Demo
+```
+
+The sandbox and native builds use the same portal identity. If you previously
+used `org.aileron.Demo`, its grants **and denials** still belong to that ID.
+Expect a fresh consent prompt; deny again if you want to keep access blocked.
+Installed models and task assignments are shared daemon state and remain available.
+
+Flatpak treats the new ID as a separate app. Installing it leaves the old app
+and its data in `~/.var/app/org.aileron.Demo/` alone. Per-app Flatpak overrides
+and sandbox preferences do not carry over. Review any old overrides with
+`flatpak override --user --show org.aileron.Demo` and reapply the ones you
+want for the new ID. To set a speech provider or voice, see below.
 
 ### Read summaries aloud
 
@@ -81,13 +117,13 @@ The demo Flatpak can use host eSpeak, Piper and Mimic 3 providers. For another
 provider, replace `PROVIDER_BUS_NAME` with its exact session bus name:
 
 ```sh
-flatpak override --user --talk-name=PROVIDER_BUS_NAME org.aileron.Demo
+flatpak override --user --talk-name=PROVIDER_BUS_NAME io.github.razzeee.aileron.Demo
 ```
 
 Flatpak keeps separate voice preferences. To copy the host's default voice:
 
 ```sh
-flatpak run --command=gsettings org.aileron.Demo set org.monotonous.libspiel default-voice \
+flatpak run --command=gsettings io.github.razzeee.aileron.Demo set org.monotonous.libspiel default-voice \
     "$(gsettings get org.monotonous.libspiel default-voice)"
 ```
 
