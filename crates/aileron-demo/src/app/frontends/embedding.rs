@@ -1,39 +1,17 @@
 use super::super::{EmbedEvent, embed_text, format_embedding, friendly_error};
 use super::scrollable_page;
 use gtk4::prelude::*;
-use gtk4::{Align, Box, Button, Label, Orientation, ScrolledWindow, Spinner, TextBuffer, TextView};
+use gtk4::{Align, Box, Button, Label, Orientation, Spinner, TextBuffer};
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = Box::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(12);
-    vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-
-    vbox.append(
-        &Label::builder()
-            .label("Turn text into an embedding vector through the language.embed portal path. Useful for semantic search, clustering, and retrieval.")
-            .xalign(0.0)
-            .wrap(true)
-            .build(),
+    let vbox = super::workspace(
+        "Turn text into a vector",
+        "An embedding represents meaning as numbers. Try a sentence to see the values an app could use for semantic search.",
     );
 
     let input_buffer = TextBuffer::new(None);
     input_buffer.set_text("The quick brown fox jumps over the lazy dog.");
-    let input_view = TextView::builder()
-        .buffer(&input_buffer)
-        .editable(true)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(false)
-        .build();
-    vbox.append(&Label::builder().label("Text to embed").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&input_view)
-            .min_content_height(120)
-            .build(),
-    );
+    vbox.append(&super::editor("Source Text", &input_buffer, true, 100));
 
     let button_row = Box::new(Orientation::Horizontal, 8);
     let embed_button = Button::builder()
@@ -76,27 +54,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     vbox.append(&status_row);
 
     let output_buffer = TextBuffer::new(None);
-    let output_view = TextView::builder()
-        .buffer(&output_buffer)
-        .editable(false)
-        .monospace(true)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(
-        &Label::builder()
-            .label("Embedding vector")
-            .xalign(0.0)
-            .build(),
-    );
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&output_view)
-            .min_content_height(200)
-            .vexpand(true)
-            .build(),
-    );
+    vbox.append(&super::result_panel(
+        "Embedding Vector",
+        &output_buffer,
+        200,
+    ));
+    status_row.set_visible(false);
 
     {
         let input_buffer = input_buffer.clone();
@@ -106,6 +69,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
         embed_button.connect_clicked(move |_| {
+            status_row.set_visible(true);
             let (start, end) = input_buffer.bounds();
             let text = input_buffer.text(&start, &end, false).trim().to_string();
             if text.is_empty() {

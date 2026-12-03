@@ -1,5 +1,4 @@
 use super::super::{ChatEvent, ChatMessage, friendly_error, guided_chat_turn};
-use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box, Button, CssProvider, Entry, FileDialog, Label, Orientation, ScrolledWindow, Spinner,
@@ -15,14 +14,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
     vbox.set_margin_bottom(12);
     vbox.set_margin_start(12);
     vbox.set_margin_end(12);
-
-    vbox.append(
-        &Label::builder()
-            .label("Send chat-shaped turns through guided language.extract responses with local memory.")
-            .xalign(0.0)
-            .wrap(true)
-            .build(),
-    );
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -52,25 +43,35 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_text.append(&status_title);
     status_text.append(&status_detail);
     status_row.append(&status_text);
-    vbox.append(&status_row);
 
     let chat_box = Box::new(Orientation::Vertical, 10);
     chat_box.set_margin_top(12);
     chat_box.set_margin_bottom(12);
     chat_box.set_margin_start(24);
     chat_box.set_margin_end(24);
-    chat_box.set_valign(Align::Start);
     chat_box.set_vexpand(true);
 
     render_chat(&chat_box, &[], None);
 
+    let transcript = Box::new(Orientation::Vertical, 12);
+    transcript.append(&chat_box);
+    transcript.append(&status_row);
     let chat_scroller = ScrolledWindow::builder()
-        .child(&chat_box)
-        .min_content_height(360)
+        .child(&transcript)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
         .hexpand(true)
         .vexpand(true)
         .build();
-    vbox.append(&chat_scroller);
+    let overlay = libadwaita::ToastOverlay::new();
+    overlay.set_child(Some(&chat_scroller));
+    overlay.set_vexpand(true);
+    vbox.append(&overlay);
+    status_row.set_visible(false);
+    status_detail.connect_label_notify(glib::clone!(
+        #[weak]
+        status_row,
+        move |_| status_row.set_visible(true)
+    ));
 
     let input_row = Box::new(Orientation::Horizontal, 8);
     let input_entry = Entry::builder()
@@ -81,22 +82,36 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .label("Send")
         .css_classes(vec!["suggested-action"])
         .build();
-    let clear_button = Button::with_label("Clear Chat");
+    let clear_button = Button::builder()
+        .icon_name("edit-clear-all-symbolic")
+        .tooltip_text("Clear conversation and memory")
+        .build();
+    let choose_image_button = Button::builder()
+        .icon_name("mail-attachment-symbolic")
+        .tooltip_text("Attach an image")
+        .build();
+    input_row.append(&choose_image_button);
     input_row.append(&input_entry);
     input_row.append(&send_button);
     input_row.append(&clear_button);
     vbox.append(&input_row);
 
     let attachment_row = Box::new(Orientation::Horizontal, 8);
-    let choose_image_button = Button::with_label("Choose Image");
-    let clear_image_button = Button::with_label("Clear Image");
+    let clear_image_button = Button::builder()
+        .icon_name("edit-clear-symbolic")
+        .tooltip_text("Remove attached image")
+        .build();
     clear_image_button.set_sensitive(false);
     let attachment_label = Label::builder()
-        .label("No image attached.")
+        .label("")
         .xalign(0.0)
         .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::Middle)
         .build();
-    attachment_row.append(&choose_image_button);
+    clear_image_button
+        .bind_property("sensitive", &clear_image_button, "visible")
+        .sync_create()
+        .build();
     attachment_row.append(&clear_image_button);
     attachment_row.append(&attachment_label);
     vbox.append(&attachment_row);
@@ -112,20 +127,27 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let selected_image = selected_image.clone();
         let attachment_label = attachment_label.clone();
         let clear_image_button = clear_image_button.clone();
-        choose_image_button.connect_clicked(move |_| {
+        let overlay = overlay.downgrade();
+        choose_image_button.connect_clicked(move |button| {
             let dialog = FileDialog::builder().title("Choose chat image").build();
             let selected_image = selected_image.clone();
             let attachment_label = attachment_label.clone();
             let clear_image_button = clear_image_button.clone();
+            let overlay = overlay.clone();
             dialog.open(
-                None::<&gtk4::Window>,
+                button.root().and_downcast::<gtk4::Window>().as_ref(),
                 None::<&gio::Cancellable>,
                 move |result| {
                     let Ok(file) = result else {
                         return;
                     };
+                    let Some(overlay) = overlay.upgrade() else {
+                        return;
+                    };
                     let Some(path) = file.path() else {
-                        attachment_label.set_text("Could not read selected image path.");
+                        overlay.add_toast(libadwaita::Toast::new(
+                            "Could not read selected image path.",
+                        ));
                         return;
                     };
                     match std::fs::read(&path) {
@@ -134,8 +156,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             attachment_label.set_text(&format!("Attached: {}", path.display()));
                             clear_image_button.set_sensitive(true);
                         }
-                        Ok(_) => attachment_label.set_text("Selected image is empty."),
-                        Err(e) => attachment_label.set_text(&format!("Could not read image: {e}")),
+                        Ok(_) => {
+                            overlay.add_toast(libadwaita::Toast::new("Selected image is empty."))
+                        }
+                        Err(e) => overlay.add_toast(libadwaita::Toast::new(&format!(
+                            "Could not read image: {e}"
+                        ))),
                     }
                 },
             );
@@ -148,8 +174,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let clear_image_button_for_click = clear_image_button.clone();
         clear_image_button.connect_clicked(move |_| {
             *selected_image.borrow_mut() = None;
-            attachment_label.set_text("No image attached.");
-            clear_image_button_for_click.set_sensitive(false);
+            clear_attachment(&attachment_label, &clear_image_button_for_click);
         });
     }
 
@@ -169,6 +194,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_spinner = status_spinner.clone();
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
+        let overlay = overlay.downgrade();
         send_button_for_click.connect_clicked(move |_| {
             let text = input_entry.text().trim().to_string();
             if text.is_empty() {
@@ -179,15 +205,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
             send_button.set_sensitive(false);
             clear_button.set_sensitive(false);
             choose_image_button.set_sensitive(false);
-            clear_image_button.set_sensitive(false);
             status_spinner.start();
             status_title.set_text("Starting guided chat turn");
             status_detail.set_text("Sending history and memory through StreamRespondGuided...");
 
             let image = selected_image.borrow_mut().take();
-            if image.is_some() {
-                attachment_label.set_text("Image attached to this turn.");
-            }
+            clear_attachment(&attachment_label, &clear_image_button);
             history.borrow_mut().push(ChatMessage {
                 role: "user".to_string(),
                 content: if image.is_some() {
@@ -210,13 +233,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let send_button_for_rx = send_button.clone();
             let clear_button_for_rx = clear_button.clone();
             let choose_image_button_for_rx = choose_image_button.clone();
-            let clear_image_button_for_rx = clear_image_button.clone();
-            let attachment_label_for_rx = attachment_label.clone();
             let status_spinner_for_rx = status_spinner.clone();
             let status_title_for_rx = status_title.clone();
             let status_detail_for_rx = status_detail.clone();
+            let overlay = overlay.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-                loop {
+                let (title, error) = loop {
                     match rx.try_recv() {
                         Ok(ChatEvent::SessionReady(session)) => {
                             *session_for_rx.borrow_mut() = Some(session);
@@ -253,43 +275,37 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
                         }
                         Ok(ChatEvent::Error(message)) => {
-                            status_spinner_for_rx.stop();
-                            status_title_for_rx.set_text("Chat failed");
-                            status_detail_for_rx.set_text(&message);
-                            send_button_for_rx.set_sensitive(true);
-                            clear_button_for_rx.set_sensitive(true);
-                            choose_image_button_for_rx.set_sensitive(true);
-                            clear_image_button_for_rx.set_sensitive(false);
-                            attachment_label_for_rx.set_text("No image attached.");
-                            return glib::ControlFlow::Break;
+                            break ("Chat failed", Some(message));
                         }
                         Ok(ChatEvent::Done) => {
                             render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
-                            status_spinner_for_rx.stop();
-                            status_title_for_rx.set_text("Response complete");
-                            send_button_for_rx.set_sensitive(true);
-                            clear_button_for_rx.set_sensitive(true);
-                            choose_image_button_for_rx.set_sensitive(true);
-                            clear_image_button_for_rx.set_sensitive(false);
-                            attachment_label_for_rx.set_text("No image attached.");
-                            return glib::ControlFlow::Break;
+                            break ("Response complete", None);
                         }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            return glib::ControlFlow::Continue;
+                        }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                            status_spinner_for_rx.stop();
-                            status_title_for_rx.set_text("Chat interrupted");
-                            status_detail_for_rx
-                                .set_text("The chat response channel closed unexpectedly.");
-                            send_button_for_rx.set_sensitive(true);
-                            clear_button_for_rx.set_sensitive(true);
-                            choose_image_button_for_rx.set_sensitive(true);
-                            clear_image_button_for_rx.set_sensitive(false);
-                            attachment_label_for_rx.set_text("No image attached.");
-                            return glib::ControlFlow::Break;
+                            break (
+                                "Chat interrupted",
+                                Some("The chat response channel closed unexpectedly.".into()),
+                            );
                         }
                     }
+                };
+                status_title_for_rx.set_text(title);
+                if let Some(error) = error {
+                    status_detail_for_rx.set_text(&error);
+                    if let Some(overlay) = overlay.upgrade() {
+                        overlay.add_toast(libadwaita::Toast::new(&format!(
+                            "{title}. See the status below the conversation."
+                        )));
+                    }
                 }
-                glib::ControlFlow::Continue
+                status_spinner_for_rx.stop();
+                send_button_for_rx.set_sensitive(true);
+                clear_button_for_rx.set_sensitive(true);
+                choose_image_button_for_rx.set_sensitive(true);
+                glib::ControlFlow::Break
             });
 
             let error_tx = tx.clone();
@@ -327,8 +343,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
             history.borrow_mut().clear();
             memory.borrow_mut().clear();
             *selected_image.borrow_mut() = None;
-            attachment_label.set_text("No image attached.");
-            clear_image_button.set_sensitive(false);
+            clear_attachment(&attachment_label, &clear_image_button);
             render_chat(&chat_box, &history.borrow(), None);
             status_spinner.stop();
             status_title.set_text("Ready");
@@ -336,7 +351,16 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    scrollable_page(&vbox)
+    libadwaita::Clamp::builder()
+        .maximum_size(760)
+        .child(&vbox)
+        .build()
+        .upcast()
+}
+
+fn clear_attachment(label: &Label, remove: &Button) {
+    label.set_text("");
+    remove.set_sensitive(false);
 }
 
 fn install_chat_css() {
@@ -347,10 +371,6 @@ fn install_chat_css() {
     let provider = CssProvider::new();
     provider.load_from_string(
         r#"
-        .chat-empty-state {
-            color: alpha(currentColor, 0.65);
-        }
-
         .chat-bubble {
             border-radius: 18px;
             padding: 10px 13px;
@@ -383,13 +403,11 @@ fn render_chat(chat_box: &Box, history: &[ChatMessage], pending_assistant: Optio
     }
 
     if history.is_empty() && pending_assistant.is_none() {
-        let empty_state = Label::builder()
-            .label("No messages yet.")
-            .halign(Align::Center)
-            .valign(Align::Center)
-            .vexpand(true)
-            .css_classes(vec!["chat-empty-state"])
-            .build();
+        let empty_state = libadwaita::StatusPage::builder()
+            .icon_name("user-available-symbolic")
+            .title("Start a conversation")
+            .description("Tell the model a detail, then ask a follow-up that uses it. Clearing the conversation also clears its memory.")
+            .vexpand(true).build();
         chat_box.append(&empty_state);
         return;
     }

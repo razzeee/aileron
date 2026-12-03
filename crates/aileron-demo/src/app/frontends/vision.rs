@@ -8,7 +8,7 @@ use base64::Engine as _;
 use gtk4::prelude::*;
 use gtk4::{
     Align, AspectFrame, Box, Button, DrawingArea, FileDialog, GestureClick, Label, Orientation,
-    ScrolledWindow, Spinner, TextBuffer, TextView, cairo, gdk,
+    Spinner, TextBuffer, cairo, gdk,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -20,19 +20,12 @@ enum PromptEditMode {
 }
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = Box::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(12);
-    vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-
-    vbox.append(
-        &Label::builder()
-            .label("Describe, extract text from, or segment an image through the vision portal path. Select a PNG/JPEG file.")
-            .xalign(0.0)
-            .wrap(true)
-            .build(),
+    let page = super::workspace(
+        "Explore an image",
+        "Choose a PNG or JPEG to read its text, identify objects or estimate depth.",
     );
+    let vbox = Box::new(Orientation::Vertical, 12);
+    vbox.set_visible(false);
 
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
     let selected_image_size = Rc::new(RefCell::new(None::<(i32, i32)>));
@@ -44,8 +37,16 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let segment_prompts = Rc::new(RefCell::new(Vec::<VisionPointPromptDbus>::new()));
     let prompt_edit_mode = Rc::new(RefCell::new(PromptEditMode::Add));
 
-    let button_row = Box::new(Orientation::Horizontal, 8);
-    let choose_button = Button::with_label("Choose Image");
+    let button_row = libadwaita::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .build();
+    let choose_button = Button::builder()
+        .label("Choose Image…")
+        .halign(Align::Start)
+        .css_classes(["pill", "suggested-action"])
+        .build();
+    page.append(&choose_button);
     let describe_button = Button::builder()
         .label("Describe Image")
         .css_classes(vec!["suggested-action"])
@@ -55,19 +56,18 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let depth_button = Button::with_label("Estimate Depth");
     let ocr_button = Button::with_label("Extract Text");
     let action_buttons = Rc::new(vec![
+        choose_button.clone(),
         describe_button.clone(),
         ocr_button.clone(),
         detect_button.clone(),
         segment_button.clone(),
         depth_button.clone(),
     ]);
-    button_row.append(&choose_button);
     button_row.append(&describe_button);
     button_row.append(&ocr_button);
     button_row.append(&detect_button);
     button_row.append(&segment_button);
     button_row.append(&depth_button);
-    vbox.append(&button_row);
 
     let selected_label = Label::builder()
         .label("No file selected. Choose an image.")
@@ -76,7 +76,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     vbox.append(&selected_label);
 
-    let prompt_mode_row = Box::new(Orientation::Horizontal, 8);
+    let prompt_mode_row = libadwaita::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .build();
     let prompt_mode_label = Label::builder()
         .label("Prompt mode: Add points")
         .xalign(0.0)
@@ -86,7 +89,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
     prompt_mode_row.append(&prompt_mode_label);
     prompt_mode_row.append(&add_prompt_button);
     prompt_mode_row.append(&remove_prompt_button);
-    vbox.append(&prompt_mode_row);
     {
         let prompt_edit_mode = prompt_edit_mode.clone();
         let prompt_mode_label = prompt_mode_label.clone();
@@ -107,8 +109,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let overlay_area = DrawingArea::builder()
         .hexpand(true)
         .vexpand(true)
-        .width_request(560)
-        .height_request(320)
+        .height_request(160)
         .build();
     {
         let detections_overlay = detections_overlay.clone();
@@ -252,18 +253,11 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .hexpand(true)
         .build();
     image_frame.set_child(Some(&overlay_area));
-    vbox.append(
-        &Label::builder()
-            .label("Image preview, prompt selection, and depth map")
-            .xalign(0.0)
-            .build(),
-    );
 
     let depth_canvas = DrawingArea::builder()
         .hexpand(true)
         .vexpand(true)
-        .width_request(360)
-        .height_request(240)
+        .height_request(140)
         .build();
     {
         let depth_map = depth_map.clone();
@@ -304,31 +298,29 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .hexpand(true)
         .build();
     depth_frame.set_child(Some(&depth_canvas));
-    let preview_row = Box::new(Orientation::Horizontal, 12);
-    preview_row.append(&image_frame);
-    preview_row.append(&depth_frame);
-    vbox.append(&preview_row);
+    depth_frame.set_visible(false);
+    vbox.append(&image_frame);
+    vbox.append(
+        &gtk4::Expander::builder()
+            .label("Segmentation Points")
+            .child(&prompt_mode_row)
+            .build(),
+    );
 
     let instructions_buffer = TextBuffer::new(None);
-    let instructions_view = TextView::builder()
-        .buffer(&instructions_buffer)
-        .editable(true)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(false)
-        .build();
     vbox.append(
-        &Label::builder()
-            .label("Per-image instructions (optional)")
-            .xalign(0.0)
+        &gtk4::Expander::builder()
+            .label("Additional Instructions")
+            .child(&super::editor(
+                "Instructions",
+                &instructions_buffer,
+                true,
+                80,
+            ))
             .build(),
     );
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&instructions_view)
-            .min_content_height(80)
-            .build(),
-    );
+    vbox.append(&button_row);
+    page.append(&vbox);
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -360,92 +352,25 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_text.append(&status_title);
     status_text.append(&status_detail);
     status_row.append(&status_text);
-    vbox.append(&status_row);
+    status_row.set_visible(false);
+    page.append(&status_row);
+    page.append(&depth_frame);
 
     let description_buffer = TextBuffer::new(None);
-    let description_view = TextView::builder()
-        .buffer(&description_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Description").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&description_view)
-            .min_content_height(160)
-            .vexpand(true)
-            .build(),
-    );
-
     let ocr_buffer = TextBuffer::new(None);
-    let ocr_view = TextView::builder()
-        .buffer(&ocr_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Extracted text").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&ocr_view)
-            .min_content_height(140)
-            .vexpand(true)
-            .build(),
-    );
-
     let detections_buffer = TextBuffer::new(None);
-    let detections_view = TextView::builder()
-        .buffer(&detections_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Detections").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&detections_view)
-            .min_content_height(140)
-            .vexpand(true)
-            .build(),
-    );
-
     let masks_buffer = TextBuffer::new(None);
-    let masks_view = TextView::builder()
-        .buffer(&masks_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Masks").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&masks_view)
-            .min_content_height(120)
-            .vexpand(true)
-            .build(),
-    );
-
     let depth_buffer = TextBuffer::new(None);
-    let depth_view = TextView::builder()
-        .buffer(&depth_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Depth map").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&depth_view)
-            .min_content_height(120)
-            .vexpand(true)
-            .build(),
-    );
+    let outputs = [
+        ("Description", description_buffer.clone()),
+        ("Extracted Text", ocr_buffer.clone()),
+        ("Detected Objects", detections_buffer.clone()),
+        ("Masks", masks_buffer.clone()),
+        ("Depth Map", depth_buffer.clone()),
+    ];
+    for (title, buffer) in &outputs {
+        page.append(&super::result_panel(title, buffer, 120));
+    }
 
     {
         let selected_image = selected_image.clone();
@@ -463,7 +388,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let segment_prompts = segment_prompts.clone();
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
-        choose_button.connect_clicked(move |_| {
+        choose_button.connect_clicked(move |button| {
             let dialog = FileDialog::builder().title("Choose image").build();
             let selected_image = selected_image.clone();
             let selected_image_size = selected_image_size.clone();
@@ -480,13 +405,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let segment_prompts = segment_prompts.clone();
             let status_title = status_title.clone();
             let status_detail = status_detail.clone();
+            let status_row = status_row.clone();
+            let workspace = vbox.clone();
+            let outputs = outputs.clone();
             dialog.open(
-                None::<&gtk4::Window>,
+                button.root().and_downcast::<gtk4::Window>().as_ref(),
                 None::<&gio::Cancellable>,
                 move |result| {
                     let Ok(file) = result else {
                         return;
                     };
+                    status_row.set_visible(true);
                     let Some(path) = file.path() else {
                         status_title.set_text("Could not read image");
                         status_detail.set_text("Selected file has no local filesystem path.");
@@ -496,23 +425,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
                         Ok(bytes) => {
                             let Some((surface, width, height)) = image_surface_from_bytes(&bytes)
                             else {
-                                *selected_image.borrow_mut() = None;
-                                *selected_image_size.borrow_mut() = None;
-                                *selected_image_surface.borrow_mut() = None;
-                                detections_overlay.borrow_mut().clear();
-                                masks_overlay.borrow_mut().clear();
-                                mask_surfaces.borrow_mut().clear();
-                                *depth_map.borrow_mut() = None;
-                                segment_prompts.borrow_mut().clear();
-                                overlay_area.queue_draw();
-                                depth_canvas.queue_draw();
-                                selected_label.set_text("No file selected. Choose an image.");
                                 status_title.set_text("Could not preview image");
                                 status_detail
                                     .set_text("Selected file could not be decoded as PNG or JPEG.");
                                 return;
                             };
                             *selected_image_size.borrow_mut() = Some((width, height));
+                            workspace.set_visible(true);
+                            depth_frame.set_visible(false);
+                            for (_, buffer) in &outputs {
+                                buffer.set_text("");
+                            }
                             *selected_image_surface.borrow_mut() = Some(surface);
                             image_frame.set_ratio(aspect_ratio(width, height));
                             depth_frame.set_ratio(aspect_ratio(width, height));
@@ -524,7 +447,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             segment_prompts.borrow_mut().clear();
                             overlay_area.queue_draw();
                             depth_canvas.queue_draw();
-                            selected_label.set_text(&format!("Selected: {}", path.display()));
+                            selected_label.set_text(&file.basename().unwrap_or(path).to_string_lossy());
                             status_title.set_text("Image selected");
                             status_detail.set_text(
                                 "Click the preview to choose a segmentation point, or use the center default.",
@@ -951,6 +874,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             status_spinner.start();
                         }
                         Ok(VisionEvent::Depth(depth)) => {
+                            depth_frame.set_visible(true);
                             depth_buffer.set_text(&format_depth(&depth));
                             depth_frame.set_ratio(aspect_ratio(depth.width, depth.height));
                             *depth_map.borrow_mut() = Some(depth);
@@ -999,7 +923,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    scrollable_page(&vbox)
+    scrollable_page(&page)
 }
 
 fn buffer_text(buffer: &TextBuffer) -> String {

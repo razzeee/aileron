@@ -7,12 +7,8 @@ use aileron_portal_client::{
     ToolCall, VisionDepthMap, VisionDetection, VisionMask, string_option as string_option_value,
 };
 use gtk4::prelude::*;
-use gtk4::{Button, DropDown, Label};
 use libadwaita::prelude::*;
-use libadwaita::{
-    ApplicationWindow, HeaderBar, OverlaySplitView, ToolbarView, ViewStack, ViewSwitcherSidebar,
-    WindowTitle,
-};
+use libadwaita::{ApplicationWindow, HeaderBar, NavigationPage, NavigationView, ToolbarView};
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -145,8 +141,10 @@ impl SimpleComponent for AppModel {
     fn init_root() -> Self::Root {
         ApplicationWindow::builder()
             .title("Aileron Demo")
-            .default_width(860)
-            .default_height(560)
+            .default_width(840)
+            .default_height(720)
+            .width_request(360)
+            .height_request(294)
             .build()
     }
 
@@ -168,131 +166,68 @@ impl SimpleComponent for AppModel {
 }
 
 fn build_window(window: &ApplicationWindow) {
-    let stack = ViewStack::new();
-
-    let overview_page = stack.add_titled(
-        &frontends::overview::build_page(&stack),
-        Some("overview"),
-        "Lab overview",
+    let mode = gio::SimpleAction::new_stateful(
+        "background",
+        None,
+        &USE_BACKGROUND_EXECUTION
+            .load(Ordering::Relaxed)
+            .to_variant(),
     );
-    overview_page.set_icon_name(Some("view-grid-symbolic"));
-    let text_page = stack.add_titled(&frontends::text::build_page(), Some("text"), "Text lab");
-    let reasoning_page = stack.add_titled(
-        &frontends::reasoning::build_page(),
-        Some("reasoning"),
-        "Reasoning lab",
-    );
-    reasoning_page.set_icon_name(Some("dialog-question-symbolic"));
-    text_page.set_icon_name(Some("text-x-generic-symbolic"));
-    let chat_page = stack.add_titled(&frontends::chat::build_page(), Some("chat"), "Chat lab");
-    chat_page.set_icon_name(Some("user-available-symbolic"));
-    let tool_page = stack.add_titled(&frontends::tool::build_page(), Some("tools"), "Tool lab");
-    tool_page.set_icon_name(Some("applications-system-symbolic"));
-    let speech_page = stack.add_titled(
-        &frontends::speech::build_page(),
-        Some("speech"),
-        "Speech lab",
-    );
-    speech_page.set_icon_name(Some("audio-input-microphone-symbolic"));
-    let vision_page = stack.add_titled(
-        &frontends::vision::build_page(),
-        Some("vision"),
-        "Vision lab",
-    );
-    vision_page.set_icon_name(Some("image-x-generic-symbolic"));
-    let embed_page = stack.add_titled(
-        &frontends::embedding::build_page(),
-        Some("embed"),
-        "Embeddings",
-    );
-    embed_page.set_icon_name(Some("emblem-documents-symbolic"));
-    stack.set_visible_child_name("overview");
-
-    let sidebar = ViewSwitcherSidebar::builder().stack(&stack).build();
-
-    let split_view = OverlaySplitView::new();
-    split_view.set_min_sidebar_width(190.0);
-    split_view.set_max_sidebar_width(240.0);
-    split_view.set_show_sidebar(true);
-
-    let sidebar_header = HeaderBar::new();
-    let hide_sidebar_button = Button::builder()
-        .icon_name("sidebar-show-symbolic")
-        .tooltip_text("Toggle sidebar")
-        .build();
-    {
-        let split_view = split_view.clone();
-        hide_sidebar_button.connect_clicked(move |_| {
-            split_view.set_show_sidebar(false);
-        });
-    }
-    sidebar_header.pack_start(&hide_sidebar_button);
-    sidebar_header.set_title_widget(Some(&Label::new(None)));
-    let sidebar_view = ToolbarView::new();
-    sidebar_view.add_top_bar(&sidebar_header);
-    sidebar_view.set_content(Some(&sidebar));
-
-    let content_header = HeaderBar::new();
-    let show_sidebar_button = Button::builder()
-        .icon_name("sidebar-show-symbolic")
-        .tooltip_text("Toggle sidebar")
-        .build();
-    {
-        let split_view = split_view.clone();
-        show_sidebar_button.connect_clicked(move |_| {
-            split_view.set_show_sidebar(true);
-        });
-    }
-    content_header.pack_start(&show_sidebar_button);
-    let execution_mode_dropdown = DropDown::from_strings(&["Interactive", "Background"]);
-    execution_mode_dropdown.set_tooltip_text(Some("Execution mode sent with portal requests"));
-    execution_mode_dropdown.set_selected(if USE_BACKGROUND_EXECUTION.load(Ordering::Relaxed) {
-        1
-    } else {
-        0
+    mode.connect_change_state(|action, value| {
+        if let Some(value) = value.and_then(|v| v.get::<bool>()) {
+            USE_BACKGROUND_EXECUTION.store(value, Ordering::Relaxed);
+            action.set_state(&value.to_variant());
+        }
     });
-    execution_mode_dropdown.connect_selected_notify(|dropdown| {
-        USE_BACKGROUND_EXECUTION.store(dropdown.selected() == 1, Ordering::Relaxed);
-    });
-    content_header.pack_end(&execution_mode_dropdown);
-    let title = WindowTitle::builder()
-        .title("Lab overview")
-        .subtitle("Aileron demo")
+    window.add_action(&mode);
+    let menu = gio::Menu::new();
+    menu.append(Some("Request Background Execution"), Some("win.background"));
+    let navigation = NavigationView::builder()
+        .hhomogeneous(false)
+        .vhomogeneous(false)
         .build();
-    let title_for_stack = title.clone();
-    stack.connect_visible_child_name_notify(move |stack| {
-        title_for_stack.set_title(match stack.visible_child_name().as_deref() {
-            Some("overview") => "Lab overview",
-            Some("reasoning") => "Reasoning lab",
-            Some("text") => "Text lab",
-            Some("chat") => "Chat lab",
-            Some("tools") => "Tool lab",
-            Some("speech") => "Speech lab",
-            Some("vision") => "Vision lab",
-            Some("embed") => "Embeddings",
-            _ => "Aileron demo",
-        });
-    });
-    content_header.set_title_widget(Some(&title));
-    let content_view = ToolbarView::new();
-    content_view.add_top_bar(&content_header);
-    content_view.set_content(Some(&stack));
-
-    split_view.set_sidebar(Some(&sidebar_view));
-    split_view.set_content(Some(&content_view));
-    {
-        let show_sidebar_button = show_sidebar_button.clone();
-        split_view.connect_show_sidebar_notify(move |split_view| {
-            show_sidebar_button.set_visible(!split_view.shows_sidebar());
-        });
+    let compact = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 620sp").unwrap(),
+    );
+    for (tag, title, child) in [
+        (
+            "overview",
+            "Aileron Demo",
+            frontends::overview::build_page(&compact),
+        ),
+        ("text", "Text", frontends::text::build_page()),
+        ("speech", "Audio", frontends::speech::build_page()),
+        ("vision", "Image", frontends::vision::build_page()),
+        ("chat", "Conversation", frontends::chat::build_page()),
+        ("reasoning", "Reasoning", frontends::reasoning::build_page()),
+        ("tools", "Tool Calls", frontends::tool::build_page()),
+        ("embed", "Embeddings", frontends::embedding::build_page()),
+    ] {
+        let header = HeaderBar::new();
+        header.pack_end(
+            &gtk4::MenuButton::builder()
+                .icon_name("open-menu-symbolic")
+                .tooltip_text("Main Menu")
+                .menu_model(&menu)
+                .build(),
+        );
+        let toolbar = ToolbarView::new();
+        toolbar.add_top_bar(&header);
+        toolbar.set_content(Some(&child));
+        navigation.add(
+            &NavigationPage::builder()
+                .tag(tag)
+                .title(title)
+                .child(&toolbar)
+                .build(),
+        );
     }
-    show_sidebar_button.set_visible(false);
-
-    window.set_content(Some(&split_view));
+    window.add_breakpoint(compact);
+    window.set_content(Some(&navigation));
 }
 
 fn fetch_article_text(url: &str) -> anyhow::Result<String> {
-    let response = reqwest::blocking::get(url)?;
+    let response = reqwest::blocking::get(url)?.error_for_status()?;
     let html = response.text()?;
     Ok(strip_html(&html))
 }
@@ -651,7 +586,7 @@ impl DemoMode {
     }
 
     fn prompt(&self, text: &str) -> String {
-        let trimmed = &text[..text.len().min(8192)];
+        let trimmed = &text[..text.floor_char_boundary(8192)];
         match self {
             DemoMode::Summarize => format!(
                 "Summarize the following article in 3-5 sentences. Return only the summary. Do not repeat or answer the instruction/question:\n\n{trimmed}"
@@ -1832,6 +1767,12 @@ mod tests {
     };
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn long_passage_stops_before_a_partial_character() {
+        let prefix = "a".repeat(8191);
+        assert_eq!(DemoMode::Classify.prompt(&format!("{prefix}é")), prefix);
+    }
 
     #[test]
     fn html_entities_are_decoded_once() {

@@ -10,18 +10,9 @@ use libadwaita::AlertDialog;
 use libadwaita::prelude::*;
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = Box::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(12);
-    vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-
-    vbox.append(
-        &Label::builder()
-            .label("A tiny app-owned agent loop: the local model may request a tool, but the app asks for approval before it validates and executes it.")
-            .xalign(0.0)
-            .wrap(true)
-            .build(),
+    let vbox = super::workspace(
+        "Give the model a tool",
+        "Pick an example and send a request. You decide whether each tool call can run.",
     );
 
     let case_dropdown = DropDown::from_strings(&ToolDemoCase::labels());
@@ -37,7 +28,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .label("Run Tool Demo")
         .css_classes(vec!["suggested-action"])
         .build();
-    let prompt_row = Box::new(Orientation::Horizontal, 8);
+    let prompt_row = Box::new(Orientation::Vertical, 8);
+    run_button.set_halign(Align::Start);
     prompt_row.append(&prompt_entry);
     prompt_row.append(&run_button);
     vbox.append(&prompt_row);
@@ -101,14 +93,14 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     vbox.append(
         &Label::builder()
-            .label("Agent loop trace")
+            .label("Tool Call History")
             .xalign(0.0)
             .build(),
     );
     vbox.append(
         &ScrolledWindow::builder()
             .child(&trace_view)
-            .min_content_height(380)
+            .min_content_height(180)
             .vexpand(true)
             .build(),
     );
