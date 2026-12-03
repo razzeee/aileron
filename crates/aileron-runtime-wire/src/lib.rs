@@ -152,6 +152,10 @@ pub fn probe_runtime(
     )?;
     let (reply, _) = read_frame_after(socket, wait_for_readable)?
         .context("runtime closed the protocol socket")?;
+    ensure!(
+        reply.is_object() && reply["parameters"].is_object(),
+        "invalid Varlink GetInfo reply"
+    );
     let reply: varlink::Reply =
         serde_json::from_value(reply).context("invalid Varlink GetInfo reply")?;
     ensure!(
@@ -440,9 +444,13 @@ pub fn next_request(socket: &UnixStream) -> Result<Option<(Value, Attachments)>>
             }
         } else {
             match frame["method"].as_str() {
-                Some(GET_INFO_METHOD) => json!({"parameters":{
-                "vendor":"Aileron","product":"Aileron runtime","version":env!("CARGO_PKG_VERSION"),
-                "url":"https://github.com/razzeee/aileron","interfaces":["org.varlink.service",RUNTIME_INTERFACE_NAME]}}),
+                Some(GET_INFO_METHOD) => json!({"parameters": varlink::ServiceInfo {
+                    vendor: "Aileron".into(),
+                    product: "Aileron runtime".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    url: "https://github.com/razzeee/aileron".into(),
+                    interfaces: vec!["org.varlink.service".into(), RUNTIME_INTERFACE_NAME.into()],
+                }}),
                 Some("org.varlink.service.GetInterfaceDescription")
                     if frame["parameters"]["interface"] == RUNTIME_INTERFACE_NAME =>
                 {
@@ -659,21 +667,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runtime_probe_rejects_malformed_interface_names() {
-        let (client, server) = UnixStream::pair().unwrap();
-        write_frame(
-            &server,
-            &json!({"parameters":{
+    fn runtime_probe_rejects_malformed_get_info_replies() {
+        let parameters = json!({
+            "vendor":"Test", "product":"Test runtime", "version":"1",
+            "url":"https://example.org", "interfaces":["org.varlink.service"]
+        });
+        for reply in [
+            json!({"parameters":{
                 "vendor":"Test", "product":"Test runtime", "version":"1",
                 "url":"https://example.org", "interfaces":[42]
             }}),
-            &Attachments::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            probe_runtime(&client, || Ok(())).unwrap_err().to_string(),
-            "invalid Varlink GetInfo reply"
-        );
+            json!({"parameters":["Test","Test runtime","1","https://example.org",["org.varlink.service"]]}),
+            json!([null, null, parameters]),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            write_frame(&server, &reply, &Attachments::default()).unwrap();
+            assert_eq!(
+                probe_runtime(&client, || Ok(())).unwrap_err().to_string(),
+                "invalid Varlink GetInfo reply"
+            );
+        }
     }
 
     #[test]

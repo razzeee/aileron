@@ -1,7 +1,8 @@
 # Portal integration tests
 
 Run from the repository root with system Python (dbus, dbusmock, PyGObject,
-pytest and UMockdev installed). The CI dependency list is in
+pytest and UMockdev installed). The default stack run also needs `/bin/bash`
+for its runtime fixtures. The CI dependency list is in
 `.github/workflows/ci.yml`. No display or downloaded model is required.
 
 ```sh
