@@ -32,7 +32,7 @@ impl SimpleComponent for ActivityPage {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let list_box = build_page(&page, sender.clone());
-        refresh_sessions(&list_box);
+        list_box.connect_map(refresh_sessions);
         ComponentParts {
             model: ActivityPage,
             widgets: ActivityWidgets { list_box },
@@ -46,7 +46,9 @@ impl SimpleComponent for ActivityPage {
     }
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        refresh_sessions(&widgets.list_box);
+        if widgets.list_box.is_mapped() {
+            refresh_sessions(&widgets.list_box);
+        }
     }
 }
 

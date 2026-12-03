@@ -99,6 +99,8 @@ method List() -> (profiles: []ProfileInfo)
 
 method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
+method CountInstalledRuntimeImages() -> (count: int)
+
 method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 
 method RemoveRuntimeImage(image_id: string, confirm_fallback: ?bool) -> ()

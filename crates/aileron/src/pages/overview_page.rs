@@ -9,12 +9,14 @@ use super::install_is_terminal_status;
 
 #[derive(Default)]
 pub struct OverviewPage {
-    summary: OverviewSummary,
+    summary: Option<OverviewSummary>,
+    loading: bool,
 }
 
 #[derive(Debug)]
 pub enum OverviewMsg {
     Refresh,
+    Loaded(OverviewSummary),
 }
 
 pub struct OverviewWidgets {
@@ -59,30 +61,54 @@ impl SimpleComponent for OverviewPage {
         }
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
+    fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         match msg {
-            OverviewMsg::Refresh => self.summary = load_summary(),
+            OverviewMsg::Refresh => {
+                if self.loading {
+                    return;
+                }
+                self.loading = true;
+                glib::spawn_future_local(async move {
+                    let summary = gio::spawn_blocking(load_summary).await.unwrap_or_else(|_| {
+                        OverviewSummary {
+                            errors: vec!["Could not load the overview.".into()],
+                            ..Default::default()
+                        }
+                    });
+                    sender.input(OverviewMsg::Loaded(summary));
+                });
+            }
+            OverviewMsg::Loaded(summary) => {
+                self.loading = false;
+                self.summary = Some(summary);
+            }
         }
     }
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        widgets.readiness_value.set_text(&format!(
-            "{} / {}",
-            self.summary.ready_tasks,
-            USE_CASES.len()
-        ));
+        clear_list(&widgets.details);
+        let Some(summary) = &self.summary else {
+            append_detail(
+                &widgets.details,
+                "Checking daemon status",
+                "You can copy diagnostics while the overview loads.",
+            );
+            return;
+        };
+        widgets
+            .readiness_value
+            .set_text(&format!("{} / {}", summary.ready_tasks, USE_CASES.len()));
         widgets
             .downloads_value
-            .set_text(&self.summary.active_downloads.to_string());
+            .set_text(&summary.active_downloads.to_string());
         widgets
             .runtimes_value
-            .set_text(&self.summary.runtime_images.to_string());
+            .set_text(&summary.runtime_images.to_string());
         widgets
             .sessions_value
-            .set_text(&self.summary.active_sessions.to_string());
+            .set_text(&summary.active_sessions.to_string());
 
-        clear_list(&widgets.details);
-        if self.summary.errors.is_empty() {
+        if summary.errors.is_empty() {
             append_detail(
                 &widgets.details,
                 "System reachable",
@@ -91,10 +117,10 @@ impl SimpleComponent for OverviewPage {
             append_detail(
                 &widgets.details,
                 "Permissions recorded",
-                &format!("{} app capability decisions", self.summary.permissions),
+                &format!("{} app capability decisions", summary.permissions),
             );
         } else {
-            for error in &self.summary.errors {
+            for error in &summary.errors {
                 append_detail(&widgets.details, "Needs attention", error);
             }
         }
@@ -216,9 +242,10 @@ fn metric_card(title: &str, value: &str) -> (Box, Label) {
 
 fn load_summary() -> OverviewSummary {
     let mut summary = OverviewSummary::default();
+    let connect = || aileron_ipc::client::connect_with_timeout(std::time::Duration::from_secs(3));
 
     use aileron_varlink::aileron_Models::VarlinkClientInterface as ModelsClient;
-    match aileron_ipc::client::connect() {
+    match connect() {
         Ok(conn) => {
             let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
             match client.list().call() {
@@ -251,7 +278,7 @@ fn load_summary() -> OverviewSummary {
     }
 
     use aileron_varlink::aileron_Sessions::VarlinkClientInterface as SessionsClient;
-    match aileron_ipc::client::connect() {
+    match connect() {
         Ok(conn) => {
             let mut client = aileron_varlink::aileron_Sessions::VarlinkClient::new(conn);
             match client.list_active().call() {
@@ -265,7 +292,7 @@ fn load_summary() -> OverviewSummary {
     }
 
     use aileron_varlink::aileron_Permissions::VarlinkClientInterface as PermissionsClient;
-    match aileron_ipc::client::connect() {
+    match connect() {
         Ok(conn) => {
             let mut client = aileron_varlink::aileron_Permissions::VarlinkClient::new(conn);
             match client.list_app_permissions().call() {
