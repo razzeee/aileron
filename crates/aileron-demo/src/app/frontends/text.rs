@@ -4,30 +4,46 @@ use super::super::{
     friendly_error, respond_text_task, summarize_streaming,
 };
 use super::scrollable_page;
-use gtk4::prelude::*;
-use gtk4::{
-    Align, Box, Button, CheckButton, DropDown, Entry, FileDialog, Label, Orientation, Spinner,
-    TextBuffer,
-};
+use gtk4::{Align, Box, Button, Entry, FileDialog, Label, Orientation, Spinner, TextBuffer};
+use libadwaita::prelude::*;
+use libadwaita::{ActionRow, ComboRow, PreferencesGroup, SwitchRow};
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let text_box = super::workspace(
-        "Work with a passage",
+        "Work With a Passage",
         "Try the field note below, paste your own text, or import an article.",
     );
     let source_buffer = TextBuffer::new(None);
     source_buffer.set_text("At dawn, volunteers counted swifts over the old station. They spotted 34 birds in twenty minutes, twice as many as last week. Most circled the east roof before flying towards the river. The group will return on Friday to check whether the new nesting boxes are in use.");
-    let source = super::editor("Source Text", &source_buffer, true, 110);
+    let source = super::editor("Source text", &source_buffer, true, 110);
     text_box.append(&source);
 
     let url_entry = Entry::builder()
         .placeholder_text("https://example.com/article")
         .hexpand(true)
         .build();
+    url_entry.update_property(&[gtk4::accessible::Property::Label("Article URL")]);
     let fetch_button = Button::with_label("Fetch");
+    fetch_button.set_sensitive(false);
+    url_entry.connect_changed(glib::clone!(
+        #[weak]
+        fetch_button,
+        move |entry| {
+            fetch_button.set_sensitive(!entry.text().trim().is_empty());
+        }
+    ));
+    url_entry.connect_activate(glib::clone!(
+        #[weak]
+        fetch_button,
+        move |_| {
+            if fetch_button.is_sensitive() {
+                fetch_button.emit_clicked();
+            }
+        }
+    ));
     let url_row = Box::new(Orientation::Horizontal, 8);
     url_row.append(&url_entry);
     url_row.append(&fetch_button);
@@ -41,42 +57,48 @@ pub(crate) fn build_page() -> gtk4::Widget {
     import.append(&fetch_error);
     text_box.append(
         &gtk4::Expander::builder()
-            .label("Import from a URL")
+            .label("Import From a URL")
             .child(&import)
             .build(),
     );
 
-    let mode_row = Box::new(Orientation::Horizontal, 8);
-    mode_row.append(&Label::builder().label("Task").xalign(0.0).build());
-    let mode_dropdown = DropDown::from_strings(&DemoMode::labels());
-    mode_dropdown.set_selected(DemoMode::Summarize.index());
-    mode_dropdown.set_hexpand(true);
-    mode_row.append(&mode_dropdown);
-    text_box.append(&mode_row);
+    let options = PreferencesGroup::new();
+    let mode_dropdown = ComboRow::builder()
+        .title("Task")
+        .model(&gtk4::StringList::new(&DemoMode::labels()))
+        .selected(DemoMode::Summarize.index())
+        .build();
+    options.add(&mode_dropdown);
 
-    let speak_response = CheckButton::with_label("Speak streaming summaries");
-    let keep_partial = CheckButton::with_label("Keep partial WAV when cancelled");
-    keep_partial.set_sensitive(false);
-    let choose_wav_button = Button::with_label("Choose WAV…");
-    choose_wav_button.set_sensitive(false);
-    let wav_label = Label::builder()
-        .label("Playback only")
-        .xalign(0.0)
-        .hexpand(true)
-        .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+    let speak_response = SwitchRow::builder().title("Read Summary Aloud").build();
+    options.add(&speak_response);
+    let keep_partial = SwitchRow::builder()
+        .title("Keep Recording if Cancelled")
         .build();
-    let speech_row = Box::new(Orientation::Vertical, 8);
-    speech_row.append(&speak_response);
-    let destination = Box::new(Orientation::Horizontal, 8);
-    destination.append(&choose_wav_button);
-    destination.append(&wav_label);
-    speech_row.append(&destination);
-    speech_row.append(&keep_partial);
-    let speech_options = gtk4::Expander::builder()
-        .label("Spoken Summary Options")
-        .child(&speech_row)
+    let choose_wav_button = Button::builder()
+        .label("Choose…")
+        .valign(Align::Center)
+        .tooltip_text("Choose WAV File")
         .build();
-    text_box.append(&speech_options);
+    let destination = ActionRow::builder()
+        .title("Recording")
+        .subtitle("Playback only")
+        .use_markup(false)
+        .build();
+    let playback_only = Button::builder()
+        .icon_name("edit-clear-symbolic")
+        .tooltip_text("Use Playback Only")
+        .valign(Align::Center)
+        .visible(false)
+        .build();
+    destination.add_suffix(&choose_wav_button);
+    destination.add_suffix(&playback_only);
+    destination.set_activatable_widget(Some(&choose_wav_button));
+    text_box.append(&options);
+    let recording_options = PreferencesGroup::new();
+    recording_options.add(&destination);
+    recording_options.add(&keep_partial);
+    text_box.append(&recording_options);
 
     let action_row = Box::new(Orientation::Horizontal, 8);
     let summarize_button = Button::builder()
@@ -92,34 +114,57 @@ pub(crate) fn build_page() -> gtk4::Widget {
     action_row.append(&summarize_button);
     action_row.append(&cancel_button);
     text_box.append(&action_row);
-    summarize_button
-        .bind_property("sensitive", &mode_dropdown, "sensitive")
-        .sync_create()
-        .build();
-    summarize_button
-        .bind_property("sensitive", &import, "sensitive")
-        .sync_create()
-        .build();
+    for settings in [
+        options.upcast_ref::<gtk4::Widget>(),
+        recording_options.upcast_ref(),
+        import.upcast_ref(),
+    ] {
+        summarize_button
+            .bind_property("sensitive", settings, "sensitive")
+            .sync_create()
+            .build();
+    }
 
     let wav_path = Rc::new(RefCell::new(None::<PathBuf>));
     let active_cancel = Rc::new(RefCell::new(None::<CancellationToken>));
 
-    {
-        let choose_wav_button = choose_wav_button.clone();
-        let keep_partial = keep_partial.clone();
-        speak_response.connect_toggled(move |toggle| {
-            choose_wav_button.set_sensitive(toggle.is_active());
-            keep_partial.set_sensitive(toggle.is_active());
-        });
-    }
-
+    speak_response
+        .bind_property("active", &recording_options, "visible")
+        .sync_create()
+        .build();
+    playback_only
+        .bind_property("visible", &keep_partial, "visible")
+        .sync_create()
+        .build();
     {
         let wav_path = Rc::clone(&wav_path);
-        let wav_label = wav_label.clone();
+        let destination = destination.downgrade();
+        let chooser = choose_wav_button.downgrade();
+        playback_only.connect_clicked(move |button| {
+            wav_path.replace(None);
+            if let Some(destination) = destination.upgrade() {
+                destination.set_subtitle("Playback only");
+                destination.set_tooltip_text(None);
+            }
+            button.set_visible(false);
+            if let Some(chooser) = chooser.upgrade() {
+                chooser.grab_focus();
+            }
+        });
+    }
+    {
+        let wav_path = Rc::clone(&wav_path);
+        let destination = destination.downgrade();
         choose_wav_button.connect_clicked(move |button| {
-            let dialog = FileDialog::builder().title("Save spoken summary").build();
+            let Some(destination) = destination.upgrade() else {
+                return;
+            };
+            let dialog = FileDialog::builder()
+                .title("Save Spoken Summary")
+                .initial_name("Summary.wav")
+                .build();
             let wav_path = Rc::clone(&wav_path);
-            let wav_label = wav_label.clone();
+            let playback_only = playback_only.clone();
             dialog.save(
                 button.root().and_downcast::<gtk4::Window>().as_ref(),
                 None::<&gio::Cancellable>,
@@ -128,10 +173,22 @@ pub(crate) fn build_page() -> gtk4::Widget {
                         return;
                     };
                     let Some(path) = file.path() else {
-                        wav_label.set_text("Selected destination is not a local file");
+                        let error = libadwaita::AlertDialog::builder()
+                            .heading("Choose a Local File")
+                            .body("Recordings can only be saved on this computer.")
+                            .build();
+                        error.add_response("ok", "OK");
+                        error.present(Some(&destination));
                         return;
                     };
-                    wav_label.set_text(&path.display().to_string());
+                    destination.set_subtitle(
+                        &path
+                            .file_name()
+                            .unwrap_or(path.as_os_str())
+                            .to_string_lossy(),
+                    );
+                    destination.set_tooltip_text(Some(&path.display().to_string()));
+                    playback_only.set_visible(true);
                     *wav_path.borrow_mut() = Some(path);
                 },
             );
@@ -141,16 +198,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     {
         let summarize_button = summarize_button.clone();
         let speak_response = speak_response.clone();
-        let choose_wav_button = choose_wav_button.clone();
-        let keep_partial = keep_partial.clone();
         mode_dropdown.connect_selected_notify(move |dropdown| {
             let mode = DemoMode::from_index(dropdown.selected()).unwrap_or(DemoMode::Summarize);
             summarize_button.set_label(mode.ready_label());
             let can_speak = matches!(mode, DemoMode::Summarize);
-            speech_options.set_visible(can_speak);
-            speak_response.set_sensitive(can_speak);
-            choose_wav_button.set_sensitive(can_speak && speak_response.is_active());
-            keep_partial.set_sensitive(can_speak && speak_response.is_active());
+            speak_response.set_visible(can_speak);
+            recording_options.set_visible(can_speak && speak_response.is_active());
         });
     }
 

@@ -40,7 +40,7 @@ struct SpeechUi {
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let vbox = super::workspace(
-        "Turn speech into text",
+        "Turn Speech Into Text",
         "Record a passage, then transcribe or translate it. For words as you speak, start a live transcript.",
     );
 

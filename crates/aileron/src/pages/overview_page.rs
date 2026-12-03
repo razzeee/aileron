@@ -125,27 +125,27 @@ impl SimpleComponent for OverviewPage {
         };
         let (title, description, action, destination) = match summary.profiles {
             None => (
-                "Model setup unavailable".into(),
-                "Start aileron-daemon, then refresh to check your setup.",
+                "Model Setup Unavailable".into(),
+                "Refresh to check again, or see Diagnostics below for details.",
                 "",
                 "",
             ),
             Some(ProfileCounts { installed: 0, .. }) => (
-                "Set up your first model".into(),
-                "Choose a profile for this computer. Apps can then use its assigned tasks offline.",
+                "Set Up Your First Model".into(),
+                "Install a profile so apps can use a model offline.",
                 "Browse Profiles",
                 "library",
             ),
             Some(ProfileCounts {
                 assigned_tasks: 0, ..
             }) => (
-                "Give apps a task to use".into(),
-                "Your models are installed. Assign a profile to a task to make it available to apps.",
+                "Assign Your First Task".into(),
+                "Choose an installed profile for the task you want apps to use.",
                 "Assign Tasks",
                 "tasks",
             ),
             Some(ProfileCounts { assigned_tasks, .. }) => (
-                format!("{assigned_tasks} of {} tasks assigned", USE_CASES.len()),
+                format!("{assigned_tasks} of {} Tasks Assigned", USE_CASES.len()),
                 "Apps can request these tasks using the models you chose for this computer.",
                 "Manage Tasks",
                 "tasks",
@@ -181,7 +181,7 @@ impl SimpleComponent for OverviewPage {
         clear_list(&widgets.details);
         widgets.details.set_visible(!summary.errors.is_empty());
         for error in &summary.errors {
-            append_detail(&widgets.details, "Needs attention", error);
+            append_detail(&widgets.details, "Needs Attention", error);
         }
     }
 }
@@ -196,7 +196,7 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
     let art = Image::from_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(
         include_bytes!("../../data/flight.svg"),
     )));
-    art.set_pixel_size(160);
+    art.set_pixel_size(104);
     hero.append(&art);
     let title = Label::builder()
         .label("Checking model setup…")
@@ -228,7 +228,7 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
     group.set_title("On This Computer");
     let refresh = Button::builder()
         .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh overview")
+        .tooltip_text("Refresh Overview")
         .css_classes(["flat"])
         .build();
     refresh.connect_clicked(move |_| sender.input(OverviewMsg::Refresh));
@@ -255,38 +255,41 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
     );
     page.add(&group);
 
-    let diagnostics = PreferencesGroup::new();
+    let diagnostics = PreferencesGroup::builder()
+        .title("Diagnostics")
+        .description("Check the portal, daemon and task availability without running a model.")
+        .build();
     let details = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
         .css_classes(["boxed-list"])
         .visible(false)
         .build();
     diagnostics.add(&details);
-    let row = ActionRow::builder()
-        .title("Local diagnostics")
-        .subtitle("Check the portal, daemon and task availability. No model is run or downloaded.")
+    let copy = libadwaita::ButtonRow::builder()
+        .title("Copy Diagnostics")
+        .start_icon_name("edit-copy-symbolic")
         .build();
-    let copy = Button::with_label("Copy diagnostics");
-    copy.set_valign(gtk4::Align::Center);
-    row.add_suffix(&copy);
-    diagnostics.add(&row);
+    diagnostics.add(&copy);
     page.add(&diagnostics);
-    let weak_row = row.downgrade();
-    copy.connect_clicked(move |button| {
-        let Some(row) = weak_row.upgrade() else {
+    let diagnostics = diagnostics.downgrade();
+    copy.connect_activated(move |button| {
+        let Some(diagnostics) = diagnostics.upgrade() else {
             return;
         };
         button.set_sensitive(false);
-        row.set_subtitle("Checking local setup…");
+        button.set_title("Checking Local Setup…");
         let button = button.clone();
         glib::spawn_future_local(async move {
             match gio::spawn_blocking(aileronctl::doctor).await {
                 Ok(report) => {
                     button.clipboard().set_text(&report.text);
-                    row.set_subtitle("Diagnostics copied to the clipboard.");
+                    diagnostics.set_description(Some("Diagnostics copied to the clipboard."));
                 }
-                Err(_) => row.set_subtitle("Could not collect diagnostics. Try again."),
+                Err(_) => {
+                    diagnostics.set_description(Some("Could not collect diagnostics. Try again."))
+                }
             }
+            button.set_title("Copy Diagnostics");
             button.set_sensitive(true);
         });
     });

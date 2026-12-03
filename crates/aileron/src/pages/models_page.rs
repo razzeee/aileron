@@ -23,9 +23,9 @@ pub fn build_pages(
     let installed_page = PreferencesPage::new();
 
     let models_group = PreferencesGroup::new();
-    models_group.set_title("Installed profiles");
+    models_group.set_title("Installed Profiles");
 
-    let import_button = Button::with_label("Add from URL…");
+    let import_button = Button::with_label("Add From URL…");
     models_group.set_header_suffix(Some(&import_button));
 
     let list_box = ListBox::new();
@@ -33,7 +33,7 @@ pub fn build_pages(
     list_box.add_css_class("boxed-list");
 
     let readiness_group = PreferencesGroup::new();
-    readiness_group.set_title("Task readiness");
+    readiness_group.set_title("Task Readiness");
     readiness_group.set_description(Some(
         "Install and assign one profile for each task you want apps to use.",
     ));
@@ -44,11 +44,21 @@ pub fn build_pages(
 
     let library_group = PreferencesGroup::new();
     library_group.set_title("Find a Profile");
-    library_group.set_description(Some("Profiles are ordered by fit for this computer. Open one to review its tasks and install size."));
+    library_group.set_description(Some("Best fits for this computer appear first."));
 
     let library_box = ListBox::new();
     library_box.set_selection_mode(gtk4::SelectionMode::None);
     library_box.add_css_class("boxed-list");
+    library_box.add_css_class("profile-library");
+    let style = gtk4::CssProvider::new();
+    style.load_from_string(
+        ".profile-library row label.subtitle { opacity: max(80%, var(--dim-opacity)); }",
+    );
+    gtk4::style_context_add_provider_for_display(
+        &library_box.display(),
+        &style,
+        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 
     let library_search = SearchEntry::new();
     library_search.set_placeholder_text(Some("Search profiles"));
@@ -280,7 +290,7 @@ fn show_url_install_dialog(window: Option<&gtk4::Window>, lists: ModelLists) {
     form_group.add(&mmproj_sha256);
     fields.append(&form_group);
     fields.append(&runtime_hint);
-    let use_case_label = Label::new(Some("Use-cases"));
+    let use_case_label = Label::new(Some("Tasks"));
     use_case_label.set_halign(gtk4::Align::Start);
     use_case_label.add_css_class("heading");
     fields.append(&use_case_label);
@@ -444,6 +454,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
 
     for profile in matching_profiles.by_ref().take(PAGE_SIZE).cloned() {
         let row = ActionRow::new();
+        row.set_use_markup(false);
         row.set_title(&profile.profile_id);
         let recommendation_reason = profile.recommendation_reason.clone();
         let recommended = if profile.installing {
@@ -451,25 +462,16 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         } else {
             fit_label(&profile.fit_level, profile.recommended)
         };
-        let memory = if profile.recommended_ram_gb > profile.min_ram_gb {
-            format!(
-                "{:.1} GB min / {:.1} GB recommended RAM",
-                profile.min_ram_gb, profile.recommended_ram_gb
-            )
-        } else {
-            format!("{:.1} GB RAM", profile.min_ram_gb)
-        };
-        let fit = fit_score_label(profile.fit_score)
-            .map(|score| format!(" · Fit {score}"))
+        let score = fit_score_label(profile.fit_score)
+            .filter(|_| !profile.installing)
+            .map(|score| format!(" ({score})"))
             .unwrap_or_default();
         row.set_subtitle(&format!(
-            "{}{} · {} · {} · {} · {}",
-            recommended,
-            fit,
-            profile.tier,
+            "{} · {}{} · {}",
             model_kind(&profile.runtime_id, &profile.use_cases),
-            format_size(profile.disk_size_gb),
-            memory
+            recommended,
+            score,
+            format_size(profile.disk_size_gb)
         ));
         row.set_tooltip_text(Some(&recommendation_reason));
 
@@ -553,7 +555,6 @@ fn show_catalog_profile_details(
     let page = PreferencesPage::new();
     let fit = PreferencesGroup::builder()
         .title("On This Computer")
-        .description(&details.recommendation_reason)
         .build();
     let summary = ListBox::builder()
         .selection_mode(gtk4::SelectionMode::None)
@@ -576,6 +577,16 @@ fn show_catalog_profile_details(
             .join(", "),
     );
     fit.add(&summary);
+    if !details.recommendation_reason.is_empty() {
+        fit.add(
+            &Label::builder()
+                .label(&details.recommendation_reason)
+                .xalign(0.0)
+                .wrap(true)
+                .margin_top(12)
+                .build(),
+        );
+    }
     page.add(&fit);
     let list = ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
@@ -797,6 +808,8 @@ fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails)
 
 fn add_detail_row(list: &ListBox, title: &str, value: &str) {
     let row = ActionRow::new();
+    row.set_use_markup(false);
+    row.add_css_class("property");
     row.set_title(title);
     row.set_subtitle(value);
     list.append(&row);

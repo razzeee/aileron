@@ -21,7 +21,7 @@ To try classification, install `elephant-1-q4-k-m`, assign it to `language.class
 and select **Classify** on the demo’s Text page.
 
 Run `./target/release/aileronctl doctor` in the same login as the app, or select
-**Overview → Copy diagnostics** in the manager. Both check the active portal,
+**Overview → Copy Diagnostics** in the manager. Both check the active portal,
 the prompt helper on the frontend's startup `PATH` when accessible, and local
 OCI tools. They ask the daemon how many runtime images are installed and which
 tasks have a profile and runtime available to the manager. Neither downloads

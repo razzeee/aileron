@@ -11,7 +11,7 @@ use libadwaita::prelude::*;
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let vbox = super::workspace(
-        "Give the model a tool",
+        "Give the Model a Tool",
         "Pick an example and send a request. You decide whether each tool call can run.",
     );
 
