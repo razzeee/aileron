@@ -60,6 +60,8 @@ fn older_daemon_can_still_report_task_availability() {
     }));
     assert!(report.contains("Installed runtime image count unavailable"));
     assert!(report.contains("Assigned with a local runtime: language.summarize"));
+    assert!(report.contains("Task unavailable: "));
+    assert!(!report.contains("task results are incomplete"));
 }
 
 fn doctor_with_inventory_reply(inventory: Value) -> String {
@@ -89,10 +91,17 @@ fn doctor_with_inventory_reply(inventory: Value) -> String {
                         "vision.depth" => "unsupported_use_case",
                         _ => "no_profile_assigned",
                     };
-                    json!({"availability": {
+                    let mut reply = json!({"availability": {
                         "is_available": code == "available", "code": code,
                         "reason": "private profile from /home/private/model"
-                    }})
+                    }});
+                    if inventory.get("error").is_some() {
+                        reply["availability"]
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("code");
+                    }
+                    reply
                 }
                 other => panic!("unexpected doctor request: {other}"),
             };

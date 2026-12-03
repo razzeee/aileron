@@ -1786,7 +1786,7 @@ pub(crate) fn first_installed_candidate<'a>(
     })
 }
 
-fn committed_user_rootfs(store: &Path, key: &str) -> bool {
+pub(crate) fn committed_user_rootfs(store: &Path, key: &str) -> bool {
     use std::os::unix::fs::OpenOptionsExt;
 
     let path = store.join("rootfs").join(key);

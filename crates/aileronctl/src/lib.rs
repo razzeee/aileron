@@ -40,7 +40,7 @@ impl Report {
 pub fn doctor() -> Report {
     let mut report = Report::new();
     check_portal(&mut report);
-    check_helpers(&mut report);
+    check_local_oci_tools(&mut report);
     check_daemon(&mut report);
     report
 }
@@ -147,7 +147,7 @@ fn portal_prompt_helpers(proc_dir: &Path) -> Option<Vec<&'static str>> {
     )
 }
 
-fn check_helpers(report: &mut Report) {
+fn check_local_oci_tools(report: &mut Report) {
     for (name, purpose) in [
         ("crun", "launch OCI runtimes"),
         ("skopeo", "fetch OCI images"),
@@ -155,10 +155,7 @@ fn check_helpers(report: &mut Report) {
         if glib::find_program_in_path(name).is_some() {
             report.line(&format!("{name}: found on local PATH."));
         } else {
-            report.problem(
-                &format!("{name}: missing from local PATH."),
-                &format!("Install {name} and make it available on the daemon's PATH to {purpose}."),
-            );
+            report.line(&format!("{name}: missing from local PATH. Verify that the daemon can run {name} to {purpose}."));
         }
     }
 }
@@ -210,7 +207,16 @@ fn check_daemon(report: &mut Report) {
             );
             break;
         };
-        tasks.entry(reply.availability.code).or_default().push(task);
+        let availability = reply.availability;
+        let code = availability.code.unwrap_or_else(|| {
+            if availability.is_available {
+                "available"
+            } else {
+                "legacy_unavailable"
+            }
+            .into()
+        });
+        tasks.entry(code).or_default().push(task);
     }
     for (code, group) in tasks {
         let (label, fix) = task_result(&code);
@@ -226,6 +232,10 @@ fn check_daemon(report: &mut Report) {
 fn task_result(code: &str) -> (&'static str, Option<&'static str>) {
     match code {
         "available" => ("Assigned with a local runtime", None),
+        "legacy_unavailable" => (
+            "Task unavailable",
+            Some("Update the daemon for detailed availability diagnostics."),
+        ),
         "unsupported_use_case" => (
             "Task unsupported by this daemon",
             Some("Update the daemon to a version that supports this task."),

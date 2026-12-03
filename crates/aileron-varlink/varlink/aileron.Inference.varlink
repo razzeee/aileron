@@ -4,7 +4,8 @@ type ModelAvailability (
   # Whether the requested use-case can create a session now.
   is_available: bool,
   # Stable availability status string for app control flow; not localized and not a Varlink or portal response code.
-  code: string,
+  # Older daemons only return is_available and reason.
+  code: ?string,
   # Human-readable diagnostic detail for logs or UI copy; apps must not parse it.
   reason: string
 )
