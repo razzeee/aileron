@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::container::ContainerHandle;
-use crate::state::SharedState;
+use crate::state::{SessionCancellation, SharedState};
 
 pub(crate) struct ActiveContainerRequest<'a> {
     state: &'a SharedState,
@@ -37,40 +37,21 @@ impl Drop for ActiveContainerRequest<'_> {
 
 #[derive(Clone)]
 pub(crate) struct RequestCancellation {
-    state: SharedState,
-    session_id: Arc<str>,
+    session: Arc<SessionCancellation>,
     epoch: u64,
     scoped: Option<Arc<AtomicBool>>,
     peer: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 impl RequestCancellation {
-    pub(crate) fn new(
-        state: &SharedState,
-        session_id: &str,
-        scoped: Option<Arc<AtomicBool>>,
-    ) -> Self {
+    pub(crate) fn new(session: &Arc<SessionCancellation>, scoped: Option<Arc<AtomicBool>>) -> Self {
         Self {
-            state: state.clone(),
-            session_id: session_id.into(),
-            epoch: state.request_epoch(session_id),
+            session: session.clone(),
+            epoch: session.epoch(),
             peer: scoped
                 .as_ref()
                 .and_then(|_| crate::service::connection_peer()),
             scoped,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_session(state: &SharedState, session_id: &str) -> Self {
-        Self::new(state, session_id, None)
-    }
-
-    #[cfg(test)]
-    fn for_epoch(state: &SharedState, session_id: &str, epoch: u64) -> Self {
-        Self {
-            epoch,
-            ..Self::for_session(state, session_id)
         }
     }
 
@@ -82,14 +63,12 @@ impl RequestCancellation {
                 .scoped
                 .as_ref()
                 .is_some_and(|flag| flag.load(Ordering::Acquire))
-            || self
-                .state
-                .is_request_cancelled(&self.session_id, self.epoch)
+            || self.session.is_cancelled(self.epoch)
     }
 
     pub(crate) fn ensure_not_cancelled(&self) -> Result<(), String> {
         if self.is_cancelled() {
-            Err(if self.state.is_session_cancelled(&self.session_id) {
+            Err(if self.session.is_closed() {
                 request_cancelled_reason()
             } else {
                 "container returned error request_cancelled: active request was stopped".to_owned()
@@ -117,10 +96,6 @@ impl RequestCancellation {
     pub(crate) fn spawn_watcher(&self, handle: &ContainerHandle) -> CancelWatcher {
         spawn_cancel_watcher(self.clone(), handle)
     }
-}
-
-pub(crate) fn mark_session_closed(state: &SharedState, session_id: &str) {
-    state.cancel_session_requests(session_id);
 }
 
 pub(crate) async fn terminate_active_container_handles_for_session(
@@ -240,7 +215,7 @@ mod tests {
     use crate::permissions::PermissionStore;
     use crate::profiles::ProfileStore;
     use crate::state::{Inner, InstallRecord};
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
     use tokio::sync::Mutex;
 
     fn shared_state() -> SharedState {
@@ -269,8 +244,6 @@ mod tests {
             })),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(Mutex::new(ContainerPool::new())),
-            Arc::new(StdMutex::new(HashSet::new())),
-            Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
             Arc::new(StdMutex::new(HashMap::new())),
@@ -279,12 +252,12 @@ mod tests {
 
     #[test]
     fn session_closure_is_the_current_cancellation_seam() {
-        let state = shared_state();
-        let cancellation = RequestCancellation::for_session(&state, "session-a");
+        let session = Arc::new(SessionCancellation::default());
+        let cancellation = RequestCancellation::new(&session, None);
 
         assert!(cancellation.ensure_not_cancelled().is_ok());
 
-        mark_session_closed(&state, "session-a");
+        session.close();
 
         assert_eq!(
             cancellation.ensure_not_cancelled(),
@@ -304,46 +277,19 @@ mod tests {
     #[test]
     fn active_cancellation_stops_existing_work_but_not_a_later_request() {
         let state = shared_state();
-        let first = RequestCancellation::for_session(&state, "session-a");
-        let epoch = state.request_epoch("session-a");
-        let unrelated = RequestCancellation::for_session(&state, "session-b");
-        state.cancel_active_requests("session-a");
+        let session = Arc::new(SessionCancellation::default());
+        let first = RequestCancellation::new(&session, None);
+        let unrelated = RequestCancellation::new(&Default::default(), None);
+        state.cancel_active_requests("session-a", &session);
         assert!(first.is_cancelled());
-        assert!(RequestCancellation::for_epoch(&state, "session-a", epoch).is_cancelled());
         assert!(!unrelated.is_cancelled());
-        assert!(!RequestCancellation::for_session(&state, "session-a").is_cancelled());
+        assert!(!RequestCancellation::new(&session, None).is_cancelled());
         assert!(
             first
                 .ensure_not_cancelled()
                 .unwrap_err()
                 .contains("request_cancelled")
         );
-    }
-
-    #[test]
-    fn epoch_exhaustion_is_permanent_and_session_local() {
-        let state = shared_state();
-        state.7.lock().unwrap().insert("a".into(), u64::MAX - 1);
-        let old = RequestCancellation::for_session(&state, "a");
-        state.cancel_active_requests("a");
-        assert!(old.is_cancelled());
-        assert!(RequestCancellation::for_session(&state, "a").is_cancelled());
-        state.cancel_active_requests("a");
-        mark_session_closed(&state, "a");
-        state.clear_session_cancelled("a");
-        assert_eq!(state.request_epoch("a"), u64::MAX);
-        assert!(RequestCancellation::for_session(&state, "a").is_cancelled());
-        assert!(!RequestCancellation::for_session(&state, "b").is_cancelled());
-    }
-
-    #[test]
-    fn close_reopen_never_revives_a_captured_epoch() {
-        let state = shared_state();
-        let old = RequestCancellation::for_session(&state, "a");
-        mark_session_closed(&state, "a");
-        state.clear_session_cancelled("a");
-        assert!(old.is_cancelled());
-        assert!(!RequestCancellation::for_session(&state, "a").is_cancelled());
     }
 
     #[test]
@@ -362,29 +308,32 @@ mod tests {
         assert!(state.active_container_handles("profile", "a").is_empty());
         assert_eq!(state.active_container_handles("profile", "b").len(), 1);
         drop(other);
-        assert!(state.4.lock().unwrap().is_empty());
+        assert!(state.3.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn cancellation_snapshot_excludes_later_and_other_session_handles() {
         let state = shared_state();
+        let session = Arc::new(SessionCancellation::default());
         let old = ContainerHandle::for_lifecycle_test();
         let later = ContainerHandle::for_lifecycle_test();
         let other = ContainerHandle::for_lifecycle_test();
         let _old = ActiveContainerRequest::new(&state, "profile", "a", old.clone());
         let _other = ActiveContainerRequest::new(&state, "profile", "b", other.clone());
-        let captured = state.request_epoch("a");
+        let captured = session.epoch();
         let worker_state = state.clone();
-        let snapshot = thread::spawn(move || worker_state.cancel_active_requests("a"))
-            .join()
-            .unwrap();
+        let worker_session = session.clone();
+        let snapshot =
+            thread::spawn(move || worker_state.cancel_active_requests("a", &worker_session))
+                .join()
+                .unwrap();
         assert_eq!(snapshot.len(), 1);
         assert!(snapshot[0].ptr_eq(&old));
         assert!(old.is_terminating());
         let _later = ActiveContainerRequest::new(&state, "profile", "a", later.clone());
         finish_terminating_container_handles(&state, "profile", snapshot).await;
-        assert!(state.is_request_cancelled("a", captured));
-        assert!(!RequestCancellation::for_session(&state, "a").is_cancelled());
+        assert!(session.is_cancelled(captured));
+        assert!(!RequestCancellation::new(&session, None).is_cancelled());
         assert!(!later.is_terminating());
         assert!(!other.is_terminating());
     }
@@ -393,23 +342,20 @@ mod tests {
     fn racing_epoch_capture_has_a_single_cancellation_order() {
         use std::sync::Barrier;
         let state = shared_state();
+        let session = Arc::new(SessionCancellation::default());
         for _ in 0..32 {
-            let before = state.request_epoch("a");
+            let before = session.epoch();
             let barrier = Barrier::new(2);
             thread::scope(|scope| {
                 let captured = scope.spawn(|| {
                     barrier.wait();
-                    state.request_epoch("a")
+                    session.epoch()
                 });
                 barrier.wait();
-                state.cancel_active_requests("a");
+                state.cancel_active_requests("a", &session);
                 let captured = captured.join().unwrap();
                 assert!(captured == before || captured == before + 1);
-                assert_eq!(
-                    state.is_request_cancelled("a", captured),
-                    captured == before
-                );
-                assert_eq!(state.request_epoch("b"), 0);
+                assert_eq!(session.is_cancelled(captured), captured == before);
             });
         }
     }
@@ -417,15 +363,15 @@ mod tests {
     #[tokio::test]
     async fn watcher_cancels_late_registration_but_not_a_new_epoch() {
         let state = shared_state();
-        let old_epoch = state.request_epoch("a");
-        assert!(state.cancel_active_requests("a").is_empty());
+        let session = Arc::new(SessionCancellation::default());
+        let old_token = RequestCancellation::new(&session, None);
+        assert!(state.cancel_active_requests("a", &session).is_empty());
         let old_handle = ContainerHandle::for_lifecycle_test();
         let new_handle = ContainerHandle::for_lifecycle_test();
         let _old = ActiveContainerRequest::new(&state, "profile", "a", old_handle.clone());
         let _new = ActiveContainerRequest::new(&state, "profile", "a", new_handle.clone());
-        let old_watcher =
-            RequestCancellation::for_epoch(&state, "a", old_epoch).spawn_watcher(&old_handle);
-        let new_watcher = RequestCancellation::for_session(&state, "a").spawn_watcher(&new_handle);
+        let old_watcher = old_token.spawn_watcher(&old_handle);
+        let new_watcher = RequestCancellation::new(&session, None).spawn_watcher(&new_handle);
         tokio::time::timeout(Duration::from_secs(2), old_handle.wait_terminated())
             .await
             .expect("old-token watcher must queue termination");

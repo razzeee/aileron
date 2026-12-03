@@ -448,7 +448,7 @@ impl VarlinkInterface for InferenceHandler {
                 Ok((session_id, profile_id)) => {
                     let result = call.reply(session_id.clone(), profile_id, Some(true));
                     if result.is_err() {
-                        self.state.0.lock().await.sessions.remove(&session_id);
+                        self.state.0.lock().await.remove_session(&session_id);
                     }
                     result
                 }
@@ -854,10 +854,10 @@ impl VarlinkInterface for InferenceHandler {
         self.rt.block_on(async {
             let (profile_id, app_id, use_case) = {
                 let mut guard = self.state.0.lock().await;
-                let Some(session) = guard.sessions.remove(&session_id) else {
+                let Some(session) = guard.remove_session(&session_id) else {
                     return call.reply_session_not_found(session_id);
                 };
-                request_execution::mark_session_closed(&self.state, &session_id);
+
                 session.tools.lock().unwrap().cancel();
                 (session.profile_id, session.app_id, session.use_case)
             };
@@ -888,7 +888,9 @@ impl VarlinkInterface for InferenceHandler {
                 let Some(session) = guard.sessions.get(&session_id) else {
                     return call.reply_session_not_found(session_id);
                 };
-                let handles = self.state.cancel_active_requests(&session_id);
+                let handles = self
+                    .state
+                    .cancel_active_requests(&session_id, &session.cancellation);
                 session.tools.lock().unwrap().cancel();
                 (session.profile_id.clone(), handles)
             };
@@ -1004,6 +1006,7 @@ async fn create_session_record(
     let session = crate::state::Session {
         prompt_grants: Default::default(),
         numbered_requests: Default::default(),
+        cancellation: Default::default(),
         tools: Default::default(),
         session_id: session_id.clone(),
         app_id,
@@ -1019,7 +1022,6 @@ async fn create_session_record(
         profile_id: &session.profile_id,
     });
     guard.sessions.insert(session_id.clone(), session);
-    state.clear_session_cancelled(&session_id);
     Ok((session_id, profile_id))
 }
 
@@ -2300,7 +2302,7 @@ async fn resolve_request_runtime(
                 }),
                 prompt_grants: session.prompt_grants.clone(),
                 request_id,
-                cancellation: RequestCancellation::new(state, session_id, scoped_cancel),
+                cancellation: RequestCancellation::new(&session.cancellation, scoped_cancel),
                 app_id: session.app_id.clone(),
                 use_case: session.use_case.clone(),
                 profile_id,
