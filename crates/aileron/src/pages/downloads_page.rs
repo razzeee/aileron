@@ -40,15 +40,14 @@ impl SimpleComponent for DownloadsPage {
     fn init(
         (): Self::Init,
         page: Self::Root,
-        sender: ComponentSender<Self>,
+        _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let list_box = build_page(&page);
         let model = DownloadsPage {
             poll_active: Rc::new(Cell::new(false)),
-            start_poll: has_active_downloads(),
+            start_poll: false,
         };
-        let mut widgets = DownloadsWidgets { list_box };
-        model.update_view(&mut widgets, sender);
+        let widgets = DownloadsWidgets { list_box };
         ComponentParts { model, widgets }
     }
 
@@ -63,12 +62,12 @@ impl SimpleComponent for DownloadsPage {
     fn update_view(&self, widgets: &mut Self::Widgets, sender: ComponentSender<Self>) {
         refresh_downloads_list(&widgets.list_box);
         if self.start_poll {
-            start_poll(self.poll_active.clone(), sender);
+            start_poll(self.poll_active.clone(), widgets.list_box.clone(), sender);
         }
     }
 }
 
-fn start_poll(poll_active: Rc<Cell<bool>>, sender: ComponentSender<DownloadsPage>) {
+fn start_poll(poll_active: Rc<Cell<bool>>, list: ListBox, sender: ComponentSender<DownloadsPage>) {
     if poll_active.get() {
         return;
     }
@@ -76,6 +75,10 @@ fn start_poll(poll_active: Rc<Cell<bool>>, sender: ComponentSender<DownloadsPage
 
     let mut grace_ticks = 15;
     glib::timeout_add_seconds_local(2, move || {
+        if !list.is_mapped() {
+            poll_active.set(false);
+            return glib::ControlFlow::Break;
+        }
         sender.input(DownloadsMsg::Refresh);
         if has_active_downloads() {
             grace_ticks = 15;

@@ -19,12 +19,13 @@ use crate::state::{
     InstallRecord, InstallSample, RuntimeUpdateCheck as CachedRuntimeUpdateCheck, SharedState,
 };
 use aileron_varlink::aileron_Models::{
-    Call_AssignUseCase, Call_CancelInstall, Call_DeleteProfile, Call_InstallManifest,
-    Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls, Call_ListRuntimeImages,
-    Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages, Call_RemoveRuntimeImage,
-    Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents, InstallProgress,
-    InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage, RuntimeImageCleanupError,
-    RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore, VarlinkInterface,
+    Call_AssignUseCase, Call_CancelInstall, Call_CountInstalledRuntimeImages, Call_DeleteProfile,
+    Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
+    Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
+    Call_RemoveRuntimeImage, Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents,
+    InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage,
+    RuntimeImageCleanupError, RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore,
+    VarlinkInterface,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -167,6 +168,17 @@ impl VarlinkInterface for ModelsHandler {
             Ok((images, cache_bytes)) => call.reply(images, Some(cache_bytes)),
             Err(e) => Err(io_err(e)),
         }
+    }
+
+    fn count_installed_runtime_images(
+        &self,
+        call: &mut dyn Call_CountInstalledRuntimeImages,
+    ) -> varlink::Result<()> {
+        let (user, system) = self.rt.block_on(async {
+            let pool = self.state.2.lock().await;
+            (pool.oci_store.clone(), pool.system_oci_store.clone())
+        });
+        call.reply(count_installed_runtime_images(&user, &system).map_err(io_err)?)
     }
 
     fn remove_runtime_image(
@@ -1330,6 +1342,24 @@ fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRunti
     )?);
     dedupe_runtime_images(&mut images);
     Ok(images)
+}
+
+fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result<i64> {
+    let mut keys = HashSet::new();
+    for store in [user, system] {
+        let entries = match std::fs::read_dir(store.join("rootfs")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.path().is_dir() {
+                keys.insert(entry.file_name());
+            }
+        }
+    }
+    Ok(keys.len() as i64)
 }
 
 fn build_aileron_runtime_images(
@@ -3864,6 +3894,22 @@ mod tests {
     use hegel::TestCase;
     use hegel::generators as gs;
 
+    #[test]
+    fn installed_image_count_includes_system_images_once_when_shadowed() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        let system = root.path().join("system");
+        assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 0);
+        for dir in [
+            system.join("rootfs/cpu"),
+            user.join("rootfs/cpu"),
+            user.join("rootfs/gpu"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(user.join("rootfs/not-an-image"), b"").unwrap();
+        assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 2);
+    }
     #[tokio::test]
     async fn dotted_model_installs_use_independent_staging_dirs() {
         let root = tempfile::tempdir().unwrap();

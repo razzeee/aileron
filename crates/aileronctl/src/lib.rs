@@ -1,11 +1,16 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt::Write;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aileron_varlink::{SUPPORTED_USE_CASES, inference, models};
 use gio::{DBusCallFlags, DBusNodeInfo, glib};
+use glib::variant::ToVariant;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
+const DESKTOP_PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTALS: [&str; 3] = ["Language1", "SpokenLanguage1", "Vision1"];
 
 pub struct Report {
@@ -46,10 +51,11 @@ fn check_portal(report: &mut Report) {
             "Desktop portal: session bus unreachable; model interfaces not checked.",
             "Run the check inside the same graphical login as the app.",
         );
+        report.line("Permission prompt helper: portal PATH not checked (no session bus).");
         return;
     };
     let reply = bus.call_sync(
-        Some("org.freedesktop.portal.Desktop"),
+        Some(DESKTOP_PORTAL),
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.DBus.Introspectable",
         "Introspect",
@@ -70,6 +76,7 @@ fn check_portal(report: &mut Report) {
             "Check systemctl --user status xdg-desktop-portal.service and restart the patched frontend.",
         ),
     }
+    check_prompt_helpers(report, &bus);
 }
 
 fn report_interfaces(report: &mut Report, node: &DBusNodeInfo) {
@@ -86,33 +93,66 @@ fn report_interfaces(report: &mut Report, node: &DBusNodeInfo) {
     if missing {
         report.problem(
             "Model interfaces missing or disabled.",
-            "Install the patched xdg-desktop-portal frontend. Include Language1,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL on the frontend service, preserving other entries. Run systemctl --user daemon-reload and systemctl --user restart xdg-desktop-portal.service.",
+            &format!("Install the patched xdg-desktop-portal frontend. Include {} in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL on the frontend service, preserving other entries. Run systemctl --user daemon-reload and systemctl --user restart xdg-desktop-portal.service.", PORTALS.join(",")),
         );
     }
 }
 
-fn check_helpers(report: &mut Report) {
-    let found = |name: &str| glib::find_program_in_path(name).is_some();
-    let helpers: Vec<_> = ["zenity", "kdialog"]
-        .into_iter()
-        .filter(|name| found(name))
-        .collect();
-    if helpers.is_empty() {
-        report.problem(
-            "Permission prompt helper: neither zenity nor kdialog found on local PATH.",
-            "Install zenity or kdialog and make it available on the portal frontend's PATH.",
-        );
-    } else {
-        report.line(&format!(
-            "Permission prompt helper on local PATH: {}.",
-            helpers.join(", ")
-        ));
+fn check_prompt_helpers(report: &mut Report, bus: &gio::DBusConnection) {
+    let helpers = bus
+        .call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            Some(&(DESKTOP_PORTAL,).to_variant()),
+            Some(glib::VariantTy::new("(u)").unwrap()),
+            DBusCallFlags::NONE,
+            TIMEOUT.as_millis() as i32,
+            gio::Cancellable::NONE,
+        )
+        .ok()
+        .and_then(|reply| reply.get::<(u32,)>())
+        .and_then(|(pid,)| portal_prompt_helpers(&PathBuf::from(format!("/proc/{pid}"))));
+    match helpers {
+        Some(names) if names.is_empty() => report.problem(
+            "Permission prompt helper: neither zenity nor kdialog found on the portal's PATH.",
+            "Install zenity or kdialog on the portal frontend's PATH and restart the frontend.",
+        ),
+        Some(names) => report.line(&format!("Permission prompt helper on the portal's PATH: {}.", names.join(", "))),
+        None => report.line("Permission prompt helper: portal PATH could not be inspected. Verify that the frontend can run zenity or kdialog."),
     }
+}
+
+fn portal_prompt_helpers(proc_dir: &Path) -> Option<Vec<&'static str>> {
+    let environment = std::fs::read(proc_dir.join("environ")).ok()?;
+    std::fs::metadata(proc_dir.join("root")).ok()?;
+    let path = environment
+        .split(|&b| b == 0)
+        .find_map(|s| s.strip_prefix(b"PATH="))?;
+    let dirs: Vec<_> = std::env::split_paths(OsStr::from_bytes(path))
+        .map(|dir| match dir.strip_prefix("/") {
+            Ok(relative) => proc_dir.join("root").join(relative),
+            Err(_) => proc_dir.join("cwd").join(dir),
+        })
+        .collect();
+    Some(
+        ["zenity", "kdialog"]
+            .into_iter()
+            .filter(|name| {
+                dirs.iter()
+                    .any(|dir| glib::find_program_in_path(dir.join(name)).is_some())
+            })
+            .collect(),
+    )
+}
+
+fn check_helpers(report: &mut Report) {
     for (name, purpose) in [
         ("crun", "launch OCI runtimes"),
         ("skopeo", "fetch OCI images"),
     ] {
-        if found(name) {
+        if glib::find_program_in_path(name).is_some() {
             report.line(&format!("{name}: found on local PATH."));
         } else {
             report.problem(
@@ -149,6 +189,14 @@ fn check_daemon(report: &mut Report) {
         report.line(&format!("Runtime manifests: {}.", manifests.runtimes.len()));
     }
 
+    match models.count_installed_runtime_images().call() {
+        Ok(reply) => report.line(&format!("Installed runtime images: {}.", reply.count)),
+        Err(_) => report.problem(
+            "Installed runtime image count unavailable.",
+            "Check that the daemon is up to date and can read its user and system runtime stores.",
+        ),
+    }
+
     let mut client = inference::VarlinkClient::new(conn);
     let mut tasks = BTreeMap::<_, Vec<_>>::new();
     for &task in SUPPORTED_USE_CASES {
@@ -162,12 +210,10 @@ fn check_daemon(report: &mut Report) {
             );
             break;
         };
-        tasks
-            .entry(task_result(&reply.availability.code))
-            .or_default()
-            .push(task);
+        tasks.entry(reply.availability.code).or_default().push(task);
     }
-    for ((label, fix), group) in tasks {
+    for (code, group) in tasks {
+        let (label, fix) = task_result(&code);
         let message = format!("{label}: {}.", group.join(", "));
         if let Some(fix) = fix {
             report.problem(&message, fix);
@@ -180,6 +226,10 @@ fn check_daemon(report: &mut Report) {
 fn task_result(code: &str) -> (&'static str, Option<&'static str>) {
     match code {
         "available" => ("Assigned with a local runtime", None),
+        "unsupported_use_case" => (
+            "Task unsupported by this daemon",
+            Some("Update the daemon to a version that supports this task."),
+        ),
         "no_profile_assigned" => (
             "Unassigned (choose a profile in Profiles → Tasks to use these tasks)",
             None,
@@ -218,6 +268,24 @@ fn task_result(code: &str) -> (&'static str, Option<&'static str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_helpers_follow_the_frontends_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let proc = tempfile::tempdir().unwrap();
+        let bin = proc.path().join("root/helpers");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("zenity"), b"").unwrap();
+        std::fs::set_permissions(bin.join("zenity"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let env = proc.path().join("environ");
+        assert_eq!(portal_prompt_helpers(proc.path()), None);
+        std::fs::write(&env, b"PATH=/other\0").unwrap();
+        assert_eq!(portal_prompt_helpers(proc.path()), Some(vec![]));
+        std::fs::write(&env, b"OTHER=private\0PATH=/helpers\0").unwrap();
+        assert_eq!(portal_prompt_helpers(proc.path()), Some(vec!["zenity"]));
+    }
 
     #[test]
     fn reports_only_interfaces_exposed_on_the_desktop_object() {

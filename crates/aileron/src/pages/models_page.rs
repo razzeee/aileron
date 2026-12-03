@@ -219,12 +219,13 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
 
     tasks_page.connect_map({
         let lists = lists.clone();
-        move |_| refresh_readiness_list(&lists)
+        move |_| {
+            refresh_readiness_list(&lists);
+            if has_active_installs() {
+                start_install_poll(&lists);
+            }
+        }
     });
-    refresh_downloads_list(&lists);
-    if has_active_installs() {
-        start_install_poll(&lists);
-    }
 
     let tasks_page = stack.add_titled(&tasks_page, Some("tasks"), "Tasks");
     tasks_page.set_icon_name(Some("checkbox-checked-symbolic"));
@@ -1295,6 +1296,11 @@ fn start_install_poll(lists: &ModelLists) {
     let lists = lists.clone();
     let mut grace_ticks = 15;
     glib::timeout_add_seconds_local(2, move || {
+        if !lists.readiness.is_mapped() && !lists.profiles.is_mapped() && !lists.library.is_mapped()
+        {
+            lists.install_poll_active.set(false);
+            return glib::ControlFlow::Break;
+        }
         refresh_downloads_list(&lists);
         if has_active_installs() {
             grace_ticks = 15;

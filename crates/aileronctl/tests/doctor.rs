@@ -25,7 +25,8 @@ fn missing_services_still_report_local_checks() {
     let runtime = tempfile::tempdir().unwrap();
     let report = doctor(runtime.path());
     assert!(report.contains("session bus unreachable"));
-    assert!(report.contains("neither zenity nor kdialog"));
+    assert!(report.contains("portal PATH not checked"));
+    assert!(report.contains("crun: missing"));
     assert!(report.contains("Daemon: unreachable"));
     assert!(report.contains("runtime availability not checked"));
 }
@@ -41,6 +42,27 @@ fn unresponsive_socket_is_not_reported_as_a_healthy_daemon() {
 
 #[test]
 fn only_queries_local_availability_and_omits_raw_service_data() {
+    let report = doctor_with_inventory_reply(json!({"parameters": {"count": 2}}));
+    assert!(report.contains("Runtime manifests: 1"));
+    assert!(report.contains("Installed runtime images: 2"));
+    assert!(report.contains("Task unsupported by this daemon: vision.depth"));
+    assert!(report.contains("Assigned with a local runtime: language.summarize"));
+    assert!(report.contains("Runtime image missing: vision.describe"));
+    assert!(report.contains("Task availability unknown: vision.segment"));
+    assert!(report.contains("Unassigned"));
+}
+
+#[test]
+fn older_daemon_can_still_report_task_availability() {
+    let report = doctor_with_inventory_reply(json!({
+        "error": "org.varlink.service.MethodNotFound",
+        "parameters": {"method": "CountInstalledRuntimeImages"}
+    }));
+    assert!(report.contains("Installed runtime image count unavailable"));
+    assert!(report.contains("Assigned with a local runtime: language.summarize"));
+}
+
+fn doctor_with_inventory_reply(inventory: Value) -> String {
     let runtime = tempfile::tempdir().unwrap();
     let listener = UnixListener::bind(runtime.path().join("aileron.socket")).unwrap();
     let server = std::thread::spawn(move || {
@@ -53,6 +75,10 @@ fn only_queries_local_availability_and_omits_raw_service_data() {
                 "aileron.Models.ListRuntimeManifests" => json!({"runtimes": [
                     {"runtime_id": "private-runtime", "variants": ["cpu"]}
                 ]}),
+                "aileron.Models.CountInstalledRuntimeImages" => {
+                    write!(socket, "{inventory}\0").unwrap();
+                    continue;
+                }
                 "aileron.Inference.GetUseCaseAvailability" => {
                     let task = request["parameters"]["use_case"].as_str().unwrap();
                     tasks.push(task.to_owned());
@@ -60,6 +86,7 @@ fn only_queries_local_availability_and_omits_raw_service_data() {
                         "language.summarize" => "available",
                         "vision.describe" => "runtime_missing",
                         "vision.segment" => "private-unknown-code",
+                        "vision.depth" => "unsupported_use_case",
                         _ => "no_profile_assigned",
                     };
                     json!({"availability": {
@@ -75,9 +102,5 @@ fn only_queries_local_availability_and_omits_raw_service_data() {
     });
     let report = doctor(runtime.path());
     server.join().unwrap();
-    assert!(report.contains("Runtime manifests: 1"));
-    assert!(report.contains("Assigned with a local runtime: language.summarize"));
-    assert!(report.contains("Runtime image missing: vision.describe"));
-    assert!(report.contains("Task availability unknown: vision.segment"));
-    assert!(report.contains("Unassigned"));
+    report
 }

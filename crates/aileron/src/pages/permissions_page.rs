@@ -31,7 +31,7 @@ impl SimpleComponent for PermissionsPage {
         _sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let list_box = build_page(&page);
-        refresh_permissions(&list_box);
+        list_box.connect_map(refresh_permissions);
         ComponentParts {
             model: PermissionsPage,
             widgets: PermissionsWidgets { list_box },

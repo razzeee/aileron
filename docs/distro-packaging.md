@@ -23,6 +23,10 @@ Required for all packages:
 - `pkg-config`
 - D-Bus development headers
 
+Building `aileronctl` also requires the GLib/GIO development package providing
+`gio-2.0.pc`. The manager links the diagnostics code directly; it does not
+launch the CLI or require its executable to be installed.
+
 Required for GTK packages:
 
 - GTK 4 development headers
