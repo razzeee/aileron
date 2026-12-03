@@ -336,7 +336,7 @@ impl VarlinkInterface for InferenceHandler {
                 if !is_supported_use_case(&use_case) {
                     return call.reply(ModelAvailability {
                         is_available: false,
-                        code: "unsupported_use_case".to_string(),
+                        code: Some("unsupported_use_case".to_string()),
                         reason: format!("unsupported use-case: {use_case}"),
                     });
                 }
@@ -348,7 +348,7 @@ impl VarlinkInterface for InferenceHandler {
                 {
                     return call.reply(ModelAvailability {
                         is_available: false,
-                        code: "permission_denied".to_string(),
+                        code: Some("permission_denied".to_string()),
                         reason: format!("{app_id} is denied permission for {use_case}"),
                     });
                 }
@@ -357,7 +357,7 @@ impl VarlinkInterface for InferenceHandler {
                     None => {
                         return call.reply(ModelAvailability {
                             is_available: false,
-                            code: "no_profile_assigned".to_string(),
+                            code: Some("no_profile_assigned".to_string()),
                             reason: format!("no profile assigned for {use_case}"),
                         });
                     }
@@ -367,7 +367,7 @@ impl VarlinkInterface for InferenceHandler {
                     None => {
                         return call.reply(ModelAvailability {
                             is_available: false,
-                            code: "profile_not_installed".to_string(),
+                            code: Some("profile_not_installed".to_string()),
                             reason: format!("assigned profile {profile_id} is not installed"),
                         });
                     }
@@ -375,7 +375,7 @@ impl VarlinkInterface for InferenceHandler {
                 if let Err(reason) = validate_runtime_profile_compatibility(&use_case, profile) {
                     return call.reply(ModelAvailability {
                         is_available: false,
-                        code: "artifact_missing".to_string(),
+                        code: Some("artifact_missing".to_string()),
                         reason,
                     });
                 }
@@ -385,7 +385,7 @@ impl VarlinkInterface for InferenceHandler {
                 if candidates.is_empty() {
                     return call.reply(ModelAvailability {
                         is_available: false,
-                        code: "runtime_unsupported".to_string(),
+                        code: Some("runtime_unsupported".to_string()),
                         reason: format!(
                             "runtime {} does not support {}",
                             profile.runtime_id,
@@ -406,7 +406,7 @@ impl VarlinkInterface for InferenceHandler {
             if !artifact_path.exists() {
                 return call.reply(ModelAvailability {
                     is_available: false,
-                    code: "artifact_missing".to_string(),
+                    code: Some("artifact_missing".to_string()),
                     reason: format!("artifact path {} is missing", artifact_path.display()),
                 });
             }
@@ -422,11 +422,11 @@ impl VarlinkInterface for InferenceHandler {
 
             call.reply(ModelAvailability {
                 is_available: runtime_exists,
-                code: if runtime_exists {
+                code: Some(if runtime_exists {
                     "available".to_string()
                 } else {
                     "runtime_missing".to_string()
-                },
+                }),
                 reason: if runtime_exists {
                     "available".to_string()
                 } else {

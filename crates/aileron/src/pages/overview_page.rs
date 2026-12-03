@@ -10,7 +10,31 @@ use super::install_is_terminal_status;
 #[derive(Default)]
 pub struct OverviewPage {
     summary: Option<OverviewSummary>,
-    loading: bool,
+    refresh: SummaryRefresh,
+}
+
+#[derive(Default)]
+enum SummaryRefresh {
+    #[default]
+    Idle,
+    Loading,
+    Queued,
+}
+
+impl SummaryRefresh {
+    fn request(&mut self) -> bool {
+        if matches!(self, Self::Idle) {
+            *self = Self::Loading;
+            true
+        } else {
+            *self = Self::Queued;
+            false
+        }
+    }
+
+    fn finish(&mut self) -> bool {
+        matches!(std::mem::take(self), Self::Queued)
+    }
 }
 
 #[derive(Debug)]
@@ -31,7 +55,7 @@ pub struct OverviewWidgets {
 pub struct OverviewSummary {
     ready_tasks: usize,
     active_downloads: usize,
-    runtime_images: usize,
+    runtime_images: Option<i64>,
     active_sessions: usize,
     permissions: usize,
     errors: Vec<String>,
@@ -64,10 +88,9 @@ impl SimpleComponent for OverviewPage {
     fn update(&mut self, msg: Self::Input, sender: ComponentSender<Self>) {
         match msg {
             OverviewMsg::Refresh => {
-                if self.loading {
+                if !self.refresh.request() {
                     return;
                 }
-                self.loading = true;
                 glib::spawn_future_local(async move {
                     let summary = gio::spawn_blocking(load_summary).await.unwrap_or_else(|_| {
                         OverviewSummary {
@@ -79,8 +102,10 @@ impl SimpleComponent for OverviewPage {
                 });
             }
             OverviewMsg::Loaded(summary) => {
-                self.loading = false;
                 self.summary = Some(summary);
+                if self.refresh.finish() {
+                    sender.input(OverviewMsg::Refresh);
+                }
             }
         }
     }
@@ -101,9 +126,11 @@ impl SimpleComponent for OverviewPage {
         widgets
             .downloads_value
             .set_text(&summary.active_downloads.to_string());
-        widgets
-            .runtimes_value
-            .set_text(&summary.runtime_images.to_string());
+        widgets.runtimes_value.set_text(
+            &summary
+                .runtime_images
+                .map_or_else(|| "Unknown".into(), |count| count.to_string()),
+        );
         widgets
             .sessions_value
             .set_text(&summary.active_sessions.to_string());
@@ -264,8 +291,8 @@ fn load_summary() -> OverviewSummary {
                 }
                 Err(e) => summary.errors.push(format!("Downloads unavailable: {e}")),
             }
-            match client.list_runtime_images().call() {
-                Ok(reply) => summary.runtime_images = reply.images.len(),
+            match client.count_installed_runtime_images().call() {
+                Ok(reply) => summary.runtime_images = Some(reply.count),
                 Err(e) => summary
                     .errors
                     .push(format!("Runtime images unavailable: {e}")),
@@ -349,6 +376,17 @@ mod tests {
     use aileron_varlink::aileron_Models::ProfileInfo;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn requests_during_a_summary_load_trigger_one_follow_up() {
+        let mut refresh = SummaryRefresh::default();
+        assert!(refresh.request());
+        assert!(!refresh.request());
+        assert!(!refresh.request());
+        assert!(refresh.finish());
+        assert!(refresh.request());
+        assert!(!refresh.finish());
+    }
 
     fn profile(use_cases: &[&str], assigned_use_cases: &[&str]) -> ProfileInfo {
         ProfileInfo {
