@@ -241,24 +241,25 @@ def main():
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
         else:
-            for name, response in (
-                ("silent", ""),
-                ("closed", "IFS= read -r -d '' request\nexit 0\n"),
+            probe_cases = (
+                ("silent", "", "runtime did not answer the Varlink startup probe"),
+                ("closed", "IFS= read -r -d '' request\nexit 0\n", "runtime closed the protocol socket"),
                 ("malformed", (
                     "IFS= read -r -d '' request || exit 1\n"
                     "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
                     "\"product\":\"Legacy runtime\",\"version\":\"1\","
                     "\"url\":\"https://example.org\","
                     "\"interfaces\":\"not found\"}}' >&0\n"
-                )),
+                ), "invalid Varlink GetInfo reply"),
                 ("incompatible", (
                     "IFS= read -r -d '' request || exit 1\n"
                     "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
                     "\"product\":\"Legacy runtime\",\"version\":\"1\","
                     "\"url\":\"https://example.org\","
                     "\"interfaces\":[\"org.varlink.service\"]}}' >&0\n"
-                )),
-            ):
+                ), "runtime protocol is incompatible; update the runtime image"),
+            )
+            for name, response, _ in probe_cases:
                 fixture = runtime_rootfs(f"aileron_{name}_ci")
                 copy_trusted_executable(Path("/bin/bash"), fixture, "bin/bash")
                 entrypoint = fixture / "entrypoint"
@@ -364,24 +365,19 @@ def main():
                     "priority": {"type": "score", "instructions": "How urgent is it?",
                                  "criteria": ["Can wait", "Today", "Immediately"]},
                 })
-            result = classify("classify", questions)
             if args.systemone:
+                result = classify("classify", questions)
                 assert result.response == 0, result
                 answers = json.loads(result.results["answers_json"])
                 assert answers["route"]["choice"] == "billing", answers
                 assert 0 <= answers["urgent"]["noul"] <= 1 and 0 <= answers["priority"]["score"] <= 2, answers
                 print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
             else:
-                assert result.response == 2, result
-                assert "runtime did not answer the Varlink startup probe" in result.results.get("error", ""), result
-                management("aileron.Models.AssignUseCase", profile_id="ci-closed", use_case="language.classify")
-                result = classify("closed_classify", questions)
-                assert result.response == 2, result
-                assert "runtime closed the protocol socket" in result.results.get("error", ""), result
-                management("aileron.Models.AssignUseCase", profile_id="ci-malformed", use_case="language.classify")
-                result = classify("malformed_classify", questions)
-                assert result.response == 2, result
-                assert "invalid Varlink GetInfo reply" in result.results.get("error", ""), result
+                for name, _, expected_error in probe_cases:
+                    management("aileron.Models.AssignUseCase", profile_id=f"ci-{name}", use_case="language.classify")
+                    result = classify(f"{name}_classify", questions)
+                    assert result.response == 2, result
+                    assert expected_error in result.results.get("error", ""), result
                 daemon_events = (root / "daemon.log").read_text().splitlines()
                 assert any(
                     'event="runtime_start_failed"' in line
@@ -389,10 +385,6 @@ def main():
                     and "failure_code=start_failed " in line
                     for line in daemon_events
                 ), "malformed GetInfo reply should be logged as a startup failure"
-                management("aileron.Models.AssignUseCase", profile_id="ci-incompatible", use_case="language.classify")
-                result = classify("incompatible_classify", questions)
-                assert result.response == 2, result
-                assert "runtime protocol is incompatible; update the runtime image" in result.results.get("error", ""), result
                 print("PASS: incompatible cached runtime returns an update error through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",
