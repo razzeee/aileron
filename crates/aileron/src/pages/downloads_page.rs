@@ -10,9 +10,7 @@ use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{
-    format_duration, format_speed, install_is_terminal_status, poll_installs_while_visible,
-};
+use super::{format_duration, format_speed, install_is_terminal_status};
 
 pub struct DownloadsPage {
     poll_active: Rc<Cell<bool>>,
@@ -53,12 +51,31 @@ impl SimpleComponent for DownloadsPage {
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
         if refresh_downloads_list(&widgets.list_box) {
-            let list = widgets.list_box.clone();
-            poll_installs_while_visible(self.poll_active.clone(), move || {
-                list.is_mapped().then(|| refresh_downloads_list(&list))
-            });
+            start_poll(self.poll_active.clone(), widgets.list_box.clone());
         }
     }
+}
+
+fn start_poll(active: Rc<Cell<bool>>, list: ListBox) {
+    if active.replace(true) {
+        return;
+    }
+
+    let mut grace_ticks = 15;
+    glib::timeout_add_seconds_local(2, move || {
+        if list.is_mapped() {
+            if refresh_downloads_list(&list) {
+                grace_ticks = 15;
+                return glib::ControlFlow::Continue;
+            }
+            if grace_ticks > 0 {
+                grace_ticks -= 1;
+                return glib::ControlFlow::Continue;
+            }
+        }
+        active.set(false);
+        glib::ControlFlow::Break
+    });
 }
 
 fn build_page(page: &PreferencesPage) -> ListBox {

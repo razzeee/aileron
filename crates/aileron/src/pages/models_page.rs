@@ -2,12 +2,10 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use aileron_varlink::{SUPPORTED_USE_CASES as USE_CASES, aileron_Models::InstallStatus};
-use gtk4::pango;
+use aileron_varlink::SUPPORTED_USE_CASES as USE_CASES;
 use gtk4::prelude::*;
 use gtk4::{
-    Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, ProgressBar, ScrolledWindow,
-    SearchEntry,
+    Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, ScrolledWindow, SearchEntry,
 };
 use libadwaita::prelude::*;
 use libadwaita::{
@@ -15,10 +13,7 @@ use libadwaita::{
 };
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{
-    format_duration, format_speed, install_is_terminal_status, poll_installs_while_visible,
-    source_label,
-};
+use super::source_label;
 
 pub struct ModelsPage;
 
@@ -135,10 +130,6 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     library_filters.append(&type_label);
     library_filters.append(&library_type);
 
-    let downloads_box = ListBox::new();
-    downloads_box.set_selection_mode(gtk4::SelectionMode::None);
-    downloads_box.add_css_class("boxed-list");
-
     let lists = ModelLists {
         profiles: list_box.clone(),
         readiness: readiness_box.clone(),
@@ -148,8 +139,6 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
         library_query: Rc::new(RefCell::new(String::new())),
         library_type_filter: Rc::new(Cell::new(LibraryTypeFilter::All)),
         library_refresh_generation: RefreshGeneration::default(),
-        downloads: downloads_box.clone(),
-        install_poll_active: Rc::new(Cell::new(false)),
         runtime_images_changed,
     };
 
@@ -222,12 +211,7 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
 
     tasks_page.connect_map({
         let lists = lists.clone();
-        move |_| {
-            refresh_readiness_list(&lists);
-            if refresh_downloads_list(&lists) {
-                start_install_poll(&lists);
-            }
-        }
+        move |_| refresh_readiness_list(&lists)
     });
 
     let tasks_page = stack.add_titled(&tasks_page, Some("tasks"), "Tasks");
@@ -266,8 +250,6 @@ struct ModelLists {
     library_query: Rc<RefCell<String>>,
     library_type_filter: Rc<Cell<LibraryTypeFilter>>,
     library_refresh_generation: RefreshGeneration,
-    downloads: ListBox,
-    install_poll_active: Rc<Cell<bool>>,
     runtime_images_changed: Rc<dyn Fn()>,
 }
 
@@ -1122,8 +1104,6 @@ fn install_url_profile(
     lists: ModelLists,
     window: Option<gtk4::Window>,
 ) {
-    start_install_poll(&lists);
-
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
             use aileron_varlink::aileron_Models::VarlinkClientInterface;
@@ -1172,8 +1152,6 @@ fn install_url_profile(
 }
 
 fn install_catalog_profile(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
-    start_install_poll(&lists);
-
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
             use aileron_varlink::aileron_Models::VarlinkClientInterface;
@@ -1286,16 +1264,7 @@ fn refresh_model_page(lists: &ModelLists) {
     refresh_readiness_list(lists);
     refresh_library_list(lists);
     refresh_model_list(lists);
-    refresh_downloads_list(lists);
     (lists.runtime_images_changed)();
-}
-
-fn start_install_poll(lists: &ModelLists) {
-    let lists = lists.clone();
-    poll_installs_while_visible(lists.install_poll_active.clone(), move || {
-        (lists.readiness.is_mapped() || lists.profiles.is_mapped() || lists.library.is_mapped())
-            .then(|| refresh_downloads_list(&lists))
-    });
 }
 
 fn refresh_readiness_list(lists: &ModelLists) {
@@ -1369,15 +1338,6 @@ fn render_readiness_list(
             return;
         }
     };
-
-    let installing: Vec<String> = catalog
-        .iter()
-        .filter(|profile| profile.installing)
-        .map(|profile| profile.profile_id.clone())
-        .collect();
-    if !installing.is_empty() {
-        start_install_poll(lists);
-    }
 
     let assigned: HashSet<&str> = profiles
         .iter()
@@ -1846,195 +1806,6 @@ fn use_case_kind(use_case: &str) -> &'static str {
     } else {
         "Task"
     }
-}
-
-fn refresh_downloads_list(lists: &ModelLists) -> bool {
-    let list = &lists.downloads;
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-    let installs = aileron_ipc::client::connect()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client.list_installs().call().map_err(|e| e.to_string())
-        });
-
-    let installs = match installs {
-        Ok(reply) => reply.installs,
-        Err(reason) => {
-            let row = ActionRow::new();
-            row.set_title("Downloads unavailable");
-            row.set_subtitle(&reason);
-            list.append(&row);
-            return false;
-        }
-    };
-
-    if installs.is_empty() {
-        let row = ActionRow::new();
-        row.set_title("No active downloads");
-        row.set_subtitle("Install progress appears here while profiles are downloading.");
-        list.append(&row);
-    }
-
-    let has_active = installs.iter().any(|install| !install_is_terminal(install));
-    for install in installs {
-        let row = download_row(&install, lists, None);
-        list.append(&row);
-    }
-    has_active
-}
-
-fn download_row(install: &InstallStatus, lists: &ModelLists, window: Option<gtk4::Window>) -> Box {
-    let row = Box::new(Orientation::Horizontal, 12);
-    row.set_margin_top(10);
-    row.set_margin_bottom(10);
-    row.set_margin_start(12);
-    row.set_margin_end(12);
-
-    let details = Box::new(Orientation::Vertical, 6);
-    details.set_hexpand(true);
-    details.set_halign(gtk4::Align::Fill);
-    let title = Label::new(Some(&install.profile_id));
-    configure_download_label(&title, 48);
-    title.add_css_class("heading");
-    let subtitle = Label::new(Some(&download_subtitle(
-        install.bytes_pulled,
-        install.total_bytes,
-        install.bytes_per_second,
-        install.eta_seconds,
-        &install.status,
-        install.cancel_requested,
-    )));
-    configure_download_label(&subtitle, 64);
-    subtitle.add_css_class("dim-label");
-    let progress = ProgressBar::new();
-    progress.set_hexpand(true);
-    if install.total_bytes > 0 {
-        progress.set_fraction(
-            (install.bytes_pulled as f64 / install.total_bytes as f64).clamp(0.0, 1.0),
-        );
-    } else {
-        progress.pulse();
-    }
-    details.append(&title);
-    details.append(&subtitle);
-    details.append(&progress);
-    row.append(&details);
-
-    let cancel = Button::with_label("Cancel download");
-    cancel.set_valign(gtk4::Align::Center);
-    if install_is_terminal(install) {
-        return row;
-    }
-    cancel.set_sensitive(!install.cancel_requested);
-    let profile_id = install.profile_id.clone();
-    let lists_for_cancel = lists.clone();
-    cancel.connect_clicked(move |btn| {
-        let window = window
-            .clone()
-            .or_else(|| btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok()));
-        confirm_cancel_install(profile_id.clone(), lists_for_cancel.clone(), window);
-    });
-    row.append(&cancel);
-    row
-}
-
-fn configure_download_label(label: &Label, max_width_chars: i32) {
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_halign(gtk4::Align::Fill);
-    label.set_ellipsize(pango::EllipsizeMode::End);
-    label.set_max_width_chars(max_width_chars);
-}
-
-fn install_is_terminal(install: &InstallStatus) -> bool {
-    install_is_terminal_status(&install.status)
-}
-
-fn download_subtitle(
-    bytes_pulled: i64,
-    total_bytes: i64,
-    bytes_per_second: i64,
-    eta_seconds: i64,
-    status: &str,
-    cancelling: bool,
-) -> String {
-    if status.starts_with("Failed:") {
-        return status.to_string();
-    }
-
-    let prefix = if cancelling { "Cancelling" } else { status };
-    let speed = if bytes_per_second > 0 {
-        format!(" · {}", format_speed(bytes_per_second))
-    } else {
-        " · speed calculating".to_string()
-    };
-    let eta = if eta_seconds >= 0 {
-        format!(" · {} left", format_duration(eta_seconds))
-    } else {
-        String::new()
-    };
-    if total_bytes > 0 {
-        format!(
-            "{} · {:.1} / {:.1} GB{}{}",
-            prefix,
-            bytes_pulled as f64 / 1_000_000_000.0,
-            total_bytes as f64 / 1_000_000_000.0,
-            speed,
-            eta,
-        )
-    } else {
-        format!("{prefix} · size unknown{speed}")
-    }
-}
-
-fn cancel_install(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-    let result = aileron_ipc::client::connect()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client
-                .cancel_install(profile_id)
-                .call()
-                .map_err(|e| e.to_string())
-        });
-
-    match result {
-        Ok(_) => {
-            refresh_model_page(&lists);
-            start_install_poll(&lists);
-        }
-        Err(reason) => show_message(window.as_ref(), "Cancel failed", &reason),
-    }
-}
-
-fn confirm_cancel_install(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
-    let dialog = AlertDialog::builder()
-        .heading("Cancel download?")
-        .body("The current profile download will stop. You can start it again later.")
-        .build();
-    dialog.add_response("keep", "Keep downloading");
-    dialog.add_response("cancel", "Cancel download");
-    dialog.set_response_appearance("cancel", libadwaita::ResponseAppearance::Destructive);
-    dialog.set_close_response("keep");
-
-    let window_for_response = window.clone();
-    dialog.connect_response(None, move |_, response| {
-        if response == "cancel" {
-            cancel_install(
-                profile_id.clone(),
-                lists.clone(),
-                window_for_response.clone(),
-            );
-        }
-    });
-    dialog.present(window.as_ref());
 }
 
 fn candidate_rank(
