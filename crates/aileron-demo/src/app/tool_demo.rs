@@ -1,5 +1,5 @@
 use super::{ModelPortal, create_session, generation_options, stream_guided, stream_language_text};
-use aileron_portal::{GuidedInput, Session, ToolDefinition, ToolResult};
+use aileron_portal_client::{GuidedInput, Session, ToolDefinition, ToolResult};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;

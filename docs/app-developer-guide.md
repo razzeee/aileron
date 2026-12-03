@@ -36,10 +36,10 @@ Use cases are stable task tokens. Apps should request the narrowest token that m
 
 ## Run a request
 
-Rust apps can use the [`aileron-portal`](../crates/aileron-portal/src/lib.rs) Tokio client. For example, to stream a summary:
+Rust apps can use the [`aileron-portal-client`](../crates/aileron-portal-client/src/lib.rs) Tokio client. For example, to stream a summary:
 
 ```rust
-use aileron_portal::{Client, ModelPortal, Options, TextEvent};
+use aileron_portal_client::{Client, ModelPortal, Options, TextEvent};
 
 async fn summarize(article: &str) -> anyhow::Result<()> {
     let client = Client::connect().await?;

@@ -1,7 +1,7 @@
 use super::super::{
     execution_options, friendly_error, portal_client, string_option_value, text_shorthand_json,
 };
-use aileron_portal::{ModelPortal, Session, TextEvent};
+use aileron_portal_client::{ModelPortal, Session, TextEvent};
 use gtk4::prelude::*;
 use gtk4::{
     Box, Button, CheckButton, DropDown, Label, Orientation, ScrolledWindow, SpinButton, StringList,

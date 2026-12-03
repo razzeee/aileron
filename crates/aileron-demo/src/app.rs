@@ -2,7 +2,7 @@ mod frontends;
 pub(crate) mod tool_demo;
 mod tts;
 
-use aileron_portal::{
+use aileron_portal_client::{
     Client, GuidedInput, GuidedOutput, ModelPortal, Options as PortalOptions, Session, TextEvent,
     ToolCall, VisionDepthMap, VisionDetection, VisionMask, string_option as string_option_value,
 };

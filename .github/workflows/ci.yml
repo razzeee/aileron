@@ -42,7 +42,7 @@ jobs:
       - name: cargo check (core crates only)
         run: >
           cargo check --locked
-          -p aileron-portal
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
@@ -52,7 +52,7 @@ jobs:
       - name: cargo test (core crates only)
         run: >
           cargo test --locked
-          -p aileron-portal
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon
@@ -62,7 +62,7 @@ jobs:
       - name: cargo clippy (core crates only)
         run: >
           cargo clippy --locked
-          -p aileron-portal
+          -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
           -p aileron-daemon

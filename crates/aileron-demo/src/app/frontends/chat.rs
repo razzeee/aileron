@@ -104,7 +104,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let history = Rc::new(RefCell::new(Vec::<ChatMessage>::new()));
     let memory = Rc::new(RefCell::new(Vec::<String>::new()));
     let session = Rc::new(RefCell::new(
-        None::<std::sync::Arc<aileron_portal::Session>>,
+        None::<std::sync::Arc<aileron_portal_client::Session>>,
     ));
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
 

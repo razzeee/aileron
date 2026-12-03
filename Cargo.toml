@@ -6,7 +6,7 @@ members = [
     "crates/aileron-daemon",
     "crates/aileron",
     "crates/aileron-demo",
-    "crates/aileron-portal",
+    "crates/aileron-portal-client",
     "crates/aileron-runtime",
     "crates/aileron-runtime-wire",
 ]

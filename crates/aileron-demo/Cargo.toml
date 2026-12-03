@@ -9,7 +9,7 @@ name = "aileron-demo"
 path = "src/main.rs"
 
 [dependencies]
-aileron-portal = { path = "../aileron-portal" }
+aileron-portal-client = { path = "../aileron-portal-client" }
 tokio    = { workspace = true }
 anyhow   = { workspace = true }
 tracing  = { workspace = true }

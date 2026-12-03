@@ -1,5 +1,5 @@
 [package]
-name = "aileron-portal"
+name = "aileron-portal-client"
 description = "Application client for the experimental desktop model portals"
 version.workspace = true
 edition.workspace = true
