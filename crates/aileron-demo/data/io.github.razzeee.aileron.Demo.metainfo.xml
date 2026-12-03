@@ -10,9 +10,9 @@
   </developer>
   <description>
     <p>
-      Summarize an article, transcribe a recording or describe an image
-      using the models you have set up in Aileron. Each example requests a
-      task through the experimental desktop portal, just as another app would.
+      Summarize an article, transcribe a recording or describe an image.
+      The demo sends each request through the experimental desktop portal.
+      Choose which local model handles each task in Aileron.
     </p>
   </description>
   <launchable type="desktop-id">io.github.razzeee.aileron.Demo.desktop</launchable>

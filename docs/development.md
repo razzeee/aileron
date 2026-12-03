@@ -74,9 +74,9 @@ PREFIX="$HOME/.local" sh crates/aileron-demo/install.sh target/release/aileron-d
 With `~/.local/bin` on the desktop session's `PATH`, open **Aileron Demo**
 from the application menu. You can also use `cargo run -p aileron-demo`
 with the desktop entry installed so the host portal can identify the app.
-Enter an article in **Text lab** and select **Summarize**. On first use, the portal
-asks whether the app can generate text. You can change the decision on the
-Permissions page.
+Enter an article in **Text lab** and select **Summarize**. The first time,
+the portal asks whether the demo can generate text. You can change your
+answer on the manager's Permissions page.
 
 ### Build the sandboxed demo
 
@@ -95,10 +95,10 @@ flatpak run org.flatpak.Builder --user --install-deps-from=flathub \
 flatpak run io.github.razzeee.aileron.Demo
 ```
 
-The sandbox and native builds use the same portal identity. If you previously
-used `org.aileron.Demo`, its grants **and denials** still belong to that ID.
-Expect a fresh consent prompt; deny again if you want to keep access blocked.
-Installed models and task assignments are shared daemon state and remain available.
+The native and Flatpak builds use the same app ID. If you used `org.aileron.Demo`,
+your grants and denials still apply to that ID. The portal asks again for the
+new ID. To keep access blocked, deny the new request. You can keep using your
+installed models and task assignments.
 
 Flatpak treats the new ID as a separate app. Installing it leaves the old app
 and its data in `~/.var/app/org.aileron.Demo/` alone. Per-app Flatpak overrides
