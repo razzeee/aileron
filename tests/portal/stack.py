@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import select
 import signal
@@ -241,23 +242,28 @@ def main():
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
         else:
+            def get_info_response(interfaces):
+                reply = json.dumps({"parameters": {
+                    "vendor": "Test",
+                    "product": "Legacy runtime",
+                    "version": "1",
+                    "url": "https://example.org",
+                    "interfaces": interfaces,
+                }})
+                return (
+                    "IFS= read -r -d '' request || exit 1\n"
+                    f"printf '%s\\0' {shlex.quote(reply)} >&0\n"
+                )
+
             probe_cases = (
                 ("silent", "", "runtime did not answer the Varlink startup probe"),
                 ("closed", "IFS= read -r -d '' request\nexit 0\n", "runtime closed the protocol socket"),
-                ("malformed", (
-                    "IFS= read -r -d '' request || exit 1\n"
-                    "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
-                    "\"product\":\"Legacy runtime\",\"version\":\"1\","
-                    "\"url\":\"https://example.org\","
-                    "\"interfaces\":\"not found\"}}' >&0\n"
-                ), "invalid Varlink GetInfo reply"),
-                ("incompatible", (
-                    "IFS= read -r -d '' request || exit 1\n"
-                    "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
-                    "\"product\":\"Legacy runtime\",\"version\":\"1\","
-                    "\"url\":\"https://example.org\","
-                    "\"interfaces\":[\"org.varlink.service\"]}}' >&0\n"
-                ), "runtime protocol is incompatible; update the runtime image"),
+                ("malformed", get_info_response("not found"), "invalid Varlink GetInfo reply"),
+                (
+                    "incompatible",
+                    get_info_response(["org.varlink.service"]),
+                    "runtime protocol is incompatible; update the runtime image",
+                ),
             )
             for name, response, _ in probe_cases:
                 fixture = runtime_rootfs(f"aileron_{name}_ci")
