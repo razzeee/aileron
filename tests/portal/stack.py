@@ -11,7 +11,6 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import select
 import signal
@@ -204,22 +203,12 @@ def main():
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
-        def copy_executable(executable, rootfs, executable_path):
-            shutil.copy2(executable, rootfs / executable_path)
-            libraries = subprocess.check_output(
-                ["/usr/bin/ldd", str(executable)], text=True,
-                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-            )
-            assert "not found" not in libraries, libraries
-            for library in set(re.findall(r"/[^\s()]+", libraries)):
-                path = rootfs / library.lstrip("/")
-                path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(library, path)
+        from probe_crun import copy_trusted_executable
 
         rootfs = root / "oci/rootfs/aileron_stub_ci"
         rootfs.mkdir(parents=True)
         stub = binaries / "aileron-runtime-stub"
-        copy_executable(stub, rootfs, "entrypoint")
+        copy_trusted_executable(stub, rootfs, "entrypoint")
         for directory in ("proc", "tmp", "dev/shm", "model"):
             (rootfs / directory).mkdir(parents=True, exist_ok=True)
 
@@ -249,22 +238,35 @@ def main():
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
         else:
-            legacy = rootfs.parent / "aileron_legacy_ci"
-            for directory in ("bin", "proc", "tmp", "dev/shm", "model"):
-                (legacy / directory).mkdir(parents=True, exist_ok=True)
-            copy_executable(Path("/bin/sh"), legacy, "bin/sh")
-            entrypoint = legacy / "entrypoint"
-            entrypoint.write_text(
-                "#!/bin/sh\n"
-                "printf '[legacy-runtime] ready\\n' >&2\n"
-                "while IFS= read -r line; do :; done\n"
-            )
-            entrypoint.chmod(0o755)
-            classify_profile = dict(profile, profile_id="ci-classify", runtime_id="systemone",
-                                    runtime_images=[dict(variant="cpu", image_ref="aileron/legacy:ci")],
-                                    use_cases=["language.classify"])
-            (data / "profiles/ci-classify.json").write_text(json.dumps(classify_profile))
-            assignments["language.classify"] = "ci-classify"
+            for name, response in (
+                ("silent", ""),
+                ("incompatible", (
+                    "IFS= read -r -d '' request || exit 1\n"
+                    "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
+                    "\"product\":\"Legacy runtime\",\"version\":\"1\","
+                    "\"url\":\"https://example.org\","
+                    "\"interfaces\":[\"org.varlink.service\"]}}' >&0\n"
+                )),
+            ):
+                fixture = rootfs.parent / f"aileron_{name}_ci"
+                for directory in ("proc", "tmp", "dev/shm", "model"):
+                    (fixture / directory).mkdir(parents=True, exist_ok=True)
+                copy_trusted_executable(Path("/bin/bash"), fixture, "bin/bash")
+                entrypoint = fixture / "entrypoint"
+                entrypoint.write_text(
+                    "#!/bin/bash\n"
+                    "printf '[test-runtime] ready\\n' >&2\n"
+                    + response
+                    + "while IFS= read -r line; do :; done\n"
+                )
+                entrypoint.chmod(0o755)
+                classify_profile = dict(
+                    profile, profile_id=f"ci-{name}", runtime_id="systemone",
+                    runtime_images=[dict(variant="cpu", image_ref=f"aileron/{name}:ci")],
+                    use_cases=["language.classify"],
+                )
+                (data / f"profiles/ci-{name}.json").write_text(json.dumps(classify_profile))
+            assignments["language.classify"] = "ci-silent"
         (data / "assignments.json").write_text(json.dumps(assignments))
         (data / "permissions.json").write_text(
             json.dumps(
@@ -332,9 +334,17 @@ def main():
                 capability="language.generate",
                 allowed=True,
             )
-            created = create_session(bus, "classify", task="language.classify")
-            assert created.response == 0, created
-            session = xdp.Session.from_response(bus, created)
+            def classify(token, questions):
+                created = create_session(bus, token, task="language.classify")
+                assert created.response == 0, created
+                session = xdp.Session.from_response(bus, created)
+                result = xdp.Request(bus, interface).call(
+                    "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
+                    questions_json=json.dumps(questions), options={},
+                )
+                session.session_interface.Close(timeout=5)
+                return result
+
             questions = {
                 "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
             }
@@ -345,11 +355,7 @@ def main():
                     "priority": {"type": "score", "instructions": "How urgent is it?",
                                  "criteria": ["Can wait", "Today", "Immediately"]},
                 })
-            result = xdp.Request(bus, interface).call(
-                "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
-                questions_json=json.dumps(questions), options={},
-            )
-            session.session_interface.Close(timeout=5)
+            result = classify("classify", questions)
             if args.systemone:
                 assert result.response == 0, result
                 answers = json.loads(result.results["answers_json"])
@@ -358,7 +364,11 @@ def main():
                 print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
             else:
                 assert result.response == 2, result
-                assert "update the runtime image" in result.results.get("error", ""), result
+                assert "runtime did not answer the Varlink startup probe" in result.results.get("error", ""), result
+                management("aileron.Models.AssignUseCase", profile_id="ci-incompatible", use_case="language.classify")
+                result = classify("incompatible_classify", questions)
+                assert result.response == 2, result
+                assert "runtime protocol is incompatible; update the runtime image" in result.results.get("error", ""), result
                 print("PASS: incompatible cached runtime returns an update error through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",

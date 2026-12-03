@@ -41,7 +41,8 @@ and uses the real frontend, daemon, and compiled Rust stub
 inside the daemon's real crun container wrapper. Its CI checks cover:
 
 - Persisted permission denial returned through public D-Bus, with no daemon session.
-- A cached runtime without Varlink returns an update error through public D-Bus.
+- A silent runtime returns a probe timeout through public D-Bus. A runtime
+  that replies without advertising `aileron.Runtime` returns an update error.
 - Permission grant through the management API followed by public session creation.
 - Language `StreamResponse` tokens, request/session correlation and terminal success.
 - Guided snapshots, terminal tool calls, and `StreamSubmitToolResultsGuided`

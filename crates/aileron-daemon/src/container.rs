@@ -366,7 +366,10 @@ impl Container {
             }
         });
         check_deadline()?;
-        result.context("runtime protocol is incompatible; update the runtime image")
+        if !result.context("runtime Varlink startup probe failed")? {
+            bail!("runtime protocol is incompatible; update the runtime image");
+        }
+        Ok(())
     }
 
     fn call(&self, req: &ContainerRequest, media: Option<InputMedia<'_>>) -> Result<()> {
@@ -4606,26 +4609,44 @@ mod tests {
     }
 
     #[test]
-    fn runtime_protocol_probe_rejects_a_reply_completed_after_startup_deadline() {
+    fn runtime_protocol_probe_times_out_on_an_incomplete_reply() {
         use std::io::Write;
         use std::time::{Duration, Instant};
 
         let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
         let (socket, mut peer) = UnixStream::pair().unwrap();
         container.socket = socket;
+        peer.write_all(b"{").unwrap();
         let deadline = Instant::now() + Duration::from_millis(300);
+        let (finished, watchdog) = std::sync::mpsc::channel();
         let reply = thread::spawn(move || {
-            peer.write_all(b"{").unwrap();
-            thread::sleep(Duration::from_millis(200));
-            let _ = peer.write_all(b"\"parameters\":");
-            thread::sleep(Duration::from_millis(200));
-            let _ = peer.write_all(b"{\"interfaces\":[\"aileron.Runtime\"]}}\0");
+            let completed_before_close = watchdog.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(peer);
+            completed_before_close
         });
         let result = container.check_runtime_protocol(deadline, || Ok(()));
-        reply.join().unwrap();
+        let _ = finished.send(());
+        assert!(reply.join().unwrap(), "probe blocked until the peer closed");
         assert_eq!(
             result.unwrap_err().to_string(),
             "container startup timed out"
+        );
+    }
+
+    #[test]
+    fn runtime_protocol_probe_does_not_label_a_closed_socket_incompatible() {
+        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let (socket, peer) = UnixStream::pair().unwrap();
+        container.socket = socket;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let error = container
+            .check_runtime_protocol(deadline, || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "runtime Varlink startup probe failed");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "runtime closed the protocol socket"
         );
     }
 

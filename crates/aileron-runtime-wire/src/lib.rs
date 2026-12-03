@@ -140,7 +140,7 @@ pub fn read_frame(socket: &UnixStream) -> Result<Option<(Value, Attachments)>> {
 pub fn probe_runtime(
     socket: &UnixStream,
     wait_for_reply: impl FnMut() -> Result<()>,
-) -> Result<()> {
+) -> Result<bool> {
     write_frame(
         socket,
         &json!({"method": "org.varlink.service.GetInfo"}),
@@ -148,13 +148,10 @@ pub fn probe_runtime(
     )?;
     let (reply, _) =
         read_frame_after(socket, wait_for_reply)?.context("runtime closed the protocol socket")?;
-    ensure!(
-        reply["parameters"]["interfaces"]
-            .as_array()
-            .is_some_and(|interfaces| interfaces.iter().any(|name| name == "aileron.Runtime")),
-        "runtime did not advertise aileron.Runtime"
-    );
-    Ok(())
+    let interfaces = reply["parameters"]["interfaces"]
+        .as_array()
+        .context("invalid Varlink GetInfo reply")?;
+    Ok(interfaces.iter().any(|name| name == "aileron.Runtime"))
 }
 
 fn read_frame_after(

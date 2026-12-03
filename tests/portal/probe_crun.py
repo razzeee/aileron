@@ -8,25 +8,22 @@ import subprocess
 import tempfile
 
 
-def build_rootfs(rootfs):
-    rootfs.mkdir()
-    sources = {Path("/bin/sh"), Path("/usr/bin/cat")}
+def copy_trusted_executable(binary, rootfs, executable_path):
     # ldd is only safe for trusted executables. Never accept payload paths here,
     # or inherit LD_* variables that could change dependency resolution.
-    for binary in sorted(sources):
-        libraries = subprocess.check_output(
-            ["/usr/bin/ldd", str(binary)],
-            text=True,
-            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    libraries = subprocess.check_output(
+        ["/usr/bin/ldd", str(binary)],
+        text=True,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    if "=> not found" in libraries:
+        raise RuntimeError(f"Unresolved dependencies for {binary}:\n{libraries}")
+    sources = {
+        Path(library)
+        for library in re.findall(
+            r"(?:=>\s+|^\s*)(/\S+)\s+\(", libraries, re.MULTILINE
         )
-        if "=> not found" in libraries:
-            raise RuntimeError(f"Unresolved dependencies for {binary}:\n{libraries}")
-        sources.update(
-            Path(library)
-            for library in re.findall(
-                r"(?:=>\s+|^\s*)(/\S+)\s+\(", libraries, re.MULTILINE
-            )
-        )
+    }
     for source in sorted(sources):
         if ".." in source.parts:
             raise RuntimeError(f"Unsafe dependency path: {source}")
@@ -35,6 +32,15 @@ def build_rootfs(rootfs):
         # Dereference both binary and library symlinks, but preserve their load
         # paths. This also handles merged-/usr systems without dangling links.
         shutil.copy2(source, destination)
+    destination = rootfs / executable_path
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(binary, destination)
+
+
+def build_rootfs(rootfs):
+    rootfs.mkdir()
+    for executable in ("bin/sh", "usr/bin/cat"):
+        copy_trusted_executable(Path("/") / executable, rootfs, executable)
     # crun also needs /dev when preparing its default devices.
     for directory in ("dev", "proc", "sys/fs/cgroup"):
         (rootfs / directory).mkdir(parents=True)
