@@ -4,8 +4,8 @@ use super::super::{
 use aileron_portal_client::{ModelPortal, Session, TextEvent};
 use gtk4::prelude::*;
 use gtk4::{
-    Box, Button, CheckButton, DropDown, Label, Orientation, ScrolledWindow, SpinButton, StringList,
-    StringObject, TextBuffer, TextView,
+    Box, Button, CheckButton, DropDown, Label, Orientation, SpinButton, StringList, StringObject,
+    TextBuffer,
 };
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -130,16 +130,14 @@ fn selection(dropdown: &DropDown) -> Option<String> {
 }
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let root = Box::new(Orientation::Vertical, 12);
-    for setter in [
-        Box::set_margin_top,
-        Box::set_margin_bottom,
-        Box::set_margin_start,
-        Box::set_margin_end,
-    ] {
-        setter(&root, 12);
-    }
-    let load = Button::with_label("Load model capabilities");
+    let root = super::workspace(
+        "Look inside an answer",
+        "Check which reasoning controls the assigned model supports, then try a question.",
+    );
+    let load = Button::builder()
+        .label("Check Model Capabilities")
+        .halign(gtk4::Align::Start)
+        .build();
     let modes = DropDown::from_strings(&["Default"]);
     let efforts = DropDown::from_strings(&["Default"]);
     modes.set_sensitive(false);
@@ -155,6 +153,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     root.append(&load);
     root.append(&status);
+    let options = Box::new(Orientation::Vertical, 8);
     for (label, widget) in [
         ("Thinking", modes.clone().upcast::<gtk4::Widget>()),
         ("Effort", efforts.clone().upcast()),
@@ -163,38 +162,27 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let row = Box::new(Orientation::Horizontal, 8);
         row.append(&Label::new(Some(label)));
         row.append(&widget);
-        root.append(&row);
+        options.append(&row);
     }
-    root.append(&include);
-    root.append(
+    options.append(&include);
+    options.append(
         &Label::builder()
             .label("The token budget includes both reasoning and the answer.")
             .xalign(0.0)
+            .wrap(true)
+            .build(),
+    );
+    root.append(
+        &gtk4::Expander::builder()
+            .label("Reasoning Options")
+            .child(&options)
             .build(),
     );
     let input = TextBuffer::new(None);
     input.set_text("Explain how you would check whether a proposed solution is correct.");
     let reasoning = TextBuffer::new(None);
     let answer = TextBuffer::new(None);
-    for (label, buffer, editable) in [
-        ("Prompt", &input, true),
-        ("Reasoning", &reasoning, false),
-        ("Answer", &answer, false),
-    ] {
-        root.append(&Label::builder().label(label).xalign(0.0).build());
-        let view = TextView::builder()
-            .buffer(buffer)
-            .editable(editable)
-            .wrap_mode(gtk4::WrapMode::WordChar)
-            .build();
-        root.append(
-            &ScrolledWindow::builder()
-                .child(&view)
-                .min_content_height(120)
-                .vexpand(true)
-                .build(),
-        );
-    }
+    root.append(&super::editor("Question", &input, true, 96));
     let row = Box::new(Orientation::Horizontal, 8);
     let run = Button::with_label("Run");
     run.set_sensitive(false);
@@ -203,6 +191,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
     row.append(&run);
     row.append(&cancel);
     root.append(&row);
+    root.append(&super::result_panel("Reasoning", &reasoning, 120));
+    root.append(&super::result_panel("Answer", &answer, 150));
     let state = Arc::new(Mutex::new(State::default()));
     let (tx, rx) = mpsc::channel();
     {

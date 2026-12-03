@@ -1,9 +1,7 @@
 use super::super::{SpeechEvent, friendly_error, process_speech_recording, temp_audio_path};
 use super::scrollable_page;
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box, Button, Entry, Label, Orientation, ScrolledWindow, Spinner, TextBuffer, TextView,
-};
+use gtk4::{Align, Box, Button, Entry, Label, Orientation, Spinner, TextBuffer};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -41,18 +39,9 @@ struct SpeechUi {
 }
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = Box::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(12);
-    vbox.set_margin_bottom(12);
-    vbox.set_margin_start(12);
-    vbox.set_margin_end(12);
-
-    vbox.append(
-        &Label::builder()
-            .label("Record microphone audio to transcribe it or translate it into the target language. Live mode shows provisional results while you record.")
-            .xalign(0.0)
-            .wrap(true)
-            .build(),
+    let vbox = super::workspace(
+        "Turn speech into text",
+        "Record a passage, then transcribe or translate it. For words as you speak, start a live transcript.",
     );
 
     let button_row = Box::new(Orientation::Horizontal, 8);
@@ -70,11 +59,16 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let live_translate_button = Button::with_label("Live Translate");
     button_row.append(&record_button);
     button_row.append(&stop_button);
-    button_row.append(&transcribe_button);
-    button_row.append(&translate_button);
-    button_row.append(&live_transcribe_button);
-    button_row.append(&live_translate_button);
     vbox.append(&button_row);
+    let live = Box::new(Orientation::Horizontal, 8);
+    live.append(&live_transcribe_button);
+    live.append(&live_translate_button);
+    vbox.append(
+        &gtk4::Expander::builder()
+            .label("Live Transcription")
+            .child(&live)
+            .build(),
+    );
 
     let language_fields = gtk4::Grid::builder()
         .column_spacing(8)
@@ -101,7 +95,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     target_label.set_mnemonic_widget(Some(&target_language_entry));
     language_fields.attach(&target_label, 0, 1, 1, 1);
     language_fields.attach(&target_language_entry, 1, 1, 1, 1);
-    vbox.append(&language_fields);
+    vbox.append(
+        &gtk4::Expander::builder()
+            .label("Languages")
+            .child(&language_fields)
+            .build(),
+    );
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -126,7 +125,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .css_classes(vec!["heading"])
         .build();
     let status_detail = Label::builder()
-        .label("Use Record for a saved capture, or Live Transcribe / Live Translate for provisional updates.")
+        .label("Your microphone is off.")
         .xalign(0.0)
         .wrap(true)
         .build();
@@ -134,23 +133,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_text.append(&status_detail);
     status_row.append(&status_text);
     vbox.append(&status_row);
+    let processing = Box::new(Orientation::Horizontal, 8);
+    processing.append(&transcribe_button);
+    processing.append(&translate_button);
+    vbox.append(&processing);
+    transcribe_button
+        .bind_property("sensitive", &processing, "visible")
+        .sync_create()
+        .build();
 
     let transcript_buffer = TextBuffer::new(None);
-    let transcript_view = TextView::builder()
-        .buffer(&transcript_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    vbox.append(&Label::builder().label("Result").xalign(0.0).build());
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&transcript_view)
-            .min_content_height(320)
-            .vexpand(true)
-            .build(),
-    );
+    vbox.append(&super::result_panel("Transcript", &transcript_buffer, 200));
 
     let recording = Rc::new(RefCell::new(None::<Recording>));
     let last_audio = Rc::new(RefCell::new(None::<PathBuf>));

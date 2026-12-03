@@ -6,19 +6,22 @@ use super::super::{
 use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, CheckButton, DropDown, Entry, FileDialog, Label, Orientation,
-    ScrolledWindow, Spinner, TextBuffer, TextView,
+    Align, Box, Button, CheckButton, DropDown, Entry, FileDialog, Label, Orientation, Spinner,
+    TextBuffer,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let text_box = Box::new(Orientation::Vertical, 12);
-    text_box.set_margin_top(12);
-    text_box.set_margin_bottom(12);
-    text_box.set_margin_start(12);
-    text_box.set_margin_end(12);
+    let text_box = super::workspace(
+        "Work with a passage",
+        "Try the field note below, paste your own text, or import an article.",
+    );
+    let source_buffer = TextBuffer::new(None);
+    source_buffer.set_text("At dawn, volunteers counted swifts over the old station. They spotted 34 birds in twenty minutes, twice as many as last week. Most circled the east roof before flying towards the river. The group will return on Friday to check whether the new nesting boxes are in use.");
+    let source = super::editor("Source Text", &source_buffer, true, 110);
+    text_box.append(&source);
 
     let url_entry = Entry::builder()
         .placeholder_text("https://example.com/article")
@@ -28,26 +31,23 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let url_row = Box::new(Orientation::Horizontal, 8);
     url_row.append(&url_entry);
     url_row.append(&fetch_button);
-    text_box.append(&url_row);
-
-    let source_buffer = TextBuffer::new(None);
-    let source_view = TextView::builder()
-        .buffer(&source_buffer)
-        .editable(true)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
+    let import = Box::new(Orientation::Vertical, 6);
+    let fetch_error = Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
         .build();
-    text_box.append(&Label::builder().label("Article text").xalign(0.0).build());
+    import.append(&url_row);
+    import.append(&fetch_error);
     text_box.append(
-        &ScrolledWindow::builder()
-            .child(&source_view)
-            .vexpand(true)
+        &gtk4::Expander::builder()
+            .label("Import from a URL")
+            .child(&import)
             .build(),
     );
 
     let mode_row = Box::new(Orientation::Horizontal, 8);
-    mode_row.append(&Label::builder().label("Mode").xalign(0.0).build());
+    mode_row.append(&Label::builder().label("Task").xalign(0.0).build());
     let mode_dropdown = DropDown::from_strings(&DemoMode::labels());
     mode_dropdown.set_selected(DemoMode::Summarize.index());
     mode_dropdown.set_hexpand(true);
@@ -65,24 +65,41 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .hexpand(true)
         .ellipsize(gtk4::pango::EllipsizeMode::Middle)
         .build();
-    let speech_row = Box::new(Orientation::Horizontal, 8);
+    let speech_row = Box::new(Orientation::Vertical, 8);
     speech_row.append(&speak_response);
-    speech_row.append(&choose_wav_button);
-    speech_row.append(&wav_label);
-    text_box.append(&speech_row);
-    text_box.append(&keep_partial);
+    let destination = Box::new(Orientation::Horizontal, 8);
+    destination.append(&choose_wav_button);
+    destination.append(&wav_label);
+    speech_row.append(&destination);
+    speech_row.append(&keep_partial);
+    let speech_options = gtk4::Expander::builder()
+        .label("Spoken Summary Options")
+        .child(&speech_row)
+        .build();
+    text_box.append(&speech_options);
 
     let action_row = Box::new(Orientation::Horizontal, 8);
     let summarize_button = Button::builder()
         .label("Summarize")
-        .css_classes(vec!["suggested-action"])
-        .hexpand(true)
+        .css_classes(["suggested-action", "pill"])
         .build();
     let cancel_button = Button::with_label("Cancel");
     cancel_button.set_sensitive(false);
+    cancel_button
+        .bind_property("sensitive", &cancel_button, "visible")
+        .sync_create()
+        .build();
     action_row.append(&summarize_button);
     action_row.append(&cancel_button);
     text_box.append(&action_row);
+    summarize_button
+        .bind_property("sensitive", &mode_dropdown, "sensitive")
+        .sync_create()
+        .build();
+    summarize_button
+        .bind_property("sensitive", &import, "sensitive")
+        .sync_create()
+        .build();
 
     let wav_path = Rc::new(RefCell::new(None::<PathBuf>));
     let active_cancel = Rc::new(RefCell::new(None::<CancellationToken>));
@@ -99,12 +116,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     {
         let wav_path = Rc::clone(&wav_path);
         let wav_label = wav_label.clone();
-        choose_wav_button.connect_clicked(move |_| {
+        choose_wav_button.connect_clicked(move |button| {
             let dialog = FileDialog::builder().title("Save spoken summary").build();
             let wav_path = Rc::clone(&wav_path);
             let wav_label = wav_label.clone();
             dialog.save(
-                None::<&gtk4::Window>,
+                button.root().and_downcast::<gtk4::Window>().as_ref(),
                 None::<&gio::Cancellable>,
                 move |result| {
                     let Ok(file) = result else {
@@ -130,6 +147,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let mode = DemoMode::from_index(dropdown.selected()).unwrap_or(DemoMode::Summarize);
             summarize_button.set_label(mode.ready_label());
             let can_speak = matches!(mode, DemoMode::Summarize);
+            speech_options.set_visible(can_speak);
             speak_response.set_sensitive(can_speak);
             choose_wav_button.set_sensitive(can_speak && speak_response.is_active());
             keep_partial.set_sensitive(can_speak && speak_response.is_active());
@@ -185,31 +203,30 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    let output_view = TextView::builder()
-        .buffer(&output_buffer)
-        .editable(false)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
-        .build();
-    text_box.append(&Label::builder().label("Output").xalign(0.0).build());
+    status_row.set_visible(false);
     text_box.append(&status_row);
-    text_box.append(
-        &ScrolledWindow::builder()
-            .child(&output_view)
-            .min_content_height(240)
-            .vexpand(true)
-            .build(),
-    );
+    text_box.append(&super::result_panel("Result", &output_buffer, 150));
 
     {
         let url_entry = url_entry.clone();
         let source_buffer = source_buffer.clone();
-        fetch_button.connect_clicked(move |_| {
-            let url = url_entry.text().to_string();
+        let summarize_button = summarize_button.downgrade();
+        fetch_button.connect_clicked(move |button| {
+            let url = url_entry.text().trim().to_string();
             if url.is_empty() {
+                url_entry.grab_focus();
                 return;
             }
+            let Some(summarize_button) = summarize_button.upgrade() else {
+                return;
+            };
+            summarize_button.set_sensitive(false);
+            button.set_label("Fetching…");
+            let button = button.clone();
+            source.set_sensitive(false);
+            let source = source.clone();
+            fetch_error.set_visible(false);
+            let fetch_error = fetch_error.clone();
             let source_buffer = source_buffer.clone();
             glib::spawn_future_local(async move {
                 let result: Result<String, String> = gio::spawn_blocking(move || {
@@ -220,8 +237,14 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
                 match result {
                     Ok(text) => source_buffer.set_text(&text),
-                    Err(e) => source_buffer.set_text(&format!("[fetch error: {e}]")),
+                    Err(e) => {
+                        fetch_error.set_text(&format!("Could not import the article: {e}"));
+                        fetch_error.set_visible(true);
+                    }
                 }
+                source.set_sensitive(true);
+                button.set_label("Fetch");
+                summarize_button.set_sensitive(true);
             });
         });
     }
@@ -242,7 +265,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
         summarize_button.connect_clicked(move |_| {
             let (start, end) = source_buffer.bounds();
             let text = source_buffer.text(&start, &end, false).to_string();
+            status_row.set_visible(true);
             if text.trim().is_empty() {
+                status_title.set_text("Source text is empty");
+                status_detail.set_text("Enter a passage or import an article to run this task.");
                 return;
             }
             let mode =
