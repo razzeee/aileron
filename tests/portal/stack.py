@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import select
@@ -98,7 +99,24 @@ def main():
     )
     parser.add_argument("--systemone", nargs=2, type=Path, metavar=("MODEL_DIR", "ROOTFS"),
                         help="also install and exercise the real CPU classifier using local artifacts")
+    parser.add_argument("--check-profile", nargs=2, metavar=("PROFILE_ID", "ROOTFS"),
+                        help="install and check tesseract-fast-eng or e5-small-v2-q8-0 instead of the stub")
+    parser.add_argument("--packaged-model-dir", type=Path,
+                        help="check the profile using system model files and a system rootfs")
+    parser.add_argument("--profile-variant", choices=("cpu", "vulkan", "cuda", "rocm"),
+                        help="image variant to use with --check-profile (default: cpu)")
     args = parser.parse_args()
+    if (args.packaged_model_dir or args.profile_variant) and not args.check_profile:
+        parser.error("--packaged-model-dir and --profile-variant require --check-profile")
+    if args.check_profile:
+        if args.systemone or args.check_cancellation:
+            parser.error("--check-profile runs separately from the stub and classifier checks")
+        from small_profiles import PROFILES, check_profile
+
+        profile_id, profile_rootfs = args.check_profile
+        if profile_id not in PROFILES:
+            parser.error(f"choose a profile from {', '.join(PROFILES)}")
+        runtime_id, task = PROFILES[profile_id]
     build = args.build_dir.resolve()
     binaries = args.bin_dir.resolve()
     source = Path(__file__).resolve().parents[2] / "xdg-desktop-portal"
@@ -108,6 +126,8 @@ def main():
     if args.systemone:
         cold_classification_timeout_ms = 6 * 60 * 1000
         os.environ.setdefault("XDP_DBUS_TIMEOUT", str(cold_classification_timeout_ms))
+    if args.check_profile:
+        os.environ.setdefault("XDP_DBUS_TIMEOUT", str(3 * 60 * 1000))
     import tests.xdp_utils as xdp
 
     app_id = "org.aileron.StackTest"
@@ -141,7 +161,7 @@ def main():
             GSETTINGS_BACKEND="memory",
             AILERON_DATA_HOME=env["XDG_DATA_HOME"],
             AILERON_RUNTIME_DIR=env["XDG_RUNTIME_DIR"],
-            AILERON_VARIANT="cpu",
+            AILERON_VARIANT=args.profile_variant or "cpu",
             AILERON_OCI_STORE=str(root / "oci"),
             AILERON_CONTAINER_MEMORY="8g" if args.systemone else "512m",
             NO_COLOR="1",
@@ -231,7 +251,31 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
-        if args.systemone:
+        if args.check_profile:
+            catalog = Path(env["AILERON_MANIFEST_DIRS"])
+            library = source.parent / "manifests"
+            if not (library / "models" / f"{profile_id}.json").exists():
+                library = library / "examples"
+            for kind, name in (("models", profile_id), ("runtimes", runtime_id)):
+                (catalog / kind).mkdir()
+                shutil.copy2(library / kind / f"{name}.json", catalog / kind)
+            runtime = json.loads((catalog / "runtimes" / f"{runtime_id}.json").read_text())
+            variant = env["AILERON_VARIANT"]
+            if variant not in runtime["images"]:
+                parser.error(f"{runtime_id} has no {variant} image")
+            rootfs_key = re.sub(r"[^a-zA-Z0-9._-]", "_", runtime["images"][variant])
+            runtime_dir = rootfs.parent
+            if args.packaged_model_dir:
+                system = Path(env["AILERON_SYSTEM_DATA_DIR"])
+                runtime_dir = system / "oci/rootfs"
+                runtime_dir.mkdir(parents=True)
+                manifest = json.loads((catalog / "models" / f"{profile_id}.json").read_text())
+                model_dir = system / "models" / manifest["model_id"]
+                model_dir.parent.mkdir(parents=True)
+                model_dir.symlink_to(args.packaged_model_dir.resolve(strict=True))
+            (runtime_dir / rootfs_key).symlink_to(Path(profile_rootfs).resolve(strict=True))
+            assignments.pop(task, None)
+        elif args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
             catalog = Path(env["AILERON_MANIFEST_DIRS"])
@@ -334,6 +378,26 @@ def main():
                         "session_handle_token": dbus.String(token, variant_level=1)
                     },
                 )
+
+            if args.check_profile:
+                if args.packaged_model_dir:
+                    profiles = management("aileron.Models.List")["profiles"]
+                    assert any(p["profile_id"] == profile_id and p["source"] == "system" for p in profiles)
+                    management("aileron.Models.AssignUseCase", profile_id=profile_id, use_case=task)
+                else:
+                    installation = management("aileron.Models.InstallManifest", profile_id=profile_id, timeout=300)
+                    assert installation["auto_assigned"] == [task], installation
+                capability = "vision.image_to_text" if task == "vision.ocr" else task
+                management("aileron.Permissions.SetAppPermission", app_id=app_id, capability=capability, allowed=True)
+                portal = "experimental.Vision1" if task == "vision.ocr" else "experimental.Language1"
+                created = create_session(bus, "small_profile", portal, task)
+                assert created.response == 0, created
+                session = xdp.Session.from_response(bus, created)
+                try:
+                    check_profile(bus, xdp, portal, session.handle, task, env)
+                finally:
+                    session.session_interface.Close(timeout=5)
+                return
 
             if args.systemone:
                 installation = management("aileron.Models.InstallManifest", profile_id="elephant-1-q4-k-m", timeout=600)

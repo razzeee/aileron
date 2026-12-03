@@ -1,0 +1,6 @@
+{
+  "runtime_id": "tesseract",
+  "images": {
+    "cpu": "ghcr.io/razzeee/aileron-runtime-tesseract:cpu"
+  }
+}

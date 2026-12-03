@@ -1,0 +1,6 @@
+{
+  "runtime_id": "tesseract",
+  "capabilities": ["ocr"],
+  "variants": ["cpu"],
+  "artifact_layout": {"model": "/model/eng.traineddata"}
+}

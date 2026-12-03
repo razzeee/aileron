@@ -222,6 +222,8 @@ Aileron sessions do not retain conversation transcripts. Apps own chat history, 
 
 Use `language.embed` with `StreamEmbed` to turn text into a fixed-length vector for semantic search, clustering, deduplication, or retrieval-augmented generation. `StreamEmbed` emits one embedding event with the vector and `embedding_pipeline_id`. Store `embedding_pipeline_id` with every persisted vector, and only compare documents and queries whose pipeline ids match. The pipeline id is derived from the assigned profile's model, runtime, artifact, runtime image, and runtime option metadata.
 
+The `e5-small-v2-q8-0` profile embeds English text in 384 dimensions with a 512-token context. For retrieval, include `query: ` before a search query and `passage: ` before a document, as in the [E5 model card](https://huggingface.co/intfloat/e5-small-v2). The portal passes the text through unchanged. Use cosine similarity when ranking results.
+
 ## Speech and vision
 
 Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken language. Use the same method with `speech.translate` for an English translation. Pass a readable, sealable memfd containing 16 kHz mono `f32le` PCM. Set `source_language_hint` to the spoken language if known. An empty string lets the runtime choose.
@@ -239,6 +241,8 @@ Keep playback and phrase queues bounded. Closing the active request cancels that
 Use `vision.describe` with `StreamDescribe`, `vision.ocr` with `StreamOcr`, `vision.detect` with `StreamDetect`, mask-capable `vision.segment` with `StreamSegment`, and `vision.depth` with `StreamDepth`. Description and OCR stream text; detection emits normalized rectangular boxes; segmentation emits masks selected by point/box prompts; depth emits dense nonnegative estimated distances with `unit: "meter"`. Depth values are not normalized: smaller values are nearer, and `minimum`/`maximum` describe the emitted row-major array. Images are passed to the portal as readable, sealable memfds containing PNG or JPEG bytes. Each Vision stream method also accepts an `instructions` string for per-image guidance; pass an empty string when unspecified.
 
 Large media inputs can be expensive even when transported by fd. Prefer user-initiated actions, visible progress, resized images, app-side audio chunking, and cancellation-friendly UI.
+
+When installed, the CPU-only [`tesseract-fast-eng` profile](../manifests/examples/README.md) extracts printed English text, including line breaks, with its `eng.traineddata`. Blank pages can return empty text. This profile ignores natural-language instructions and accepts images up to 16 megapixels.
 
 ## Privacy and permissions
 

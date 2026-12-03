@@ -2011,7 +2011,14 @@ mod tests {
                         .any(|token| token == "language.classify")
                 );
             }
-            if !matches!(
+            if manifest.profile_id == "e5-small-v2-q8-0" {
+                assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
+                assert_eq!(manifest.use_cases, ["language.embed"]);
+                assert_eq!(manifest.artifacts[0].filename, "model.gguf");
+            } else if manifest.runtime_id == "tesseract" {
+                assert_eq!(manifest.use_cases, ["vision.ocr"]);
+                assert_eq!(manifest.artifacts[0].filename, "eng.traineddata");
+            } else if !matches!(
                 manifest.runtime_id.as_str(),
                 "vision-foundation" | SYSTEMONE_RUNTIME_ID
             ) {

@@ -1,0 +1,15 @@
+{
+  "profile_id": "tesseract-fast-eng",
+  "model_id": "tesseract-ocr/tessdata_fast/eng",
+  "runtime_id": "tesseract",
+  "tier": "small",
+  "min_ram_gb": 0.5,
+  "use_cases": ["vision.ocr"],
+  "specializations": ["english", "printed-text"],
+  "artifact": {
+    "filename": "eng.traineddata",
+    "url": "https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/87416418657359cb625c412a48b6e1d6d41c29bd/eng.traineddata",
+    "sha256": "7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2",
+    "size_bytes": 4113088
+  }
+}

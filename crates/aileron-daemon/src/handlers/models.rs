@@ -1058,6 +1058,7 @@ pub(super) fn runtime_can_handle_use_case(runtime_id: &str, use_case: &str) -> b
     }
     match runtime_id {
         WHISPER_RUNTIME_ID => manifests::WHISPER_USE_CASES.contains(&use_case),
+        "tesseract" => use_case == "vision.ocr",
         LLAMA_RUNTIME_ID => {
             use_case.starts_with("language.")
                 || manifests::LLAMA_VISION_USE_CASES.contains(&use_case)

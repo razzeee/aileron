@@ -1,0 +1,16 @@
+{
+  "profile_id": "e5-small-v2-q8-0",
+  "model_id": "intfloat/e5-small-v2",
+  "runtime_id": "llama-cpp",
+  "runtime_options": {"N_CTX": "512"},
+  "tier": "small",
+  "min_ram_gb": 0.5,
+  "use_cases": ["language.embed"],
+  "specializations": ["english", "text-embeddings"],
+  "artifact": {
+    "filename": "model.gguf",
+    "url": "https://huggingface.co/ggml-org/e5-small-v2-Q8_0-GGUF/resolve/14aa7ca88ca627e2ea0051929636561158e289ab/e5-small-v2-q8_0.gguf",
+    "sha256": "afdfb5c342d2efc2a051c426dd1d00913495d5f2bbceaea100d2f3892aa31cbc",
+    "size_bytes": 36685088
+  }
+}

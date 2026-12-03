@@ -24,6 +24,21 @@ three decision types through the public portal. The harness allows six minutes
 for a portal response in this mode. Override that client-side wait with
 `XDP_DBUS_TIMEOUT` (milliseconds); the daemon's startup limit is separate.
 
+To check the small OCR or embedding profile, pass `--check-profile tesseract-fast-eng CPU_ROOTFS`
+or `--check-profile e5-small-v2-q8-0 CPU_ROOTFS` to `stack.py`. Use the unpacked
+`tesseract` or `llama-cpp` CPU image respectively. Build the OCR image from the repository
+root with `podman build -f runtimes/tesseract/Dockerfile -t aileron/tesseract:cpu .`.
+The check downloads the pinned artifact into the private stack, verifies automatic
+assignment, times a process-cold `Prewarm`, then reads the public stream. OCR needs
+Pillow and DejaVu Sans on the test host. It checks printed text in PNG and JPEG and a
+blank page. The embedding check compares a related and an unrelated passage with one
+English query. Each reports the isolated runtime's cgroup `memory.peak` when available;
+this measures memory charged to the cgroup, which can exclude shared cached pages.
+Add `--packaged-model-dir MODEL_DIR` to check the same public request using a
+distribution-packaged model and rootfs without downloading either.
+Use `--profile-variant vulkan`, `cuda` or `rocm` with the corresponding
+llama.cpp rootfs to check accelerated E5 on supported hardware.
+
 ## Coverage
 
 `run_frontend.py` executes the existing `test_model_portals.py` suite,
