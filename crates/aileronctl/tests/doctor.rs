@@ -82,6 +82,7 @@ fn doctor_with_inventory_reply(inventory: Value) -> String {
                     continue;
                 }
                 "aileron.Inference.GetUseCaseAvailability" => {
+                    assert_eq!(request["parameters"]["app_id"], "io.github.razzeee.aileron");
                     let task = request["parameters"]["use_case"].as_str().unwrap();
                     tasks.push(task.to_owned());
                     let code = match task {

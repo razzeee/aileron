@@ -9,6 +9,8 @@ use aileron_varlink::{SUPPORTED_USE_CASES, inference, models};
 use gio::{DBusCallFlags, DBusNodeInfo, glib};
 use glib::variant::ToVariant;
 
+pub const MANAGER_APP_ID: &str = "io.github.razzeee.aileron";
+
 const TIMEOUT: Duration = Duration::from_secs(3);
 const DESKTOP_PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTALS: [&str; 3] = ["Language1", "SpokenLanguage1", "Vision1"];
@@ -198,7 +200,7 @@ fn check_daemon(report: &mut Report) {
     let mut tasks = BTreeMap::<_, Vec<_>>::new();
     for &task in SUPPORTED_USE_CASES {
         let reply = client
-            .get_use_case_availability("org.aileron.Manager".into(), task.into())
+            .get_use_case_availability(MANAGER_APP_ID.into(), task.into())
             .call();
         let Ok(reply) = reply else {
             report.problem(
