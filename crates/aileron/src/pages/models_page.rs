@@ -1065,7 +1065,7 @@ fn profile_availability(use_cases: &[String]) -> String {
     };
     let mut client = aileron_varlink::aileron_Inference::VarlinkClient::new(conn);
     match client
-        .get_use_case_availability("org.aileron.Manager".to_string(), use_cases[0].clone())
+        .get_use_case_availability(crate::APP_ID.to_string(), use_cases[0].clone())
         .call()
     {
         Ok(reply) if reply.availability.is_available => "Available".to_string(),

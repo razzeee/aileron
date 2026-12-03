@@ -84,6 +84,23 @@ Suggested install locations:
 | packaged runtime metadata | `/usr/lib/aileron/oci/metadata/<store-key>.json` |
 | packaged model artifacts | `/usr/lib/aileron/models/<model-id>/` |
 
+Stage the optional management UI package from the repository root:
+
+```sh
+cargo build --locked --release -p aileron
+pkgdir=$(mktemp -d)
+DESTDIR="$pkgdir" PREFIX=/usr sh crates/aileron/install.sh target/release/aileron
+```
+
+Set `pkgdir` to your distribution's staging directory when packaging.
+The script installs the binary in `bin/`, the desktop entry in
+`share/applications/`, the full-color and symbolic icons in
+`share/icons/hicolor/scalable/apps/` and `share/icons/hicolor/symbolic/apps/`,
+and the AppStream component in
+`share/metainfo/`. The launcher, icon and metainfo use the application ID
+`io.github.razzeee.aileron`. Include them with the UI binary and use the distribution's
+usual icon and desktop database triggers.
+
 ## Package manifests, runtimes and models
 
 Distributions should normally ship runtime manifests and the curated model manifest catalog. Distributions may also ship read-only runtime rootfs trees and model weights for offline systems.
@@ -93,7 +110,7 @@ Recommended package split:
 | Package | Contents | Notes |
 |---|---|---|
 | `aileron-daemon` | daemon binary, user service, Varlink support files | Depends on `skopeo` and `crun` |
-| `aileron` | management UI | Optional on minimal/headless systems |
+| `aileron` | management UI, launcher, icon and AppStream metainfo | Uses `aileron-daemon`; optional on minimal/headless systems |
 | `aileron-manifests` | curated model and runtime manifests under `/usr/share/aileron/manifests/` | Recommended default catalog package |
 | `aileron-runtimes-*` | optional runtime manifests or pre-rendered rootfs trees | Use this when the distro wants offline runtime availability or curated image refs |
 | `aileron-models-*` | optional model manifests and model weights when license/size policy allows | Keep large or restricted models opt-in |

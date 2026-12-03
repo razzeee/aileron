@@ -49,10 +49,23 @@ Keep the frontend running while testing. If the system portal reclaims
 `org.freedesktop.portal.Desktop`, restart the patched frontend. After testing,
 stop the patched frontend and run `systemctl --user start xdg-desktop-portal.service`.
 
+## Open the manager
+
+To add the manager to your application menu for the current user, run:
+
+```sh
+PREFIX="$HOME/.local" sh crates/aileron/install.sh target/release/aileron
+```
+
+With `~/.local/bin` on your desktop session's `PATH`, you can then launch
+**Aileron** from the menu.
+
+You can also run `./target/release/aileron` directly.
+
 ## Run the demo
 
-Open `./target/release/aileron`. On the Models page, install a profile that
-supports `language.summarize` and assign it to that task. Run
+In the manager, install a profile that supports `language.summarize` and
+assign it to that task. Run
 `cargo run -p aileron-demo` and select **Summarize**. On first use, the portal
 asks whether the app can generate text. You can change the decision on the
 Permissions page.
