@@ -7,16 +7,28 @@ The daemon and all shipped runtimes use the same Rust implementation in
 extension. To run their adapters or benchmark clients from a source checkout,
 add `$(sh runtimes/build-python-wire.sh)` to `PYTHONPATH`.
 
+After the readiness marker, the daemon sends the standard Varlink call
+`{"method":"org.varlink.service.GetInfo"}`. Respond within two seconds with
+`"aileron.Runtime"` in the reply's `parameters.interfaces` array. The daemon
+checks this reply before admitting inference requests and still applies the
+overall startup deadline.
+
+```json
+{"parameters":{"vendor":"Aileron","product":"Aileron Runtime","version":"0.1.0","url":"https://github.com/razzeee/aileron","interfaces":["org.varlink.service","aileron.Runtime"]}}
+```
+
 ## Frames and file descriptors
 
 - Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
-- Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data. Return errors using the `aileron.Runtime.Failed` error with the error fields in `parameters`.
+- Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data.
 - Send media bytes using `SCM_RIGHTS` with the frame. Replace `audio` and `image` inputs, including multimodal parts, with `{"fd":0,"size":12345}` (zero-based fd index, exact byte length). Nonempty PCM replies also use this shape. A large structured-generation `result` can instead be carried in `result_fd` as a UTF-8 attachment; the decoded result retains its operation-specific schema.
 - A file must be sealed against writes, growth and shrinkage. Read from offset zero without changing the sender's offset. Limit each attachment to 64 MiB (256 KiB for synthesized PCM), total attachments to 512 MiB and 253 fds per frame, and the control frame to 128 MiB. Close received descriptors including on errors. No path supplied by a runtime is opened on the host.
 - Requests with more than 253 media parts may pack several parts into one sealed file. A reference with `offset` names the byte range `[offset, offset + size)` within that file. Validate the range before reading; references without `offset` must match the entire file.
-- Preserve the request `id` in every response.
-- Send `done: true` on the final response for every request.
-- Send errors as `{"id":"...","error":"code","reason":"human-readable detail","done":true}`.
+- For `aileron.Runtime` calls, preserve the request `id` in every response,
+  send `done: true` on the final response, and return errors using
+  `aileron.Runtime.Failed` with
+  `{"id":"...","error":"code","reason":"human-readable detail","done":true}`
+  as the error parameters.
 - Do not write protocol messages to stderr.
 - Do not require network access. The daemon runs runtimes in an isolated OCI network namespace.
 - Read model artifacts from `/model`, mounted read-only by the daemon.
@@ -33,13 +45,14 @@ The daemon can include `prompt_cache_session` on a generation request. The llama
 
 ## Request IDs
 
-Every call includes an `id` in its parameters:
+Every `aileron.Runtime` call includes an `id` in its parameters. Standard
+`org.varlink.service` calls such as `GetInfo` do not carry a request ID.
 
 ```json
 {"method":"aileron.Runtime.Capabilities","parameters":{"id":"request-id"}}
 ```
 
-Every response contains:
+Every `aileron.Runtime` response contains:
 
 ```json
 {"id":"request-id"}

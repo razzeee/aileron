@@ -20,6 +20,8 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 
 pub const INTERFACE: &str = include_str!("../aileron.Runtime.varlink");
+const RUNTIME_INTERFACE_NAME: &str = "aileron.Runtime";
+const GET_INFO_METHOD: &str = "org.varlink.service.GetInfo";
 const MAX_FRAME: usize = 128 << 20;
 pub const MAX_MEDIA: usize = 64 << 20;
 const MAX_FDS: usize = 253; // Linux SCM_MAX_FD
@@ -133,10 +135,51 @@ pub fn write_frame(socket: &UnixStream, value: &Value, files: &Attachments) -> R
 }
 
 pub fn read_frame(socket: &UnixStream) -> Result<Option<(Value, Attachments)>> {
+    read_frame_after(socket, || Ok(()))
+}
+
+/// Probe a ready runtime, waiting for readability before each read.
+/// Returns `false` if a valid reply omits `aileron.Runtime`, or an error if
+/// the probe cannot obtain a valid reply.
+pub fn probe_runtime(
+    socket: &UnixStream,
+    wait_for_readable: impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    write_frame(
+        socket,
+        &json!({"method": GET_INFO_METHOD}),
+        &Attachments::default(),
+    )?;
+    let (reply, _) = read_frame_after(socket, wait_for_readable)?
+        .context("runtime closed the protocol socket")?;
+    ensure!(
+        reply.is_object() && reply["parameters"].is_object(),
+        "invalid Varlink GetInfo reply"
+    );
+    let reply: varlink::Reply =
+        serde_json::from_value(reply).context("invalid Varlink GetInfo reply")?;
+    ensure!(
+        reply.error.is_none() && reply.continues != Some(true),
+        "invalid Varlink GetInfo reply"
+    );
+    let info: varlink::ServiceInfo =
+        serde_json::from_value(reply.parameters.context("invalid Varlink GetInfo reply")?)
+            .context("invalid Varlink GetInfo reply")?;
+    Ok(info
+        .interfaces
+        .iter()
+        .any(|name| name == RUNTIME_INTERFACE_NAME))
+}
+
+fn read_frame_after(
+    socket: &UnixStream,
+    mut before_read: impl FnMut() -> Result<()>,
+) -> Result<Option<(Value, Attachments)>> {
     let mut bytes = Vec::new();
     let mut files = Attachments::default();
     let mut buf = [0; 8192];
     loop {
+        before_read()?;
         // Never consume another frame's descriptors, even when the kernel
         // combines consecutive writes in one stream read.
         let (n, _) = retry_on_intr(|| recv(socket, &mut buf[..], RecvFlags::PEEK))?;
@@ -401,11 +444,15 @@ pub fn next_request(socket: &UnixStream) -> Result<Option<(Value, Attachments)>>
             }
         } else {
             match frame["method"].as_str() {
-                Some("org.varlink.service.GetInfo") => json!({"parameters":{
-                "vendor":"Aileron","product":"Aileron runtime","version":env!("CARGO_PKG_VERSION"),
-                "url":"https://github.com/razzeee/aileron","interfaces":["org.varlink.service","aileron.Runtime"]}}),
+                Some(GET_INFO_METHOD) => json!({"parameters": varlink::ServiceInfo {
+                    vendor: "Aileron".into(),
+                    product: "Aileron runtime".into(),
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    url: "https://github.com/razzeee/aileron".into(),
+                    interfaces: vec!["org.varlink.service".into(), RUNTIME_INTERFACE_NAME.into()],
+                }}),
                 Some("org.varlink.service.GetInterfaceDescription")
-                    if frame["parameters"]["interface"] == "aileron.Runtime" =>
+                    if frame["parameters"]["interface"] == RUNTIME_INTERFACE_NAME =>
                 {
                     json!({"parameters":{"description":INTERFACE}})
                 }
@@ -618,6 +665,29 @@ pub fn read_event(socket: &UnixStream) -> Result<RuntimeEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_probe_rejects_malformed_get_info_replies() {
+        let parameters = json!({
+            "vendor":"Test", "product":"Test runtime", "version":"1",
+            "url":"https://example.org", "interfaces":["org.varlink.service"]
+        });
+        for reply in [
+            json!({"parameters":{
+                "vendor":"Test", "product":"Test runtime", "version":"1",
+                "url":"https://example.org", "interfaces":[42]
+            }}),
+            json!({"parameters":["Test","Test runtime","1","https://example.org",["org.varlink.service"]]}),
+            json!([null, null, parameters]),
+        ] {
+            let (client, server) = UnixStream::pair().unwrap();
+            write_frame(&server, &reply, &Attachments::default()).unwrap();
+            assert_eq!(
+                probe_runtime(&client, || Ok(())).unwrap_err().to_string(),
+                "invalid Varlink GetInfo reply"
+            );
+        }
+    }
 
     #[test]
     fn adjacent_frames_keep_their_own_descriptors() {

@@ -32,6 +32,8 @@ pub const MAX_AUDIO_CHUNK_DECODED_BYTES: usize = 256 * 1024;
 pub const MAX_AUDIO_CHANNELS: i64 = 2;
 pub const MAX_AUDIO_SAMPLE_RATE: i64 = 192_000;
 pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const RUNTIME_PROTOCOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const MIN_AUDIO_SAMPLE_RATE: i64 = 8_000;
 const NVIDIA_DRIVER_LIBRARIES: &[&str] = &[
     "libcuda.so.1",
@@ -330,6 +332,44 @@ pub(crate) fn is_runtime_ready_record(line: &str) -> bool {
 }
 
 impl Container {
+    fn check_runtime_protocol(
+        &self,
+        deadline: std::time::Instant,
+        mut should_continue: impl FnMut() -> Result<(), String>,
+    ) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::time::Instant;
+
+        let probe_deadline = Instant::now() + RUNTIME_PROTOCOL_TIMEOUT;
+        let mut check_deadline = || {
+            let startup_remaining = startup_time_remaining(deadline, &mut should_continue)?;
+            let probe_remaining = probe_deadline.saturating_duration_since(Instant::now());
+            if probe_remaining.is_zero() {
+                bail!(
+                    "runtime did not answer the Varlink startup probe; if this is an older image, update the runtime image"
+                );
+            }
+            Ok(startup_remaining.min(probe_remaining))
+        };
+        check_deadline()?;
+        let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
+        let result = aileron_runtime_wire::probe_runtime(&self.socket, || {
+            loop {
+                let wait = check_deadline()?.min(STARTUP_POLL_INTERVAL);
+                match poll(&mut fds, Some(&Timespec::try_from(wait)?)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
+        check_deadline()?;
+        if !result.context("runtime Varlink startup probe failed")? {
+            bail!("runtime protocol is incompatible; update the runtime image");
+        }
+        Ok(())
+    }
+
     fn call(&self, req: &ContainerRequest, media: Option<InputMedia<'_>>) -> Result<()> {
         let (frame, files) = aileron_runtime_wire::prepare_call(serde_json::to_value(req)?, media)?;
         aileron_runtime_wire::write_frame(&self.socket, &frame, &files)
@@ -556,7 +596,9 @@ impl Container {
             }
         });
 
-        if let Err(error) = wait_for_runtime_ready(&ready_rx, &mut should_continue, deadline) {
+        let readiness = wait_for_runtime_ready(&ready_rx, &mut should_continue, deadline)
+            .and_then(|()| container.check_runtime_protocol(deadline, &mut should_continue));
+        if let Err(error) = readiness {
             container.process.terminate();
             container.process.wait_terminated_blocking();
             return Err(error);
@@ -964,23 +1006,26 @@ impl Container {
     }
 }
 
+fn startup_time_remaining(
+    deadline: std::time::Instant,
+    mut should_continue: impl FnMut() -> Result<(), String>,
+) -> Result<std::time::Duration> {
+    should_continue().map_err(anyhow::Error::msg)?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "container startup timed out");
+    Ok(remaining)
+}
+
 fn wait_for_runtime_ready(
     ready_rx: &std::sync::mpsc::Receiver<Result<(), String>>,
     mut should_continue: impl FnMut() -> Result<(), String>,
     deadline: std::time::Instant,
 ) -> Result<()> {
     loop {
-        should_continue().map_err(anyhow::Error::msg)?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("container startup timed out");
-        }
-        match ready_rx.recv_timeout(remaining.min(std::time::Duration::from_millis(100))) {
+        let remaining = startup_time_remaining(deadline, &mut should_continue)?;
+        match ready_rx.recv_timeout(remaining.min(STARTUP_POLL_INTERVAL)) {
             Ok(Ok(())) => {
-                should_continue().map_err(anyhow::Error::msg)?;
-                if std::time::Instant::now() >= deadline {
-                    bail!("container startup timed out");
-                }
+                startup_time_remaining(deadline, &mut should_continue)?;
                 return Ok(());
             }
             Ok(Err(error)) => bail!("container failed to start: {error}"),
@@ -3028,7 +3073,7 @@ impl ContainerStartup {
                         "fallback"
                     };
                     errors.push(format!(
-                        "{role} runtime image {} failed to start: {error_text}",
+                        "{role} runtime image {} failed to start: {error:#}",
                         describe_spawn_attempt(attempt)
                     ));
                 }
@@ -4562,6 +4607,66 @@ mod tests {
             socket,
             last_used: std::time::Instant::now(),
         }
+    }
+
+    #[test]
+    fn runtime_protocol_probe_times_out_on_an_incomplete_reply() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        container.socket = socket;
+        peer.write_all(b"{").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let (finished, watchdog) = std::sync::mpsc::channel();
+        let reply = thread::spawn(move || {
+            let completed_before_close = watchdog.recv_timeout(Duration::from_secs(2)).is_ok();
+            drop(peer);
+            completed_before_close
+        });
+        let result = container.check_runtime_protocol(deadline, || Ok(()));
+        let _ = finished.send(());
+        assert!(reply.join().unwrap(), "probe blocked until the peer closed");
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "container startup timed out"
+        );
+    }
+
+    #[test]
+    fn runtime_protocol_probe_does_not_label_a_closed_socket_incompatible() {
+        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let (socket, peer) = UnixStream::pair().unwrap();
+        container.socket = socket;
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let error = container
+            .check_runtime_protocol(deadline, || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "runtime Varlink startup probe failed");
+        assert_eq!(
+            error.root_cause().to_string(),
+            "runtime closed the protocol socket"
+        );
+    }
+
+    #[test]
+    fn runtime_protocol_probe_observes_cancellation_while_waiting() {
+        let container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut checks = 0;
+        let error = container
+            .check_runtime_protocol(deadline, || {
+                checks += 1;
+                if checks < 3 {
+                    Ok(())
+                } else {
+                    Err("startup cancelled".into())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "startup cancelled");
     }
 
     #[test]

@@ -11,7 +11,7 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import re
+import shlex
 import shutil
 import select
 import signal
@@ -106,7 +106,8 @@ def main():
     sys.path.insert(0, str(source))
     import dbus
     if args.systemone:
-        os.environ.setdefault("XDP_DBUS_TIMEOUT", "180000")
+        cold_classification_timeout_ms = 6 * 60 * 1000
+        os.environ.setdefault("XDP_DBUS_TIMEOUT", str(cold_classification_timeout_ms))
     import tests.xdp_utils as xdp
 
     app_id = "org.aileron.StackTest"
@@ -203,18 +204,17 @@ def main():
                 assert "error" not in result, result
                 return result.get("parameters", {})
 
-        rootfs = root / "oci/rootfs/aileron_stub_ci"
-        rootfs.mkdir(parents=True)
+        from probe_crun import copy_trusted_executable
+
+        def runtime_rootfs(name):
+            rootfs = root / "oci/rootfs" / name
+            for directory in ("proc", "tmp", "dev/shm", "model"):
+                (rootfs / directory).mkdir(parents=True, exist_ok=True)
+            return rootfs
+
+        rootfs = runtime_rootfs("aileron_stub_ci")
         stub = binaries / "aileron-runtime-stub"
-        shutil.copy2(stub, rootfs / "entrypoint")
-        libraries = subprocess.check_output(["ldd", str(stub)], text=True)
-        assert "not found" not in libraries, libraries
-        for library in set(re.findall(r"/[^\s()]+", libraries)):
-            destination = rootfs / library.lstrip("/")
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(library, destination)
-        for directory in ("proc", "tmp", "dev/shm", "model"):
-            (rootfs / directory).mkdir(parents=True, exist_ok=True)
+        copy_trusted_executable(stub, rootfs, "entrypoint")
 
         data = Path(env["AILERON_DATA_HOME"]) / "aileron"
         (data / "profiles").mkdir(parents=True)
@@ -242,10 +242,47 @@ def main():
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "ghcr.io_razzeee_aileron-runtime-systemone_cpu").symlink_to(classifier_rootfs)
         else:
-            classify_profile = dict(profile, profile_id="ci-classify", runtime_id="systemone",
-                                    use_cases=["language.classify"])
-            (data / "profiles/ci-classify.json").write_text(json.dumps(classify_profile))
-            assignments["language.classify"] = "ci-classify"
+            def get_info_response(interfaces):
+                reply = json.dumps({"parameters": {
+                    "vendor": "Test",
+                    "product": "Legacy runtime",
+                    "version": "1",
+                    "url": "https://example.org",
+                    "interfaces": interfaces,
+                }})
+                return (
+                    "IFS= read -r -d '' request || exit 1\n"
+                    f"printf '%s\\0' {shlex.quote(reply)} >&0\n"
+                )
+
+            probe_cases = (
+                ("silent", "", "runtime did not answer the Varlink startup probe"),
+                ("closed", "IFS= read -r -d '' request\nexit 0\n", "runtime closed the protocol socket"),
+                ("malformed", get_info_response("not found"), "invalid Varlink GetInfo reply"),
+                (
+                    "incompatible",
+                    get_info_response(["org.varlink.service"]),
+                    "runtime protocol is incompatible; update the runtime image",
+                ),
+            )
+            for name, response, _ in probe_cases:
+                fixture = runtime_rootfs(f"aileron_{name}_ci")
+                copy_trusted_executable(Path("/bin/bash"), fixture, "bin/bash")
+                entrypoint = fixture / "entrypoint"
+                entrypoint.write_text(
+                    "#!/bin/bash\n"
+                    "printf '[test-runtime] ready\\n' >&2\n"
+                    + response
+                    + "while IFS= read -r line; do :; done\n"
+                )
+                entrypoint.chmod(0o755)
+                classify_profile = dict(
+                    profile, profile_id=f"ci-{name}", runtime_id="systemone",
+                    runtime_images=[dict(variant="cpu", image_ref=f"aileron/{name}:ci")],
+                    use_cases=["language.classify"],
+                )
+                (data / f"profiles/ci-{name}.json").write_text(json.dumps(classify_profile))
+            assignments["language.classify"] = "ci-silent"
         (data / "assignments.json").write_text(json.dumps(assignments))
         (data / "permissions.json").write_text(
             json.dumps(
@@ -313,27 +350,48 @@ def main():
                 capability="language.generate",
                 allowed=True,
             )
-            if args.systemone:
-                created = create_session(bus, "classify", task="language.classify")
+            def classify(token, questions):
+                created = create_session(bus, token, task="language.classify")
                 assert created.response == 0, created
                 session = xdp.Session.from_response(bus, created)
-                questions = {
-                    "route": {"type": "choice", "instructions": "Which team handles this?",
-                              "criteria": {"billing": "Charges and refunds", "shipping": "Deliveries"}},
-                    "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
-                    "priority": {"type": "score", "instructions": "How urgent is it?",
-                                 "criteria": ["Can wait", "Today", "Immediately"]},
-                }
                 result = xdp.Request(bus, interface).call(
                     "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
                     questions_json=json.dumps(questions), options={},
                 )
+                session.session_interface.Close(timeout=5)
+                return result
+
+            questions = {
+                "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
+            }
+            if args.systemone:
+                questions.update({
+                    "route": {"type": "choice", "instructions": "Which team handles this?",
+                              "criteria": {"billing": "Charges and refunds", "shipping": "Deliveries"}},
+                    "priority": {"type": "score", "instructions": "How urgent is it?",
+                                 "criteria": ["Can wait", "Today", "Immediately"]},
+                })
+            if args.systemone:
+                result = classify("classify", questions)
                 assert result.response == 0, result
                 answers = json.loads(result.results["answers_json"])
                 assert answers["route"]["choice"] == "billing", answers
                 assert 0 <= answers["urgent"]["noul"] <= 1 and 0 <= answers["priority"]["score"] <= 2, answers
-                session.session_interface.Close(timeout=5)
                 print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
+            else:
+                for name, _, expected_error in probe_cases:
+                    management("aileron.Models.AssignUseCase", profile_id=f"ci-{name}", use_case="language.classify")
+                    result = classify(f"{name}_classify", questions)
+                    assert result.response == 2, result
+                    assert expected_error in result.results.get("error", ""), result
+                daemon_events = (root / "daemon.log").read_text().splitlines()
+                assert any(
+                    'event="runtime_start_failed"' in line
+                    and "image_ref=aileron/malformed:ci " in line
+                    and "failure_code=start_failed " in line
+                    for line in daemon_events
+                ), "malformed GetInfo reply should be logged as a startup failure"
+                print("PASS: incompatible cached runtime returns an update error through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",
                 app_id=app_id,
