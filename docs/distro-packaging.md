@@ -146,8 +146,10 @@ $XDG_DATA_HOME/aileron/models/<model-id>/
 Use the full catalog ref, including the digest, to name a packaged release
 rootfs. To fetch it with `skopeo`, pass `docker://repository@sha256:digest`.
 Profiles installed before digest pinning can still run their existing
-tag-keyed rootfs offline. New installs use the catalog pins and record them in
-the user profile. Reinstall the profile to adopt a refreshed release.
+tag-keyed rootfs offline. New installs record the resolved refs for all hardware
+variants in the user profile, including tags in distro catalogs. Changing the
+catalog or its registry does not change those refs. Reinstall the profile to
+adopt a refreshed release.
 
 Runtime packages for offline use should install pre-rendered rootfs trees and optional metadata:
 

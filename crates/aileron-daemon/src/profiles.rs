@@ -42,6 +42,8 @@ pub struct Profile {
     pub artifact_path: PathBuf,
     #[serde(default)]
     pub runtime_images: Vec<RuntimeImage>,
+    #[serde(default)]
+    pub runtime_images_resolved: bool,
     pub use_cases: Vec<String>,
     #[serde(default)]
     pub specializations: Vec<String>,
@@ -398,6 +400,7 @@ mod tests {
             runtime_options: HashMap::new(),
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images,
+            runtime_images_resolved: false,
             use_cases: vec!["speech.transcribe".to_string()],
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),
