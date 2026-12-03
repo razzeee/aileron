@@ -139,15 +139,15 @@ pub fn read_frame(socket: &UnixStream) -> Result<Option<(Value, Attachments)>> {
 /// Probe a ready runtime. The caller waits for readability before each read.
 pub fn probe_runtime(
     socket: &UnixStream,
-    wait_for_reply: impl FnMut() -> Result<()>,
+    wait_for_readable: impl FnMut() -> Result<()>,
 ) -> Result<bool> {
     write_frame(
         socket,
         &json!({"method": "org.varlink.service.GetInfo"}),
         &Attachments::default(),
     )?;
-    let (reply, _) =
-        read_frame_after(socket, wait_for_reply)?.context("runtime closed the protocol socket")?;
+    let (reply, _) = read_frame_after(socket, wait_for_readable)?
+        .context("runtime closed the protocol socket")?;
     let reply: varlink::Reply =
         serde_json::from_value(reply).context("invalid Varlink GetInfo reply")?;
     ensure!(

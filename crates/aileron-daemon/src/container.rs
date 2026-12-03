@@ -33,6 +33,7 @@ pub const MAX_AUDIO_CHANNELS: i64 = 2;
 pub const MAX_AUDIO_SAMPLE_RATE: i64 = 192_000;
 pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const RUNTIME_PROTOCOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const STARTUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const MIN_AUDIO_SAMPLE_RATE: i64 = 8_000;
 const NVIDIA_DRIVER_LIBRARIES: &[&str] = &[
     "libcuda.so.1",
@@ -337,27 +338,24 @@ impl Container {
         mut should_continue: impl FnMut() -> Result<(), String>,
     ) -> Result<()> {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
 
         let probe_deadline = Instant::now() + RUNTIME_PROTOCOL_TIMEOUT;
         let mut check_deadline = || {
-            should_continue().map_err(anyhow::Error::msg)?;
-            let now = Instant::now();
-            if now >= deadline {
-                bail!("container startup timed out");
-            }
-            if now >= probe_deadline {
+            let startup_remaining = startup_time_remaining(deadline, &mut should_continue)?;
+            let probe_remaining = probe_deadline.saturating_duration_since(Instant::now());
+            if probe_remaining.is_zero() {
                 bail!(
                     "runtime did not answer the Varlink startup probe; if this is an older image, update the runtime image"
                 );
             }
-            Ok(deadline.min(probe_deadline) - now)
+            Ok(startup_remaining.min(probe_remaining))
         };
         check_deadline()?;
         let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
         let result = aileron_runtime_wire::probe_runtime(&self.socket, || {
             loop {
-                let wait = check_deadline()?.min(Duration::from_millis(100));
+                let wait = check_deadline()?.min(STARTUP_POLL_INTERVAL);
                 match poll(&mut fds, Some(&Timespec::try_from(wait)?)) {
                     Ok(0) | Err(rustix::io::Errno::INTR) => {}
                     Ok(_) => return Ok(()),
@@ -1008,23 +1006,26 @@ impl Container {
     }
 }
 
+fn startup_time_remaining(
+    deadline: std::time::Instant,
+    mut should_continue: impl FnMut() -> Result<(), String>,
+) -> Result<std::time::Duration> {
+    should_continue().map_err(anyhow::Error::msg)?;
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    anyhow::ensure!(!remaining.is_zero(), "container startup timed out");
+    Ok(remaining)
+}
+
 fn wait_for_runtime_ready(
     ready_rx: &std::sync::mpsc::Receiver<Result<(), String>>,
     mut should_continue: impl FnMut() -> Result<(), String>,
     deadline: std::time::Instant,
 ) -> Result<()> {
     loop {
-        should_continue().map_err(anyhow::Error::msg)?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            bail!("container startup timed out");
-        }
-        match ready_rx.recv_timeout(remaining.min(std::time::Duration::from_millis(100))) {
+        let remaining = startup_time_remaining(deadline, &mut should_continue)?;
+        match ready_rx.recv_timeout(remaining.min(STARTUP_POLL_INTERVAL)) {
             Ok(Ok(())) => {
-                should_continue().map_err(anyhow::Error::msg)?;
-                if std::time::Instant::now() >= deadline {
-                    bail!("container startup timed out");
-                }
+                startup_time_remaining(deadline, &mut should_continue)?;
                 return Ok(());
             }
             Ok(Err(error)) => bail!("container failed to start: {error}"),
