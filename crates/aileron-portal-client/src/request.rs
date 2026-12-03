@@ -2,7 +2,7 @@ use crate::{BUS, Options, PATH, REQUEST, string_option};
 use anyhow::{Context, Result, ensure};
 use futures_lite::StreamExt;
 use serde::Serialize;
-use std::{num::NonZeroUsize, time::Duration};
+use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 use uuid::Uuid;
 use zbus::{Connection, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath};
 
@@ -87,6 +87,21 @@ pub(crate) struct Request {
     owner: zbus::names::OwnedUniqueName,
     interface: &'static str,
     signals: MessageStream,
+    early: VecDeque<Message>,
+}
+
+fn is_for_request(message: &Message, request: &OwnedObjectPath, interface: &str) -> bool {
+    let header = message.header();
+    let path = header.path().map(|p| p.as_str());
+    if path == Some(request.as_str()) {
+        return true;
+    }
+    path == Some(PATH)
+        && header.interface().is_some_and(|i| i.as_str() == interface)
+        && message
+            .body()
+            .deserialize_ignore_signature::<zbus::ObjectPath<'_>>()
+            .is_ok_and(|id| id.as_str() == request.as_str())
 }
 
 impl Request {
@@ -108,12 +123,28 @@ impl Request {
             .sender(BUS)
             .path_namespace(PATH)
             .build()?;
-        let signals =
+        let mut signals =
             MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(1024)).await?;
         let mut handle = Handle::new(connection, path, REQUEST);
-        let reply = connection
-            .call_method(Some(BUS), PATH, Some(interface), method, &body(options))
-            .await?;
+        let body = body(options);
+        let call = connection.call_method(Some(BUS), PATH, Some(interface), method, &body);
+        tokio::pin!(call);
+        let mut early = VecDeque::new();
+        let mut queued_bytes = 0;
+        let reply = loop {
+            tokio::select! {
+                biased;
+                reply = &mut call => break reply?,
+                message = signals.next() => {
+                    let message = message.context("portal closed before returning a request handle")??;
+                    if is_for_request(&message, &handle.path, interface) {
+                        queued_bytes += message.data().len();
+                        ensure!(queued_bytes <= 128 * 1024 * 1024, "portal sent too much data before returning the request handle");
+                        early.push_back(message);
+                    }
+                }
+            }
+        };
         let returned: OwnedObjectPath = reply.body().deserialize()?;
         if returned != handle.path {
             handle.path = returned;
@@ -130,16 +161,43 @@ impl Request {
             owner,
             interface,
             signals,
+            early,
         })
     }
 
-    pub(crate) async fn response(self) -> Result<Options> {
+    pub(crate) async fn response(&mut self) -> Result<Options> {
         let (_, values) = self.receive(Some(()), None, |_, _, _| Ok(None)).await?;
         Ok(values)
     }
 
+    pub(crate) async fn response_until_cancelled(
+        mut self,
+        cancelled: impl Future<Output = ()>,
+    ) -> Result<Options> {
+        let connection = self.handle.connection.clone();
+        let path = self.handle.path.clone();
+        let cancel = async {
+            cancelled.await;
+            close(&connection, &path, REQUEST).await
+        };
+        tokio::select! {
+            biased;
+            response = self.response() => response,
+            result = cancel => {
+                if let Err(error) = result {
+                    // A completed request is already unexported. Its Response
+                    // carries the actual session path, which can differ from our token.
+                    return tokio::time::timeout(Duration::from_secs(2), self.response())
+                        .await.unwrap_or(Err(error));
+                }
+                self.handle.disarm();
+                anyhow::bail!("portal request cancelled")
+            }
+        }
+    }
+
     pub(crate) async fn stream<T>(
-        self,
+        mut self,
         after_response_timeout: Option<Duration>,
         model: impl FnMut(&str, &Message, &OwnedObjectPath) -> Result<Option<T>>,
     ) -> Result<(T, Options)> {
@@ -147,7 +205,7 @@ impl Request {
     }
 
     async fn receive<T>(
-        mut self,
+        &mut self,
         mut terminal: Option<T>,
         after_response_timeout: Option<Duration>,
         mut model: impl FnMut(&str, &Message, &OwnedObjectPath) -> Result<Option<T>>,
@@ -155,7 +213,12 @@ impl Request {
         let mut response = None;
         let mut deadline = None;
         loop {
-            let next = self.signals.next();
+            let next = async {
+                match self.early.pop_front() {
+                    Some(message) => Some(Ok(message)),
+                    None => self.signals.next().await,
+                }
+            };
             let message = if let Some(deadline) = deadline {
                 tokio::time::timeout_at(deadline, next)
                     .await

@@ -7,7 +7,7 @@ mod tests;
 mod types;
 
 use anyhow::{Context, Result};
-use request::{Handle, Request, object_path, token};
+use request::{Handle, Request, token};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::File, time::Duration};
 pub use types::*;
@@ -78,29 +78,42 @@ impl Client {
         use_case: &str,
         instructions: &str,
     ) -> Result<Session> {
-        let token = token();
-        let options = Options::from([("session_handle_token".into(), string_option(&token))]);
-        // The portal may have exported the session even if the caller drops the
-        // future before consuming its Response.
-        let mut handle = Handle::new(&self.0, object_path(&self.0, "session", &token)?, SESSION);
-        let request = Request::start(
-            &self.0,
-            portal.interface(),
-            "CreateSession",
-            options,
-            |options| (parent_window, use_case, instructions, options),
-        )
-        .await?;
-        let mut result = request.response().await?;
-        handle.path = result
-            .remove("session_handle")
-            .context("CreateSession response omitted session_handle")?
-            .try_into()?;
-        Ok(Session {
-            client: self.clone(),
-            portal,
-            handle,
-        })
+        let client = self.clone();
+        let parent_window = parent_window.to_owned();
+        let use_case = use_case.to_owned();
+        let instructions = instructions.to_owned();
+        let (mut sender, receiver) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if sender.is_closed() {
+                return;
+            }
+            let result = async {
+                let options =
+                    Options::from([("session_handle_token".into(), string_option(&token()))]);
+                let request = Request::start(
+                    &client.0,
+                    portal.interface(),
+                    "CreateSession",
+                    options,
+                    |options| (parent_window, use_case, instructions, options),
+                )
+                .await?;
+                let mut values = request.response_until_cancelled(sender.closed()).await?;
+                let path = values
+                    .remove("session_handle")
+                    .context("CreateSession response omitted session_handle")?
+                    .try_into()?;
+                let handle = Handle::new(&client.0, path, SESSION);
+                Ok(Session {
+                    client,
+                    portal,
+                    handle,
+                })
+            }
+            .await;
+            let _ = sender.send(result);
+        });
+        receiver.await?
     }
 }
 

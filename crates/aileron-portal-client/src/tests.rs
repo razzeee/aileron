@@ -1,4 +1,5 @@
 use super::*;
+use crate::request::object_path;
 use futures_lite::StreamExt;
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -200,4 +201,84 @@ async fn abandoning_a_call_closes_the_request_without_waiting_for_a_response() -
         anyhow::Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn drains_a_burst_larger_than_the_signal_queue_before_the_method_reply() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut portal = TestPortal::new().await?;
+        let session = portal.session().await?;
+        let mut tokens = 0;
+        let app = session.respond("[]", &[], Options::new(), |event| {
+            if let TextEvent::Token { text, .. } = event {
+                assert_eq!(text, tokens.to_string());
+                tokens += 1;
+            }
+            Ok(())
+        });
+        let service = async {
+            let (call, request, session) = portal.generation().await?;
+            for n in 0..1100 {
+                portal
+                    .service
+                    .emit_signal(
+                        None::<()>,
+                        PATH,
+                        ModelPortal::Language.interface(),
+                        "TokenReceived",
+                        &(&request, &session, n.to_string(), n == 1099),
+                    )
+                    .await?;
+            }
+            portal.response(&request, 0, Options::new()).await?;
+            portal.service.reply(&call.header(), &request).await?;
+            anyhow::Ok(())
+        };
+        tokio::try_join!(app, service)?;
+        assert_eq!(tokens, 1100);
+        anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn dropping_create_before_the_method_reply_closes_a_late_session() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut portal = TestPortal::new().await?;
+        let client = portal.client.clone();
+        let call = tokio::select! {
+            _ = client.create_session(ModelPortal::Language, "", "language.analyze", "") => panic!("missing method reply"),
+            call = portal.call(ModelPortal::Language.interface(), "CreateSession") => call?,
+        };
+        let (_, _, _, options): (String, String, String, Options) = call.body().deserialize()?;
+        let request = portal.path("request", &options, "handle_token")?;
+        let exported = OwnedObjectPath::try_from("/late/session")?;
+        let values = Options::from([("session_handle".into(), OwnedVariant::try_from(Variant::from(exported.clone()))?)]);
+        portal.response(&request, 0, values).await?;
+        portal.service.reply(&call.header(), &request).await?;
+        let close = portal.call(SESSION, "Close").await?;
+        assert_eq!(close.header().path().unwrap().as_str(), exported.as_str());
+        portal.service.reply(&close.header(), &()).await?;
+        anyhow::Ok(())
+    }).await?
+}
+
+#[tokio::test]
+async fn dropping_create_cancels_the_exported_request_without_a_response() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut portal = TestPortal::new().await?;
+        let client = portal.client.clone();
+        let call = tokio::select! {
+            _ = client.create_session(ModelPortal::Language, "", "language.analyze", "") => panic!("missing method reply"),
+            call = portal.call(ModelPortal::Language.interface(), "CreateSession") => call?,
+        };
+        let (_, _, _, options): (String, String, String, Options) = call.body().deserialize()?;
+        let request = portal.path("request", &options, "handle_token")?;
+        portal.service.reply(&call.header(), &request).await?;
+        let close = portal.call(REQUEST, "Close").await?;
+        assert_eq!(close.header().path().unwrap().as_str(), request.as_str());
+        portal.service.reply(&close.header(), &()).await?;
+        let _next_session = portal.session().await?;
+        anyhow::Ok(())
+    }).await?
 }
