@@ -1345,12 +1345,15 @@ fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRunti
 }
 
 fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result<i64> {
-    let mut keys: HashSet<_> = runtime_rootfs_entries(system)?
-        .into_iter()
-        .map(|entry| entry.file_name())
-        .collect();
+    let mut keys = HashSet::new();
+    for entry in runtime_rootfs_entries(system)? {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            keys.insert(entry.file_name());
+        }
+    }
     for entry in runtime_rootfs_entries(user)? {
-        let key = entry.file_name();
+        let key = entry?.file_name();
         if key
             .to_str()
             .is_some_and(|key| crate::container::committed_user_rootfs(user, key))
@@ -1599,25 +1602,24 @@ fn oci_arch(arch: &str) -> &str {
     }
 }
 
-fn runtime_rootfs_entries(store: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
+fn runtime_rootfs_entries(
+    store: &Path,
+) -> std::io::Result<impl Iterator<Item = std::io::Result<std::fs::DirEntry>>> {
     let entries = match std::fs::read_dir(store.join("rootfs")) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(entries) => Some(entries),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    let mut roots = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            roots.push(entry);
-        }
-    }
-    Ok(roots)
+    Ok(entries.into_iter().flatten())
 }
 
 fn stored_runtime_images(store: &Path, source: &str) -> anyhow::Result<Vec<StoredRuntimeImage>> {
     let mut images = Vec::new();
     for entry in runtime_rootfs_entries(store)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
         let image_id = entry.file_name().to_string_lossy().to_string();
         let metadata =
             read_runtime_rootfs_metadata(store, &image_id, &entry.path()).unwrap_or_default();
@@ -3914,12 +3916,17 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
         }
         std::fs::write(user.join("rootfs/not-an-image"), b"").unwrap();
-        std::os::unix::fs::symlink("gpu", user.join("rootfs/link")).unwrap();
+        std::os::unix::fs::symlink("absent", user.join("rootfs/dangling")).unwrap();
         assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 2);
+        let packaged = root.path().join("packaged");
+        std::fs::create_dir(&packaged).unwrap();
+        std::os::unix::fs::symlink(&packaged, user.join("rootfs/user-linked")).unwrap();
+        std::os::unix::fs::symlink(&packaged, system.join("rootfs/system-linked")).unwrap();
+        assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 4);
         let journal = activation_journal(&user, "gpu");
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
         std::fs::write(journal, b"").unwrap();
-        assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 1);
+        assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 3);
     }
 
     #[tokio::test]
