@@ -3,94 +3,30 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use aileron_varlink::SUPPORTED_USE_CASES as USE_CASES;
+use aileron_varlink::aileron_Models::UseCaseConflict;
 use gtk4::prelude::*;
 use gtk4::{
     Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, ScrolledWindow, SearchEntry,
 };
 use libadwaita::prelude::*;
-use libadwaita::{
-    ActionRow, AlertDialog, EntryRow, PreferencesGroup, ViewStack, ViewSwitcher, ViewSwitcherPolicy,
-};
-use relm4::{ComponentParts, ComponentSender, SimpleComponent};
+use libadwaita::{ActionRow, AlertDialog, EntryRow, PreferencesGroup, PreferencesPage};
 
-use super::source_label;
+use super::downloads_page::DownloadsMsg;
+use super::{RefreshGeneration, source_label};
 
-pub struct ModelsPage;
-
-#[derive(Debug)]
-pub enum ModelsMsg {}
-
-pub struct ModelsWidgets;
-
-impl SimpleComponent for ModelsPage {
-    type Init = Rc<dyn Fn()>;
-    type Input = ModelsMsg;
-    type Output = ();
-    type Widgets = ModelsWidgets;
-    type Root = Box;
-
-    fn init_root() -> Self::Root {
-        Box::new(Orientation::Vertical, 0)
-    }
-
-    fn init(
-        runtime_images_changed: Self::Init,
-        root: Self::Root,
-        _sender: ComponentSender<Self>,
-    ) -> ComponentParts<Self> {
-        root.append(&build_widget(runtime_images_changed));
-        ComponentParts {
-            model: ModelsPage,
-            widgets: ModelsWidgets,
-        }
-    }
-
-    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
-        match msg {}
-    }
-}
-
-fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
-    let root = Box::new(Orientation::Vertical, 12);
-    root.set_margin_top(12);
-    root.set_margin_bottom(12);
-    root.set_margin_start(12);
-    root.set_margin_end(12);
-
-    let stack = ViewStack::new();
-    stack.set_hexpand(true);
-    stack.set_vexpand(true);
-
-    let switcher = ViewSwitcher::builder()
-        .stack(&stack)
-        .policy(ViewSwitcherPolicy::Wide)
-        .halign(gtk4::Align::Center)
-        .build();
-    root.append(&switcher);
-    root.append(&stack);
-
-    let tasks_page = Box::new(Orientation::Vertical, 12);
-    tasks_page.set_hexpand(true);
-    tasks_page.set_vexpand(true);
-    set_tab_content_margins(&tasks_page);
-    let library_page = Box::new(Orientation::Vertical, 12);
-    library_page.set_hexpand(true);
-    library_page.set_vexpand(true);
-    set_tab_content_margins(&library_page);
-    let installed_page = Box::new(Orientation::Vertical, 12);
-    installed_page.set_hexpand(true);
-    installed_page.set_vexpand(true);
-    set_tab_content_margins(&installed_page);
+pub fn build_pages(
+    downloads: relm4::Sender<DownloadsMsg>,
+    models_changed: Rc<dyn Fn()>,
+) -> [PreferencesPage; 3] {
+    let tasks_page = PreferencesPage::new();
+    let library_page = PreferencesPage::new();
+    let installed_page = PreferencesPage::new();
 
     let models_group = PreferencesGroup::new();
     models_group.set_title("Installed profiles");
 
-    let import_button = Button::with_label("Add profile...");
-    import_button.add_css_class("suggested-action");
-
-    let header = Box::new(Orientation::Horizontal, 8);
-    header.append(&import_button);
-    models_group.set_header_suffix(Some(&header));
+    let import_button = Button::with_label("Add from URL…");
+    models_group.set_header_suffix(Some(&import_button));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
@@ -107,10 +43,8 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     readiness_box.add_css_class("boxed-list");
 
     let library_group = PreferencesGroup::new();
-    library_group.set_title("Profile library");
-    library_group.set_description(Some(
-        "Install curated manifest-backed profiles with fit data for this computer.",
-    ));
+    library_group.set_title("Find a Profile");
+    library_group.set_description(Some("Profiles are ordered by fit for this computer. Open one to review its tasks and install size."));
 
     let library_box = ListBox::new();
     library_box.set_selection_mode(gtk4::SelectionMode::None);
@@ -119,6 +53,23 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     let library_search = SearchEntry::new();
     library_search.set_placeholder_text(Some("Search profiles"));
     library_search.set_hexpand(true);
+    library_search.update_property(&[gtk4::accessible::Property::Label("Search profiles")]);
+    let shortcuts = gtk4::ShortcutController::new();
+    shortcuts.set_scope(gtk4::ShortcutScope::Global);
+    shortcuts.add_shortcut(gtk4::Shortcut::new(
+        gtk4::ShortcutTrigger::parse_string("<Control>f"),
+        Some(gtk4::CallbackAction::new(glib::clone!(
+            #[weak]
+            library_search,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, _| {
+                library_search.grab_focus();
+                glib::Propagation::Stop
+            }
+        ))),
+    ));
+    library_page.add_controller(shortcuts);
 
     let library_type = DropDown::from_strings(&["All", "Text", "Vision", "Speech", "Runtime"]);
     library_type.set_tooltip_text(Some("Filter profiles by type"));
@@ -131,6 +82,7 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
     library_filters.append(&library_type);
 
     let lists = ModelLists {
+        downloads,
         profiles: list_box.clone(),
         readiness: readiness_box.clone(),
         readiness_refresh_generation: RefreshGeneration::default(),
@@ -139,18 +91,16 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
         library_query: Rc::new(RefCell::new(String::new())),
         library_type_filter: Rc::new(Cell::new(LibraryTypeFilter::All)),
         library_refresh_generation: RefreshGeneration::default(),
-        runtime_images_changed,
+        models_changed,
     };
 
     {
         let lists = lists.clone();
-        stack.connect_visible_child_name_notify(move |stack| {
-            match stack.visible_child_name().as_deref() {
-                Some("installed") => refresh_model_list(&lists),
-                Some("profile-library") => refresh_library_list(&lists),
-                _ => {}
-            }
-        });
+        installed_page.connect_map(move |_| refresh_model_list(&lists));
+    }
+    {
+        let lists = lists.clone();
+        library_page.connect_map(move |_| refresh_library_list(&lists));
     }
 
     {
@@ -179,69 +129,27 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
         });
     }
 
-    let readiness_scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&readiness_box)
-        .build();
-    readiness_group.add(&readiness_scroll);
-    tasks_page.append(&readiness_group);
-
-    let library_scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&library_box)
-        .build();
+    readiness_group.add(&readiness_box);
+    tasks_page.add(&readiness_group);
     let library_content = Box::new(Orientation::Vertical, 12);
     library_content.append(&library_filters);
-    library_content.append(&library_scroll);
+    library_content.append(&library_box);
     library_group.add(&library_content);
-    library_page.append(&library_group);
-
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&list_box)
-        .build();
-    models_group.add(&scroll);
-    installed_page.append(&models_group);
+    library_page.add(&library_group);
+    models_group.add(&list_box);
+    installed_page.add(&models_group);
 
     tasks_page.connect_map({
         let lists = lists.clone();
         move |_| refresh_readiness_list(&lists)
     });
 
-    let tasks_page = stack.add_titled(&tasks_page, Some("tasks"), "Tasks");
-    tasks_page.set_icon_name(Some("checkbox-checked-symbolic"));
-    let library_page = stack.add_titled(&library_page, Some("profile-library"), "Library");
-    library_page.set_icon_name(Some("folder-symbolic"));
-    let installed_page = stack.add_titled(&installed_page, Some("installed"), "Installed");
-    installed_page.set_icon_name(Some("view-list-symbolic"));
-    stack.set_visible_child_name("tasks");
-
-    root.upcast()
-}
-
-#[derive(Clone, Default)]
-struct RefreshGeneration(Rc<Cell<u64>>);
-
-impl RefreshGeneration {
-    fn begin(&self) -> u64 {
-        let next = self.0.get().wrapping_add(1);
-        self.0.set(next);
-        next
-    }
-
-    fn is_current(&self, generation: u64) -> bool {
-        self.0.get() == generation
-    }
+    [tasks_page, library_page, installed_page]
 }
 
 #[derive(Clone)]
 struct ModelLists {
+    downloads: relm4::Sender<DownloadsMsg>,
     profiles: ListBox,
     readiness: ListBox,
     readiness_refresh_generation: RefreshGeneration,
@@ -250,13 +158,7 @@ struct ModelLists {
     library_query: Rc<RefCell<String>>,
     library_type_filter: Rc<Cell<LibraryTypeFilter>>,
     library_refresh_generation: RefreshGeneration,
-    runtime_images_changed: Rc<dyn Fn()>,
-}
-
-fn set_tab_content_margins(page: &Box) {
-    page.set_margin_top(12);
-    page.set_margin_start(24);
-    page.set_margin_end(24);
+    models_changed: Rc<dyn Fn()>,
 }
 
 #[derive(Clone)]
@@ -465,7 +367,7 @@ fn render_library_list(
         library.remove(&child);
     }
 
-    let profiles = match profiles {
+    let mut profiles = match profiles {
         Ok(reply) => reply.profiles,
         Err(reason) => {
             *lists.library_profiles.borrow_mut() = None;
@@ -477,20 +379,43 @@ fn render_library_list(
         }
     };
 
+    profiles.sort_by(|a, b| {
+        let rank =
+            |p: &aileron_varlink::aileron_Models::CatalogProfileInfo| match p.fit_level.as_str() {
+                "recommended" => 0,
+                "fits_minimum" => 1,
+                "too_large" => 3,
+                _ if p.recommended => 0,
+                _ => 2,
+            };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| b.fit_score.total_cmp(&a.fit_score))
+            .then_with(|| a.profile_id.cmp(&b.profile_id))
+    });
     *lists.library_profiles.borrow_mut() = Some(profiles);
     render_cached_library_list(lists);
 }
 
 fn render_cached_library_list(lists: &ModelLists) {
-    let Some(profiles) = lists.library_profiles.borrow().clone() else {
-        return;
-    };
-
     let library = &lists.library;
+    if lists.library_profiles.borrow().is_none() {
+        return;
+    }
     while let Some(child) = library.first_child() {
         library.remove(&child);
     }
 
+    append_library_page(lists, 0);
+}
+
+fn append_library_page(lists: &ModelLists, offset: usize) {
+    const PAGE_SIZE: usize = 24;
+    let library = &lists.library;
+    let cached = lists.library_profiles.borrow();
+    let Some(profiles) = cached.as_ref() else {
+        return;
+    };
     if profiles.is_empty() {
         let row = ActionRow::new();
         row.set_title("No profiles found");
@@ -503,12 +428,13 @@ fn render_cached_library_list(lists: &ModelLists) {
 
     let type_filter = lists.library_type_filter.get();
     let query = lists.library_query.borrow();
-    let matching_profiles = profiles
-        .into_iter()
+    let mut matching_profiles = profiles
+        .iter()
         .filter(|profile| library_profile_matches(profile, type_filter, &query))
-        .collect::<Vec<_>>();
+        .skip(offset)
+        .peekable();
 
-    if matching_profiles.is_empty() {
+    if matching_profiles.peek().is_none() {
         let row = ActionRow::new();
         row.set_title("No matching profiles");
         row.set_subtitle("Try a different search or profile type.");
@@ -516,7 +442,7 @@ fn render_cached_library_list(lists: &ModelLists) {
         return;
     }
 
-    for profile in matching_profiles {
+    for profile in matching_profiles.by_ref().take(PAGE_SIZE).cloned() {
         let row = ActionRow::new();
         row.set_title(&profile.profile_id);
         let recommendation_reason = profile.recommendation_reason.clone();
@@ -593,30 +519,64 @@ fn render_cached_library_list(lists: &ModelLists) {
             use_cases: profile.use_cases,
         };
 
-        let install_btn = Button::with_label("Install");
-        install_btn.set_valign(gtk4::Align::Center);
-        install_btn.set_sensitive(!profile.installing);
-        let profile_id = profile.profile_id.clone();
-        let lists_for_install = lists.clone();
-        install_btn.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
+        row.set_activatable(true);
+        row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+        let lists = lists.clone();
+        row.connect_activated(move |row| {
+            let window = row.root().and_downcast::<gtk4::Window>();
+            show_catalog_profile_details(window.as_ref(), &details, &lists);
         });
-        row.add_suffix(&install_btn);
-
-        let details_btn = Button::with_label("Details");
-        details_btn.set_valign(gtk4::Align::Center);
-        details_btn.connect_clicked(move |btn| {
-            let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            show_catalog_profile_details(window.as_ref(), &details);
-        });
-        row.add_suffix(&details_btn);
         library.append(&row);
+    }
+    if matching_profiles.peek().is_some() {
+        let more = libadwaita::ButtonRow::builder()
+            .title("Show More Profiles")
+            .build();
+        let lists = lists.clone();
+        more.connect_activated(move |row| {
+            lists.library.remove(row);
+            let next = offset + PAGE_SIZE;
+            append_library_page(&lists, next);
+            if let Some(first) = lists.library.row_at_index(next as i32) {
+                first.grab_focus();
+            }
+        });
+        library.append(&more);
     }
 }
 
-fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &CatalogProfileDetails) {
+fn show_catalog_profile_details(
+    window: Option<&gtk4::Window>,
+    details: &CatalogProfileDetails,
+    lists: &ModelLists,
+) {
+    let page = PreferencesPage::new();
+    let fit = PreferencesGroup::builder()
+        .title("On This Computer")
+        .description(&details.recommendation_reason)
+        .build();
+    let summary = ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    add_detail_row(
+        &summary,
+        "Model fit",
+        fit_label(&details.fit_level, details.recommended),
+    );
+    add_detail_row(&summary, "Install size", &format_size(details.disk_size_gb));
+    add_detail_row(
+        &summary,
+        "Tasks",
+        &details
+            .use_cases
+            .iter()
+            .map(|task| task_name(task))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    fit.add(&summary);
+    page.add(&fit);
     let list = ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.add_css_class("boxed-list");
@@ -658,7 +618,6 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
     if let Some(tokens) = details.effective_context_length {
         add_detail_row(&list, "Estimated usable context", &format_tokens(tokens));
     }
-    add_detail_row(&list, "Install size", &format_size(details.disk_size_gb));
     add_detail_row(
         &list,
         "Published minimum RAM",
@@ -716,16 +675,6 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
     }
     add_detail_row(
         &list,
-        "Recommendation",
-        if details.installing {
-            "Installing"
-        } else {
-            fit_label(&details.fit_level, details.recommended)
-        },
-    );
-    add_detail_row(&list, "Reason", &details.recommendation_reason);
-    add_detail_row(
-        &list,
         "Supported use-cases",
         &join_or_none(&details.use_cases),
     );
@@ -734,20 +683,78 @@ fn show_catalog_profile_details(window: Option<&gtk4::Window>, details: &Catalog
         add_detail_row(&list, "Fit notes", &fit_notes);
     }
 
-    let scrolled = ScrolledWindow::builder()
-        .min_content_width(520)
-        .min_content_height(260)
-        .max_content_height(420)
-        .child(&list)
+    let technical = PreferencesGroup::builder()
+        .title("Technical Details")
         .build();
-    let dialog = AlertDialog::builder()
-        .heading(&details.profile_id)
-        .body("Profile library metadata.")
+    technical.add(&list);
+    page.add(&technical);
+    let toolbar = libadwaita::ToolbarView::new();
+    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    let install = Button::builder()
+        .label(if details.installing {
+            "Installing…"
+        } else {
+            "Install Profile"
+        })
+        .sensitive(!details.installing)
+        .css_classes(["pill", "suggested-action"])
+        .halign(gtk4::Align::Center)
+        .margin_top(8)
+        .margin_bottom(12)
         .build();
-    dialog.add_response("ok", "OK");
-    dialog.set_default_response(Some("ok"));
-    dialog.set_extra_child(Some(&scrolled));
-    dialog.present(window);
+    toolbar.add_bottom_bar(&install);
+    let dialog = libadwaita::Dialog::builder()
+        .title(&details.profile_id)
+        .content_width(520)
+        .content_height(560)
+        .child(&toolbar)
+        .build();
+    let profile_id = details.profile_id.clone();
+    let lists = lists.clone();
+    let window = window.cloned();
+    install.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        #[strong]
+        window,
+        move |button| {
+            button.set_sensitive(false);
+            dialog.close();
+            install_catalog_profile(profile_id.clone(), lists.clone(), window.clone());
+        }
+    ));
+    dialog.present(window.as_ref());
+    if details.installing {
+        let button = install.downgrade();
+        let profile_id = details.profile_id.clone();
+        glib::spawn_future_local(async move {
+            loop {
+                let status = gio::spawn_blocking(super::downloads_page::load_installs).await;
+                let Some(button) = button.upgrade().filter(|button| button.root().is_some()) else {
+                    return;
+                };
+                match status {
+                    Ok(Ok(rows))
+                        if rows.iter().any(|row| {
+                            row.profile_id == profile_id
+                                && !super::install_is_terminal_status(&row.status)
+                        }) =>
+                    {
+                        button.set_label("Installing…")
+                    }
+                    Ok(Ok(_)) => {
+                        button.set_label("Install Profile");
+                        button.set_sensitive(true);
+                        return;
+                    }
+                    _ => button.set_label("Checking install status…"),
+                }
+                drop(button);
+                glib::timeout_future_seconds(2).await;
+            }
+        });
+    }
 }
 
 fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails) {
@@ -772,7 +779,7 @@ fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails)
     );
 
     let scrolled = ScrolledWindow::builder()
-        .min_content_width(520)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
         .min_content_height(260)
         .max_content_height(420)
         .child(&list)
@@ -1104,84 +1111,99 @@ fn install_url_profile(
     lists: ModelLists,
     window: Option<gtk4::Window>,
 ) {
-    glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || {
-            use aileron_varlink::aileron_Models::VarlinkClientInterface;
+    run_profile_install(None, lists, window, move || {
+        use aileron_varlink::aileron_Models::VarlinkClientInterface;
 
-            let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            let mut last_reply = None;
-            let mut install_call = client.install_url_profile(
-                request.runtime_id,
-                request.url,
-                request.sha256,
-                request.mmproj_url,
-                request.mmproj_sha256,
-                request.use_cases,
-            );
-            let mut call = install_call.more().map_err(|e| e.to_string())?;
-            for reply in &mut call {
-                let reply = reply.map_err(|e| e.to_string())?;
-                if reply.progress.done {
-                    last_reply = Some((reply.auto_assigned, reply.conflicts));
-                }
-            }
-            Ok::<_, String>(last_reply.unwrap_or_default())
-        })
-        .await;
-
-        refresh_model_page(&lists);
-
-        match result {
-            Ok(Ok((auto_assigned, conflicts))) => {
-                if !conflicts.is_empty() {
-                    show_pull_result_dialog(window.as_ref(), auto_assigned, conflicts, lists);
-                }
-            }
-            Ok(Err(reason)) if is_non_error_install_result(&reason) => {
-                refresh_model_page(&lists);
-            }
-            Ok(Err(reason)) => show_message(
-                window.as_ref(),
-                "Install failed",
-                &install_error_message(&reason),
-            ),
-            Err(_) => show_message(window.as_ref(), "Install failed", "Install task failed"),
-        }
+        let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+        let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+        let mut install_call = client.install_url_profile(
+            request.runtime_id,
+            request.url,
+            request.sha256,
+            request.mmproj_url,
+            request.mmproj_sha256,
+            request.use_cases,
+        );
+        let call = install_call.more().map_err(|e| e.to_string())?;
+        completed_install(call.map(|reply| {
+            reply
+                .map(|r| (r.progress.done, r.auto_assigned, r.conflicts))
+                .map_err(|e| e.to_string())
+        }))
     });
 }
 
 fn install_catalog_profile(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
+    run_profile_install(Some(profile_id.clone()), lists, window, move || {
+        use aileron_varlink::aileron_Models::VarlinkClientInterface;
+
+        let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+        let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+        let mut install_call = client.install_manifest(profile_id);
+        let call = install_call.more().map_err(|e| e.to_string())?;
+        completed_install(call.map(|reply| {
+            reply
+                .map(|r| (r.progress.done, r.auto_assigned, r.conflicts))
+                .map_err(|e| e.to_string())
+        }))
+    });
+}
+
+type InstallResult = Result<(Vec<String>, Vec<UseCaseConflict>), String>;
+
+fn completed_install(
+    replies: impl Iterator<Item = Result<(bool, Vec<String>, Vec<UseCaseConflict>), String>>,
+) -> InstallResult {
+    for reply in replies {
+        let (done, assigned, conflicts) = reply?;
+        if done {
+            return Ok((assigned, conflicts));
+        }
+    }
+    Err("Install ended without a completion reply.".into())
+}
+
+fn run_profile_install(
+    profile: Option<String>,
+    lists: ModelLists,
+    window: Option<gtk4::Window>,
+    install: impl FnOnce() -> InstallResult + Send + 'static,
+) {
+    if let Some(window) = &window {
+        let _ = gtk4::prelude::WidgetExt::activate_action(
+            window,
+            "win.visit",
+            Some(&"downloads".to_variant()),
+        );
+    }
+    lists
+        .downloads
+        .emit(DownloadsMsg::InstallStarted(profile.clone()));
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || {
-            use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-            let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            let mut last_reply = None;
-            let mut install_call = client.install_manifest(profile_id);
-            let mut call = install_call.more().map_err(|e| e.to_string())?;
-            for reply in &mut call {
-                let reply = reply.map_err(|e| e.to_string())?;
-                if reply.progress.done {
-                    last_reply = Some((reply.auto_assigned, reply.conflicts));
-                }
-            }
-            Ok::<_, String>(last_reply.unwrap_or_default())
-        })
-        .await;
-
+        let result = gio::spawn_blocking(install).await;
+        lists.downloads.emit(DownloadsMsg::InstallFinished(profile));
         refresh_model_page(&lists);
 
         match result {
             Ok(Ok((auto_assigned, conflicts))) => {
                 if !conflicts.is_empty() {
                     show_pull_result_dialog(window.as_ref(), auto_assigned, conflicts, lists);
+                } else if let Some(overlay) = lists
+                    .library
+                    .ancestor(libadwaita::ToastOverlay::static_type())
+                    .and_downcast::<libadwaita::ToastOverlay>()
+                {
+                    overlay.add_toast(
+                        libadwaita::Toast::builder()
+                            .title("Profile installed")
+                            .button_label("View Profiles")
+                            .action_name("win.visit")
+                            .action_target(&"installed".to_variant())
+                            .build(),
+                    );
                 }
             }
-            Ok(Err(reason)) if is_non_error_install_result(&reason) => {
-                refresh_model_page(&lists);
-            }
+            Ok(Err(reason)) if is_non_error_install_result(&reason) => {}
             Ok(Err(reason)) => show_message(
                 window.as_ref(),
                 "Install failed",
@@ -1264,7 +1286,7 @@ fn refresh_model_page(lists: &ModelLists) {
     refresh_readiness_list(lists);
     refresh_library_list(lists);
     refresh_model_list(lists);
-    (lists.runtime_images_changed)();
+    (lists.models_changed)();
 }
 
 fn refresh_readiness_list(lists: &ModelLists) {
@@ -1368,9 +1390,8 @@ fn render_readiness_list(
                     let lists_for_assign = lists.clone();
                     button.connect_clicked(move |btn| {
                         let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-                        assign_use_case_direct(
-                            profile_id.clone(),
-                            use_case.clone(),
+                        assign_tasks(
+                            vec![(profile_id.clone(), use_case.clone())],
                             lists_for_assign.clone(),
                             window,
                         );
@@ -1453,9 +1474,8 @@ fn render_readiness_list(
                 let lists_for_assign = lists.clone();
                 button.connect_clicked(move |btn| {
                     let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-                    assign_use_case_direct(
-                        profile_id.clone(),
-                        assigned_use_case.clone(),
+                    assign_tasks(
+                        vec![(profile_id.clone(), assigned_use_case.clone())],
                         lists_for_assign.clone(),
                         window,
                     );
@@ -1563,26 +1583,26 @@ fn readiness_row(
     let details = Box::new(Orientation::Vertical, 4);
     details.set_hexpand(true);
 
-    let heading = Box::new(Orientation::Horizontal, 8);
-    heading.set_valign(gtk4::Align::Center);
-
-    let title = Label::new(Some(use_case));
+    let title = Label::new(Some(task_name(use_case)));
+    title.set_tooltip_text(Some(use_case));
+    title.set_wrap(true);
     title.set_xalign(0.0);
     title.add_css_class("heading");
-    heading.append(&title);
 
     let status_label = Label::new(Some(status));
     status_label.add_css_class("caption");
     status_label.add_css_class("pill");
     status_label.add_css_class(status_style);
-    heading.append(&status_label);
 
     let subtitle = Label::new(Some(detail));
     subtitle.set_xalign(0.0);
-    subtitle.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    subtitle.set_wrap(true);
+    subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     subtitle.add_css_class("dim-label");
 
-    details.append(&heading);
+    details.append(&title);
+    status_label.set_halign(gtk4::Align::Start);
+    details.append(&status_label);
     details.append(&subtitle);
     row.append(&details);
 
@@ -1608,6 +1628,27 @@ fn readiness_row(
     }
 
     row
+}
+
+fn task_name(task: &str) -> &str {
+    match task {
+        "language.summarize" => "Summarize text",
+        "language.translate" => "Translate text",
+        "language.rephrase" => "Rewrite text",
+        "language.classify" => "Classify text",
+        "language.extract" => "Extract structured data",
+        "language.analyze" => "Analyze text",
+        "language.embed" => "Create text embeddings",
+        "speech.transcribe" => "Transcribe audio",
+        "speech.translate" => "Translate speech",
+        "speech.synthesize" => "Read text aloud",
+        "vision.describe" => "Describe an image",
+        "vision.detect" => "Find objects",
+        "vision.segment" => "Isolate objects",
+        "vision.depth" => "Estimate depth",
+        "vision.ocr" => "Read text from images",
+        other => other,
+    }
 }
 
 fn current_task_detail(
@@ -1773,9 +1814,8 @@ fn recommendation_button(
         let lists_for_assign = lists.clone();
         button.connect_clicked(move |btn| {
             let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            assign_use_case_direct(
-                profile_id.clone(),
-                use_case.clone(),
+            assign_tasks(
+                vec![(profile_id.clone(), use_case.clone())],
                 lists_for_assign.clone(),
                 window,
             );
@@ -2014,28 +2054,45 @@ fn asr_quality_rank(profile: &aileron_varlink::aileron_Models::CatalogProfileInf
     }
 }
 
-fn assign_use_case_direct(
-    profile_id: String,
-    use_case: String,
+fn assign_tasks(
+    assignments: Vec<(String, String)>,
     lists: ModelLists,
     window: Option<gtk4::Window>,
 ) {
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-    let result = aileron_ipc::client::connect()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client
-                .assign_use_case(profile_id, use_case)
-                .call()
-                .map_err(|e| e.to_string())
-        });
-
-    match result {
-        Ok(_) => refresh_model_page(&lists),
-        Err(reason) => show_message(window.as_ref(), "Assign failed", &reason),
+    if assignments.is_empty() {
+        return;
     }
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(move || {
+            use aileron_varlink::aileron_Models::VarlinkClientInterface;
+            let conn = aileron_ipc::client::connect()
+                .map_err(|e| format!("Could not start assigning tasks: {e}"))?;
+            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+            let mut assigned = Vec::new();
+            let mut failed = Vec::new();
+            for (profile, task) in assignments {
+                let name = task_name(&task).to_owned();
+                match client.assign_use_case(profile, task).call() {
+                    Ok(_) => assigned.push(name),
+                    Err(e) => failed.push(format!("{name}: {e}")),
+                }
+            }
+            if failed.is_empty() {
+                return Ok(());
+            }
+            let mut message = format!("Could not assign:\n{}", failed.join("\n"));
+            if !assigned.is_empty() {
+                message.push_str(&format!("\n\nAssigned: {}", assigned.join(", ")));
+            }
+            Err(message)
+        })
+        .await
+        .unwrap_or_else(|_| Err("Assignment task failed.".into()));
+        refresh_model_page(&lists);
+        if let Err(reason) = result {
+            show_message(window.as_ref(), "Assign failed", &reason);
+        }
+    });
 }
 
 fn refresh_model_list(lists: &ModelLists) {
@@ -2061,7 +2118,11 @@ fn refresh_model_list(lists: &ModelLists) {
             if reply.profiles.is_empty() {
                 let row = ActionRow::new();
                 row.set_title("No profiles installed");
-                row.set_subtitle("Use the Tasks or Profile Library tab to install a profile.");
+                row.set_subtitle("Browse the library to choose a profile for this computer.");
+                row.set_action_target_value(Some(&"library".to_variant()));
+                row.set_action_name(Some("win.visit"));
+                row.set_activatable(true);
+                row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
                 list_box.append(&row);
                 return;
             }
@@ -2108,8 +2169,8 @@ fn refresh_model_list(lists: &ModelLists) {
                 let lists_assign = lists.clone();
                 assign_btn.connect_clicked(move |btn| {
                     let dialog = AlertDialog::builder()
-                        .heading("Assign use-cases")
-                        .body(format!("Select use-cases for:\n{}", profile_id_assign))
+                        .heading("Assign Tasks")
+                        .body(format!("Choose tasks to assign to {profile_id_assign}. Unselected tasks keep their current assignments."))
                         .build();
                     dialog.add_response("cancel", "Cancel");
                     dialog.add_response("assign", "Assign");
@@ -2125,8 +2186,12 @@ fn refresh_model_list(lists: &ModelLists) {
                     let checkboxes: Vec<(CheckButton, String)> = supported_use_cases
                         .iter()
                         .map(|uc| {
-                            let cb = CheckButton::with_label(uc);
-                            cb.set_active(current_use_cases.contains(uc));
+                            let name = task_name(uc);
+                            let cb = if current_use_cases.contains(uc) {
+                                CheckButton::with_label(&format!("{name} (currently used)"))
+                            } else {
+                                CheckButton::with_label(name)
+                            };
                             vbox.append(&cb);
                             (cb, uc.clone())
                         })
@@ -2139,28 +2204,13 @@ fn refresh_model_list(lists: &ModelLists) {
                         if response != "assign" {
                             return;
                         }
-                        let selected: Vec<String> = checkboxes
+                        let selected = checkboxes
                             .iter()
                             .filter(|(cb, _)| cb.is_active())
-                            .map(|(_, uc)| uc.clone())
+                            .map(|(_, uc)| (profile_id2.clone(), uc.clone()))
                             .collect();
-                        let profile_id3 = profile_id2.clone();
-                        let lists3 = lists2.clone();
-                        glib::spawn_future_local(async move {
-                            let _ = gio::spawn_blocking(move || {
-                                use aileron_varlink::aileron_Models::VarlinkClientInterface;
-                                if let Ok(conn) = aileron_ipc::client::connect() {
-                                    let mut c =
-                                        aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-                                    for use_case in selected {
-                                        let _ =
-                                            c.assign_use_case(profile_id3.clone(), use_case).call();
-                                    }
-                                }
-                            })
-                            .await;
-                            refresh_model_page(&lists3);
-                        });
+                        let window = lists2.profiles.root().and_downcast::<gtk4::Window>();
+                        assign_tasks(selected, lists2.clone(), window);
                     });
 
                     if let Some(window) = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok())
@@ -2276,30 +2326,16 @@ fn show_pull_result_dialog(
     vbox.append(&conflict_group);
     dialog.set_extra_child(Some(&vbox));
 
+    let parent = window.cloned();
     dialog.connect_response(None, move |_, response| {
         if response != "reassign" {
             return;
         }
-        let conflicts_clone = conflicts.clone();
-        let lists_clone = lists.clone();
-        glib::spawn_future_local(async move {
-            let _ = gio::spawn_blocking(move || {
-                use aileron_varlink::aileron_Models::VarlinkClientInterface;
-                if let Ok(conn) = aileron_ipc::client::connect() {
-                    let mut c = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-                    for conflict in &conflicts_clone {
-                        let _ = c
-                            .assign_use_case(
-                                conflict.new_profile.clone(),
-                                conflict.use_case.clone(),
-                            )
-                            .call();
-                    }
-                }
-            })
-            .await;
-            refresh_model_page(&lists_clone);
-        });
+        let assignments = conflicts
+            .iter()
+            .map(|c| (c.new_profile.clone(), c.use_case.clone()))
+            .collect();
+        assign_tasks(assignments, lists.clone(), parent.clone());
     });
 
     dialog.present(window);
@@ -2310,6 +2346,18 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn incomplete_install_stream_is_not_a_success() {
+        let progress = Ok((false, Vec::new(), Vec::new()));
+        assert!(completed_install([progress].into_iter()).is_err());
+        assert!(completed_install(std::iter::empty()).is_err());
+        let done = Ok((true, vec!["language.summarize".into()], Vec::new()));
+        assert_eq!(
+            completed_install([done].into_iter()).unwrap().0,
+            ["language.summarize"]
+        );
+    }
 
     #[test]
     fn formats_install_failed_reason() {

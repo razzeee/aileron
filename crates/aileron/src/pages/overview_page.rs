@@ -1,6 +1,6 @@
 use aileron_varlink::{SUPPORTED_USE_CASES as USE_CASES, aileron_Models::InstallStatus};
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, ListBox, Orientation, ScrolledWindow};
+use gtk4::{Box, Button, Image, Label, ListBox, Orientation};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -44,21 +44,30 @@ pub enum OverviewMsg {
 }
 
 pub struct OverviewWidgets {
-    readiness_value: Label,
+    title: Label,
+    description: Label,
+    setup: Button,
     downloads_value: Label,
     runtimes_value: Label,
     sessions_value: Label,
+    permissions_value: Label,
     details: ListBox,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct OverviewSummary {
-    ready_tasks: usize,
-    active_downloads: usize,
+    profiles: Option<ProfileCounts>,
+    active_downloads: Option<usize>,
     runtime_images: Option<i64>,
-    active_sessions: usize,
-    permissions: usize,
+    active_sessions: Option<usize>,
+    permissions: Option<usize>,
     errors: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ProfileCounts {
+    installed: usize,
+    assigned_tasks: usize,
 }
 
 impl SimpleComponent for OverviewPage {
@@ -111,94 +120,148 @@ impl SimpleComponent for OverviewPage {
     }
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        clear_list(&widgets.details);
         let Some(summary) = &self.summary else {
-            append_detail(
-                &widgets.details,
-                "Checking daemon status",
-                "You can copy diagnostics while the overview loads.",
-            );
             return;
         };
+        let (title, description, action, destination) = match summary.profiles {
+            None => (
+                "Model setup unavailable".into(),
+                "Start aileron-daemon, then refresh to check your setup.",
+                "",
+                "",
+            ),
+            Some(ProfileCounts { installed: 0, .. }) => (
+                "Set up your first model".into(),
+                "Choose a profile for this computer. Apps can then use its assigned tasks offline.",
+                "Browse Profiles",
+                "library",
+            ),
+            Some(ProfileCounts {
+                assigned_tasks: 0, ..
+            }) => (
+                "Give apps a task to use".into(),
+                "Your models are installed. Assign a profile to a task to make it available to apps.",
+                "Assign Tasks",
+                "tasks",
+            ),
+            Some(ProfileCounts { assigned_tasks, .. }) => (
+                format!("{assigned_tasks} of {} tasks assigned", USE_CASES.len()),
+                "Apps can request these tasks using the models you chose for this computer.",
+                "Manage Tasks",
+                "tasks",
+            ),
+        };
+        widgets.title.set_text(&title);
+        widgets.description.set_text(description);
+        widgets.setup.set_visible(!action.is_empty());
+        widgets.setup.set_label(action);
         widgets
-            .readiness_value
-            .set_text(&format!("{} / {}", summary.ready_tasks, USE_CASES.len()));
-        widgets
-            .downloads_value
-            .set_text(&summary.active_downloads.to_string());
-        widgets.runtimes_value.set_text(
-            &summary
-                .runtime_images
-                .map_or_else(|| "Unknown".into(), |count| count.to_string()),
-        );
-        widgets
-            .sessions_value
-            .set_text(&summary.active_sessions.to_string());
-
-        if summary.errors.is_empty() {
-            append_detail(
-                &widgets.details,
-                "System reachable",
-                "Daemon queries completed. Use the pages in the sidebar for detailed actions.",
-            );
-            append_detail(
-                &widgets.details,
-                "Permissions recorded",
-                &format!("{} app capability decisions", summary.permissions),
-            );
-        } else {
-            for error in &summary.errors {
-                append_detail(&widgets.details, "Needs attention", error);
-            }
+            .setup
+            .set_action_target_value(Some(&destination.to_variant()));
+        for (label, value) in [
+            (
+                &widgets.downloads_value,
+                summary.active_downloads.map(|n| n.to_string()),
+            ),
+            (
+                &widgets.runtimes_value,
+                summary.runtime_images.map(|n| n.to_string()),
+            ),
+            (
+                &widgets.sessions_value,
+                summary.active_sessions.map(|n| n.to_string()),
+            ),
+            (
+                &widgets.permissions_value,
+                summary.permissions.map(|n| n.to_string()),
+            ),
+        ] {
+            label.set_text(value.as_deref().unwrap_or("Unknown"));
+        }
+        clear_list(&widgets.details);
+        widgets.details.set_visible(!summary.errors.is_empty());
+        for error in &summary.errors {
+            append_detail(&widgets.details, "Needs attention", error);
         }
     }
 }
 
 fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> OverviewWidgets {
-    let group = PreferencesGroup::new();
-    group.set_title("Operations overview");
-    group.set_description(Some(
-        "A status-first snapshot of model readiness, downloads, runtimes, permissions, and sessions.",
-    ));
+    let hero_group = PreferencesGroup::new();
+    let hero = Box::builder()
+        .orientation(Orientation::Vertical)
+        .spacing(8)
+        .margin_bottom(8)
+        .build();
+    let art = Image::from_gicon(&gio::BytesIcon::new(&glib::Bytes::from_static(
+        include_bytes!("../../data/flight.svg"),
+    )));
+    art.set_pixel_size(160);
+    hero.append(&art);
+    let title = Label::builder()
+        .label("Checking model setup…")
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .css_classes(["title-1"])
+        .build();
+    let description = Label::builder()
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .max_width_chars(52)
+        .halign(gtk4::Align::Center)
+        .build();
+    let setup = Button::builder()
+        .visible(false)
+        .halign(gtk4::Align::Center)
+        .margin_top(6)
+        .css_classes(["pill", "suggested-action"])
+        .action_name("win.visit")
+        .action_target(&"library".to_variant())
+        .build();
+    hero.append(&title);
+    hero.append(&description);
+    hero.append(&setup);
+    hero_group.add(&hero);
+    page.add(&hero_group);
 
-    let refresh = Button::with_label("Refresh");
-    refresh.set_valign(gtk4::Align::Center);
+    let group = PreferencesGroup::new();
+    group.set_title("On This Computer");
+    let refresh = Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh overview")
+        .css_classes(["flat"])
+        .build();
     refresh.connect_clicked(move |_| sender.input(OverviewMsg::Refresh));
     group.set_header_suffix(Some(&refresh));
-
-    let grid = Box::new(Orientation::Vertical, 12);
-    grid.set_margin_top(12);
-    grid.set_margin_bottom(12);
-    grid.set_margin_start(12);
-    grid.set_margin_end(12);
-
-    let metrics = Box::new(Orientation::Horizontal, 12);
-    metrics.set_homogeneous(true);
-    let (readiness_card, readiness_value) =
-        metric_card("Task readiness", &format!("0 / {}", USE_CASES.len()));
-    let (downloads_card, downloads_value) = metric_card("Downloads", "0");
-    let (runtimes_card, runtimes_value) = metric_card("Runtime images", "0");
-    let (sessions_card, sessions_value) = metric_card("Active sessions", "0");
-    metrics.append(&readiness_card);
-    metrics.append(&downloads_card);
-    metrics.append(&runtimes_card);
-    metrics.append(&sessions_card);
-    grid.append(&metrics);
-
-    let details = ListBox::new();
-    details.set_selection_mode(gtk4::SelectionMode::None);
-    details.add_css_class("boxed-list");
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .min_content_height(220)
-        .child(&details)
-        .build();
-    grid.append(&scroll);
-    group.add(&grid);
+    let sessions_value =
+        destination_row(&group, "Active Sessions", "system-run-symbolic", "activity");
+    let permissions_value = destination_row(
+        &group,
+        "App Permissions",
+        "system-lock-screen-symbolic",
+        "permissions",
+    );
+    let downloads_value = destination_row(
+        &group,
+        "Active Downloads",
+        "folder-download-symbolic",
+        "downloads",
+    );
+    let runtimes_value = destination_row(
+        &group,
+        "Runtime Images",
+        "applications-system-symbolic",
+        "runtimes",
+    );
     page.add(&group);
 
     let diagnostics = PreferencesGroup::new();
+    let details = ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .visible(false)
+        .build();
+    diagnostics.add(&details);
     let row = ActionRow::builder()
         .title("Local diagnostics")
         .subtitle("Check the portal, daemon and task availability. No model is run or downloaded.")
@@ -229,42 +292,30 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
     });
 
     OverviewWidgets {
-        readiness_value,
+        title,
+        description,
+        setup,
         downloads_value,
         runtimes_value,
         sessions_value,
+        permissions_value,
         details,
     }
 }
 
-fn metric_card(title: &str, value: &str) -> (Box, Label) {
-    let card = Box::new(Orientation::Vertical, 4);
-    card.add_css_class("card");
-    card.set_height_request(96);
-    card.set_margin_top(4);
-    card.set_margin_bottom(4);
-    card.set_margin_start(4);
-    card.set_margin_end(4);
-
-    let content = Box::new(Orientation::Vertical, 6);
-    content.set_margin_top(12);
-    content.set_margin_bottom(12);
-    content.set_margin_start(14);
-    content.set_margin_end(14);
-
-    let title_label = Label::new(Some(title));
-    title_label.set_xalign(0.0);
-    title_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    title_label.add_css_class("dim-label");
-
-    let value_label = Label::new(Some(value));
-    value_label.set_xalign(0.0);
-    value_label.add_css_class("title-1");
-
-    content.append(&title_label);
-    content.append(&value_label);
-    card.append(&content);
-    (card, value_label)
+fn destination_row(group: &PreferencesGroup, title: &str, icon: &str, destination: &str) -> Label {
+    let row = ActionRow::builder()
+        .title(title)
+        .activatable(true)
+        .action_name("win.visit")
+        .action_target(&destination.to_variant())
+        .build();
+    let value = Label::new(Some("…"));
+    row.add_prefix(&Image::from_icon_name(icon));
+    row.add_suffix(&value);
+    row.add_suffix(&Image::from_icon_name("go-next-symbolic"));
+    group.add(&row);
+    value
 }
 
 fn load_summary() -> OverviewSummary {
@@ -277,17 +328,22 @@ fn load_summary() -> OverviewSummary {
             let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
             match client.list().call() {
                 Ok(reply) => {
-                    summary.ready_tasks = ready_task_count(&reply.profiles);
+                    summary.profiles = Some(ProfileCounts {
+                        installed: reply.profiles.len(),
+                        assigned_tasks: ready_task_count(&reply.profiles),
+                    });
                 }
                 Err(e) => summary.errors.push(format!("Profiles unavailable: {e}")),
             }
             match client.list_installs().call() {
                 Ok(reply) => {
-                    summary.active_downloads = reply
-                        .installs
-                        .iter()
-                        .filter(|install| !install_is_terminal(install))
-                        .count();
+                    summary.active_downloads = Some(
+                        reply
+                            .installs
+                            .iter()
+                            .filter(|install| !install_is_terminal(install))
+                            .count(),
+                    );
                 }
                 Err(e) => summary.errors.push(format!("Downloads unavailable: {e}")),
             }
@@ -309,7 +365,7 @@ fn load_summary() -> OverviewSummary {
         Ok(conn) => {
             let mut client = aileron_varlink::aileron_Sessions::VarlinkClient::new(conn);
             match client.list_active().call() {
-                Ok(reply) => summary.active_sessions = reply.sessions.len(),
+                Ok(reply) => summary.active_sessions = Some(reply.sessions.len()),
                 Err(e) => summary.errors.push(format!("Sessions unavailable: {e}")),
             }
         }
@@ -323,7 +379,7 @@ fn load_summary() -> OverviewSummary {
         Ok(conn) => {
             let mut client = aileron_varlink::aileron_Permissions::VarlinkClient::new(conn);
             match client.list_app_permissions().call() {
-                Ok(reply) => summary.permissions = reply.permissions.len(),
+                Ok(reply) => summary.permissions = Some(reply.permissions.len()),
                 Err(e) => summary.errors.push(format!("Permissions unavailable: {e}")),
             }
         }

@@ -1,5 +1,5 @@
 use gtk4::prelude::*;
-use gtk4::{Button, ListBox, ScrolledWindow};
+use gtk4::{Button, ListBox};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -55,19 +55,13 @@ impl SimpleComponent for ActivityPage {
 fn build_page(page: &PreferencesPage, sender: ComponentSender<ActivityPage>) -> ListBox {
     let group = PreferencesGroup::new();
     group.set_title("Active sessions");
-    group.set_description(Some("Refreshes automatically every 2 seconds."));
+    group.set_description(Some("See which apps are using models right now."));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
 
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .min_content_height(300)
-        .child(&list_box)
-        .build();
-    group.add(&scroll);
+    group.add(&list_box);
 
     {
         glib::timeout_add_seconds_local(2, move || {
@@ -103,6 +97,7 @@ fn refresh_sessions(list_box: &ListBox) {
             if reply.sessions.is_empty() {
                 let row = ActionRow::new();
                 row.set_title("No active sessions");
+                row.set_subtitle("Sessions appear here when an app asks to use a model.");
                 list_box.append(&row);
                 return;
             }
@@ -111,8 +106,7 @@ fn refresh_sessions(list_box: &ListBox) {
                 row.set_title(&format!("{} — {}", session.app_id, session.use_case));
                 row.set_subtitle(&format!("started: {}", session.started_at));
 
-                let kill_btn = Button::with_label("Kill");
-                kill_btn.add_css_class("destructive-action");
+                let kill_btn = Button::with_label("End Session");
                 kill_btn.set_valign(gtk4::Align::Center);
                 let session_id = session.session_id.clone();
                 let list_box_ref = list_box.clone();
@@ -134,11 +128,11 @@ fn refresh_sessions(list_box: &ListBox) {
 
 fn confirm_kill_session(session_id: &str, list_box: &ListBox, window: Option<&gtk4::Window>) {
     let dialog = AlertDialog::builder()
-        .heading("Kill session?")
+        .heading("End Session?")
         .body("This immediately stops the selected app session.")
         .build();
     dialog.add_response("cancel", "Cancel");
-    dialog.add_response("kill", "Kill");
+    dialog.add_response("kill", "End Session");
     dialog.set_response_appearance("kill", libadwaita::ResponseAppearance::Destructive);
     dialog.set_close_response("cancel");
 

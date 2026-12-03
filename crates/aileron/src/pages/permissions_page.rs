@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local, TimeZone};
+use gtk4::ListBox;
 use gtk4::prelude::*;
-use gtk4::{ListBox, ScrolledWindow};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -50,18 +50,13 @@ impl SimpleComponent for PermissionsPage {
 fn build_page(page: &PreferencesPage) -> ListBox {
     let group = PreferencesGroup::new();
     group.set_title("App permissions");
+    group.set_description(Some("Choose which model capabilities each app can use."));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
 
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .min_content_height(300)
-        .child(&list_box)
-        .build();
-    group.add(&scroll);
+    group.add(&list_box);
 
     page.add(&group);
     list_box
@@ -90,6 +85,9 @@ fn refresh_permissions(list_box: &ListBox) {
             if reply.permissions.is_empty() {
                 let row = ActionRow::new();
                 row.set_title("No permissions recorded");
+                row.set_subtitle(
+                    "App decisions appear here after you respond to a permission request.",
+                );
                 list_box.append(&row);
                 return;
             }
