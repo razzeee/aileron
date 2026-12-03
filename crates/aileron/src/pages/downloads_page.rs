@@ -10,11 +10,12 @@ use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{format_duration, format_speed, install_is_terminal_status};
+use super::{
+    format_duration, format_speed, install_is_terminal_status, poll_installs_while_visible,
+};
 
 pub struct DownloadsPage {
     poll_active: Rc<Cell<bool>>,
-    start_poll: bool,
 }
 
 #[derive(Debug)]
@@ -45,52 +46,19 @@ impl SimpleComponent for DownloadsPage {
         let list_box = build_page(&page);
         let model = DownloadsPage {
             poll_active: Rc::new(Cell::new(false)),
-            start_poll: false,
         };
         let widgets = DownloadsWidgets { list_box };
         ComponentParts { model, widgets }
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
-        match msg {
-            DownloadsMsg::Refresh => {
-                self.start_poll = has_active_downloads();
-            }
+    fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
+        if refresh_downloads_list(&widgets.list_box) {
+            let list = widgets.list_box.clone();
+            poll_installs_while_visible(self.poll_active.clone(), move || {
+                list.is_mapped().then(|| refresh_downloads_list(&list))
+            });
         }
     }
-
-    fn update_view(&self, widgets: &mut Self::Widgets, sender: ComponentSender<Self>) {
-        refresh_downloads_list(&widgets.list_box);
-        if self.start_poll {
-            start_poll(self.poll_active.clone(), widgets.list_box.clone(), sender);
-        }
-    }
-}
-
-fn start_poll(poll_active: Rc<Cell<bool>>, list: ListBox, sender: ComponentSender<DownloadsPage>) {
-    if poll_active.get() {
-        return;
-    }
-    poll_active.set(true);
-
-    let mut grace_ticks = 15;
-    glib::timeout_add_seconds_local(2, move || {
-        if !list.is_mapped() {
-            poll_active.set(false);
-            return glib::ControlFlow::Break;
-        }
-        sender.input(DownloadsMsg::Refresh);
-        if has_active_downloads() {
-            grace_ticks = 15;
-            glib::ControlFlow::Continue
-        } else if grace_ticks > 0 {
-            grace_ticks -= 1;
-            glib::ControlFlow::Continue
-        } else {
-            poll_active.set(false);
-            glib::ControlFlow::Break
-        }
-    });
 }
 
 fn build_page(page: &PreferencesPage) -> ListBox {
@@ -116,7 +84,7 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     list_box
 }
 
-fn refresh_downloads_list(list: &ListBox) {
+fn refresh_downloads_list(list: &ListBox) -> bool {
     clear_list(list);
 
     use aileron_varlink::aileron_Models::VarlinkClientInterface;
@@ -134,7 +102,7 @@ fn refresh_downloads_list(list: &ListBox) {
             row.set_title("Downloads unavailable");
             row.set_subtitle(&reason);
             list.append(&row);
-            return;
+            return false;
         }
     };
 
@@ -150,9 +118,10 @@ fn refresh_downloads_list(list: &ListBox) {
             "Install and runtime image progress appears here while downloads are running.",
         );
         list.append(&row);
-        return;
+        return false;
     }
 
+    let has_active = installs.iter().any(|install| !install_is_terminal(install));
     let (profile_installs, runtime_installs): (Vec<_>, Vec<_>) = installs
         .into_iter()
         .partition(|install| !is_runtime_download(&install.profile_id));
@@ -174,6 +143,7 @@ fn refresh_downloads_list(list: &ListBox) {
             list.append(&runtime_setup_row(install, false));
         }
     }
+    has_active
 }
 
 fn profile_download_row(
@@ -546,24 +516,6 @@ fn compact_image_ref(image_ref: &str) -> String {
         return image_ref.to_string();
     };
     format!("{registry}/…/{image}")
-}
-
-fn has_active_downloads() -> bool {
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-    aileron_ipc::client::connect()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client.list_installs().call().map_err(|e| e.to_string())
-        })
-        .map(|reply| {
-            reply
-                .installs
-                .iter()
-                .any(|install| !install_is_terminal(install))
-        })
-        .unwrap_or(false)
 }
 
 fn cancel_install(profile_id: &str, window: Option<gtk4::Window>) {

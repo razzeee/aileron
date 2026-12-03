@@ -15,7 +15,10 @@ use libadwaita::{
 };
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{format_duration, format_speed, install_is_terminal_status, source_label};
+use super::{
+    format_duration, format_speed, install_is_terminal_status, poll_installs_while_visible,
+    source_label,
+};
 
 pub struct ModelsPage;
 
@@ -221,7 +224,7 @@ fn build_widget(runtime_images_changed: Rc<dyn Fn()>) -> gtk4::Widget {
         let lists = lists.clone();
         move |_| {
             refresh_readiness_list(&lists);
-            if has_active_installs() {
+            if refresh_downloads_list(&lists) {
                 start_install_poll(&lists);
             }
         }
@@ -1288,49 +1291,11 @@ fn refresh_model_page(lists: &ModelLists) {
 }
 
 fn start_install_poll(lists: &ModelLists) {
-    if lists.install_poll_active.get() {
-        return;
-    }
-    lists.install_poll_active.set(true);
-    refresh_downloads_list(lists);
     let lists = lists.clone();
-    let mut grace_ticks = 15;
-    glib::timeout_add_seconds_local(2, move || {
-        if !lists.readiness.is_mapped() && !lists.profiles.is_mapped() && !lists.library.is_mapped()
-        {
-            lists.install_poll_active.set(false);
-            return glib::ControlFlow::Break;
-        }
-        refresh_downloads_list(&lists);
-        if has_active_installs() {
-            grace_ticks = 15;
-            glib::ControlFlow::Continue
-        } else if grace_ticks > 0 {
-            grace_ticks -= 1;
-            glib::ControlFlow::Continue
-        } else {
-            lists.install_poll_active.set(false);
-            glib::ControlFlow::Break
-        }
+    poll_installs_while_visible(lists.install_poll_active.clone(), move || {
+        (lists.readiness.is_mapped() || lists.profiles.is_mapped() || lists.library.is_mapped())
+            .then(|| refresh_downloads_list(&lists))
     });
-}
-
-fn has_active_installs() -> bool {
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-    aileron_ipc::client::connect()
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client.list_installs().call().map_err(|e| e.to_string())
-        })
-        .map(|reply| {
-            reply
-                .installs
-                .iter()
-                .any(|install| !install_is_terminal(install))
-        })
-        .unwrap_or(false)
 }
 
 fn refresh_readiness_list(lists: &ModelLists) {
@@ -1883,7 +1848,7 @@ fn use_case_kind(use_case: &str) -> &'static str {
     }
 }
 
-fn refresh_downloads_list(lists: &ModelLists) {
+fn refresh_downloads_list(lists: &ModelLists) -> bool {
     let list = &lists.downloads;
     while let Some(child) = list.first_child() {
         list.remove(&child);
@@ -1904,7 +1869,7 @@ fn refresh_downloads_list(lists: &ModelLists) {
             row.set_title("Downloads unavailable");
             row.set_subtitle(&reason);
             list.append(&row);
-            return;
+            return false;
         }
     };
 
@@ -1915,10 +1880,12 @@ fn refresh_downloads_list(lists: &ModelLists) {
         list.append(&row);
     }
 
+    let has_active = installs.iter().any(|install| !install_is_terminal(install));
     for install in installs {
         let row = download_row(&install, lists, None);
         list.append(&row);
     }
+    has_active
 }
 
 fn download_row(install: &InstallStatus, lists: &ModelLists, window: Option<gtk4::Window>) -> Box {
