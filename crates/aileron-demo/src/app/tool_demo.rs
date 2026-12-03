@@ -1,15 +1,11 @@
-use super::blocking_portal::BlockingProxy;
-use super::{
-    LANGUAGE_IFACE, PORTAL_BUS, PORTAL_PATH, ToolDefinitionDbus, ToolResultDbus,
-    close_public_session, create_public_session, generation_options, portal_connection,
-    stream_guided_response, stream_guided_tool_results, stream_language_text,
-};
+use super::{ModelPortal, create_session, generation_options, stream_guided, stream_language_text};
+use aileron_portal::{GuidedInput, Session, ToolDefinition, ToolResult};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use zbus::OwnedObjectPath;
+use zbus::block_on;
 
 const STORAGE_SCAN_BUDGET: Duration = Duration::from_secs(5);
 const STORAGE_SCAN_ENTRY_LIMIT: usize = 50_000;
@@ -213,13 +209,13 @@ fn request_tool_confirmation(
 
 fn cancel_tool_execution(
     tx: &std::sync::mpsc::Sender<ToolEvent>,
-    session_handle: &OwnedObjectPath,
+    session_handle: Session,
     tool_name: &str,
 ) -> anyhow::Result<()> {
     tx.send(ToolEvent::Trace(format!(
         "before_tool_execution: user rejected {tool_name}; no local tool ran"
     )))?;
-    let _ = close_public_session(session_handle);
+    let _ = block_on(session_handle.close());
     tx.send(ToolEvent::Cancelled(format!(
         "The {tool_name} tool call was cancelled before local execution."
     )))?;
@@ -234,10 +230,8 @@ fn run_character_tool_demo(
         "before_agent_loop: seed messages and register count_character_occurrences".to_string(),
     ))?;
 
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         "language.analyze",
         "You are a small local agent. Return guided JSON. Use action=call_tool when exact character counting is needed. Use action=final only after tool_result is provided.",
     )?;
@@ -253,12 +247,16 @@ fn run_character_tool_demo(
     tx.send(ToolEvent::Trace(
         "before_llm_call: ask StreamRespondGuided for app-loop action".to_string(),
     ))?;
-    let (content, tool_calls) = stream_guided_response(
+    let (content, tool_calls) = stream_guided(
         &session_handle,
-        &loop_prompt,
-        fields.clone(),
-        tools.clone(),
+        GuidedInput {
+            prompt: &loop_prompt,
+            fields: &fields,
+            tools: &tools,
+            ..Default::default()
+        },
         options.clone(),
+        |_| Ok(()),
     )?;
     let mut response = if content.trim().is_empty() && !tool_calls.is_empty() {
         GuidedToolLoopResponse {
@@ -289,12 +287,12 @@ fn run_character_tool_demo(
         let answer = match initial_final_answer(response) {
             Ok(answer) => answer,
             Err(e) => {
-                close_public_session(&session_handle)?;
+                block_on(session_handle.close())?;
                 return Err(e);
             }
         };
         tx.send(ToolEvent::Final(answer))?;
-        close_public_session(&session_handle)?;
+        block_on(session_handle.close())?;
         tx.send(ToolEvent::Done)?;
         return Ok(());
     }
@@ -310,7 +308,7 @@ fn run_character_tool_demo(
             "before_tool_execution: count_character_occurrences args={arguments_json}; awaiting user approval"
         )))?;
         if !request_tool_confirmation(&tx, "count_character_occurrences", &arguments_json)? {
-            return cancel_tool_execution(&tx, &session_handle, "count_character_occurrences");
+            return cancel_tool_execution(&tx, session_handle, "count_character_occurrences");
         }
         tx.send(ToolEvent::Trace(
             "before_tool_execution: user approved count_character_occurrences".to_string(),
@@ -328,7 +326,7 @@ fn run_character_tool_demo(
                 call.name, call.id, call.arguments_json
             )))?;
             if !request_tool_confirmation(&tx, &call.name, &call.arguments_json)? {
-                return cancel_tool_execution(&tx, &session_handle, &call.name);
+                return cancel_tool_execution(&tx, session_handle, &call.name);
             }
             tx.send(ToolEvent::Trace(format!(
                 "before_tool_execution: user approved {} id={}",
@@ -338,7 +336,7 @@ fn run_character_tool_demo(
             tx.send(ToolEvent::Trace(format!(
                 "after_tool_execution: result={result_json}"
             )))?;
-            results.push(ToolResultDbus {
+            results.push(ToolResult {
                 id: call.id,
                 content: result_json.to_string(),
                 content_json: result_json.to_string(),
@@ -354,21 +352,14 @@ fn run_character_tool_demo(
     let loop_prompt = format!(
         "User request: {prompt}\n\nThe app has already executed count_character_occurrences. Its tool_result is:\n{result_json}\n\nThe tool is finished; do not call it again. Return action=final, tool_name=\"\", word and character from the result, and put the user-facing answer in answer."
     );
-    let final_content = if results.is_empty() {
-        let (content, _) =
-            stream_guided_response(&session_handle, &loop_prompt, fields, tools, options)?;
-        content
-    } else {
-        let (content, _) = stream_guided_tool_results(
-            &session_handle,
-            &loop_prompt,
-            results,
-            fields,
-            tools,
-            options,
-        )?;
-        content
+    let input = GuidedInput {
+        prompt: &loop_prompt,
+        fields: &fields,
+        tools: &tools,
+        tool_results: (!results.is_empty()).then_some(results.as_slice()),
+        ..Default::default()
     };
+    let (final_content, _) = stream_guided(&session_handle, input, options, |_| Ok(()))?;
     response = parse_guided_tool_loop_response(&final_content, prompt, true)?;
     tx.send(ToolEvent::Trace(format!(
         "after_llm_call: action={}, answer={:?}",
@@ -385,7 +376,7 @@ fn run_character_tool_demo(
         },
     ))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(ToolEvent::Done)?;
     Ok(())
 }
@@ -399,10 +390,8 @@ fn run_linux_diagnostics_tool_demo(
             .to_string(),
     ))?;
 
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         "language.analyze",
         "You are a local Linux PC diagnostics assistant. Choose only the app-provided read-only diagnostics tools needed for the user's question before answering. Recommend safe bugfix steps, but do not claim that you changed the machine.",
     )?;
@@ -417,12 +406,16 @@ fn run_linux_diagnostics_tool_demo(
     tx.send(ToolEvent::Trace(
         "before_llm_call: ask StreamRespondGuided for diagnostics action".to_string(),
     ))?;
-    let (content, tool_calls) = stream_guided_response(
+    let (content, tool_calls) = stream_guided(
         &session_handle,
-        &loop_prompt,
-        fields.clone(),
-        tools.clone(),
+        GuidedInput {
+            prompt: &loop_prompt,
+            fields: &fields,
+            tools: &tools,
+            ..Default::default()
+        },
         options.clone(),
+        |_| Ok(()),
     )?;
     let mut response = if content.trim().is_empty() && !tool_calls.is_empty() {
         GuidedDiagnosticsLoopResponse {
@@ -460,7 +453,7 @@ fn run_linux_diagnostics_tool_demo(
             "before_tool_execution: collect_linux_pc_diagnostics args={arguments_json}; awaiting user approval"
         )))?;
         if !request_tool_confirmation(&tx, "collect_linux_pc_diagnostics", &arguments_json)? {
-            return cancel_tool_execution(&tx, &session_handle, "collect_linux_pc_diagnostics");
+            return cancel_tool_execution(&tx, session_handle, "collect_linux_pc_diagnostics");
         }
         tx.send(ToolEvent::Trace(
             "before_tool_execution: user approved collect_linux_pc_diagnostics".to_string(),
@@ -479,7 +472,7 @@ fn run_linux_diagnostics_tool_demo(
                 call.name, call.id, call.arguments_json
             )))?;
             if !request_tool_confirmation(&tx, &call.name, &call.arguments_json)? {
-                return cancel_tool_execution(&tx, &session_handle, &call.name);
+                return cancel_tool_execution(&tx, session_handle, &call.name);
             }
             tx.send(ToolEvent::Trace(format!(
                 "before_tool_execution: user approved {} id={}",
@@ -526,7 +519,7 @@ fn run_linux_diagnostics_tool_demo(
         },
     ))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(ToolEvent::Done)?;
     Ok(())
 }
@@ -539,10 +532,8 @@ fn run_storage_cleanup_demo(
         "before_agent_loop: register the fixed-scope get_storage_usage tool".to_string(),
     ))?;
 
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         "language.analyze",
         "You are a local Linux storage advisor. Request the app-provided storage usage tool before making recommendations. Never ask the app to run a cleanup command. After receiving evidence, recommend specific safe commands for the user to review, explain what each command removes, and warn about commands that need extra care.",
     )?;
@@ -557,12 +548,16 @@ fn run_storage_cleanup_demo(
     tx.send(ToolEvent::Trace(
         "before_llm_call: ask StreamRespondGuided for storage evidence".to_string(),
     ))?;
-    let (content, tool_calls) = stream_guided_response(
+    let (content, tool_calls) = stream_guided(
         &session_handle,
-        &loop_prompt,
-        fields.clone(),
-        tools.clone(),
+        GuidedInput {
+            prompt: &loop_prompt,
+            fields: &fields,
+            tools: &tools,
+            ..Default::default()
+        },
         options.clone(),
+        |_| Ok(()),
     )?;
 
     let should_call_tool = !tool_calls.is_empty()
@@ -582,7 +577,7 @@ fn run_storage_cleanup_demo(
             "before_tool_execution: get_storage_usage args={arguments_json}; awaiting user approval"
         )))?;
         if !request_tool_confirmation(&tx, "get_storage_usage", &arguments_json)? {
-            return cancel_tool_execution(&tx, &session_handle, "get_storage_usage");
+            return cancel_tool_execution(&tx, session_handle, "get_storage_usage");
         }
         tx.send(ToolEvent::Trace(
             "before_tool_execution: user approved get_storage_usage".to_string(),
@@ -600,14 +595,14 @@ fn run_storage_cleanup_demo(
                 call.name, call.id, call.arguments_json
             )))?;
             if call.name != "get_storage_usage" {
-                close_public_session(&session_handle)?;
+                block_on(session_handle.close())?;
                 return Err(anyhow::anyhow!(
                     "unexpected storage tool call: {}",
                     call.name
                 ));
             }
             if !request_tool_confirmation(&tx, &call.name, &call.arguments_json)? {
-                return cancel_tool_execution(&tx, &session_handle, &call.name);
+                return cancel_tool_execution(&tx, session_handle, &call.name);
             }
             tx.send(ToolEvent::Trace(format!(
                 "before_tool_execution: user approved {} id={}",
@@ -646,18 +641,18 @@ fn run_storage_cleanup_demo(
             final_answer
         },
     ))?;
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(ToolEvent::Done)?;
     Ok(())
 }
 
-fn storage_usage_tool_definitions() -> anyhow::Result<Vec<ToolDefinitionDbus>> {
+fn storage_usage_tool_definitions() -> anyhow::Result<Vec<ToolDefinition>> {
     let schema = serde_json::json!({
         "type": "object",
         "properties": {},
         "additionalProperties": false
     });
-    Ok(vec![ToolDefinitionDbus {
+    Ok(vec![ToolDefinition {
         name: "get_storage_usage".to_string(),
         description: "Read mounted filesystem usage and largest readable directories with strict time and entry limits. This tool never deletes or changes files and does not use elevated privileges.".to_string(),
         schema_json: serde_json::to_string(&schema)?,
@@ -1585,7 +1580,7 @@ fn guided_tool_loop_fields() -> Vec<(String, String, String, bool)> {
     ]
 }
 
-fn count_tool_definitions() -> anyhow::Result<Vec<ToolDefinitionDbus>> {
+fn count_tool_definitions() -> anyhow::Result<Vec<ToolDefinition>> {
     let schema = serde_json::json!({
         "type": "object",
         "required": ["word", "character"],
@@ -1596,7 +1591,7 @@ fn count_tool_definitions() -> anyhow::Result<Vec<ToolDefinitionDbus>> {
         "additionalProperties": false
     });
 
-    Ok(vec![ToolDefinitionDbus {
+    Ok(vec![ToolDefinition {
         name: "count_character_occurrences".to_string(),
         description: "Count how many times one character appears in a word or short text."
             .to_string(),
@@ -1651,7 +1646,7 @@ fn guided_linux_pc_diagnostics_loop_fields() -> Vec<(String, String, String, boo
     ]
 }
 
-fn linux_pc_diagnostics_tool_definitions() -> anyhow::Result<Vec<ToolDefinitionDbus>> {
+fn linux_pc_diagnostics_tool_definitions() -> anyhow::Result<Vec<ToolDefinition>> {
     let empty_schema = serde_json::json!({
         "type": "object",
         "properties": {},
@@ -1770,7 +1765,7 @@ fn linux_pc_diagnostics_tool_definitions() -> anyhow::Result<Vec<ToolDefinitionD
     specs
         .into_iter()
         .map(|(name, description, schema)| {
-            Ok(ToolDefinitionDbus {
+            Ok(ToolDefinition {
                 name: name.to_string(),
                 description: description.to_string(),
                 schema_json: serde_json::to_string(schema)?,

@@ -1,7 +1,7 @@
 use super::super::{
-    VisionDepthMapDbus, VisionDetectionDbus, VisionEvent, VisionMaskDbus, VisionPointPromptDbus,
-    depth_image, describe_image, detect_image, format_depth, format_detections, format_masks,
-    friendly_error, normalize_depth_for_display, ocr_image, segment_image,
+    VisionDepthMap, VisionDetection, VisionEvent, VisionMask, VisionPointPromptDbus, depth_image,
+    describe_image, detect_image, format_depth, format_detections, format_masks, friendly_error,
+    normalize_depth_for_display, ocr_image, segment_image,
 };
 use super::scrollable_page;
 use base64::Engine as _;
@@ -37,10 +37,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
     let selected_image_size = Rc::new(RefCell::new(None::<(i32, i32)>));
     let selected_image_surface = Rc::new(RefCell::new(None::<cairo::ImageSurface>));
-    let detections_overlay = Rc::new(RefCell::new(Vec::<VisionDetectionDbus>::new()));
-    let masks_overlay = Rc::new(RefCell::new(Vec::<VisionMaskDbus>::new()));
+    let detections_overlay = Rc::new(RefCell::new(Vec::<VisionDetection>::new()));
+    let masks_overlay = Rc::new(RefCell::new(Vec::<VisionMask>::new()));
     let mask_surfaces = Rc::new(RefCell::new(Vec::<Option<cairo::ImageSurface>>::new()));
-    let depth_map = Rc::new(RefCell::new(None::<VisionDepthMapDbus>));
+    let depth_map = Rc::new(RefCell::new(None::<VisionDepthMap>));
     let segment_prompts = Rc::new(RefCell::new(Vec::<VisionPointPromptDbus>::new()));
     let prompt_edit_mode = Rc::new(RefCell::new(PromptEditMode::Add));
 
@@ -1044,7 +1044,7 @@ fn image_surface_from_bytes(bytes: &[u8]) -> Option<(cairo::ImageSurface, i32, i
     Some((surface, width, height))
 }
 
-fn mask_surface_from_base64(mask: &VisionMaskDbus) -> Option<cairo::ImageSurface> {
+fn mask_surface_from_base64(mask: &VisionMask) -> Option<cairo::ImageSurface> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(&mask.mask_base64)
         .ok()?;

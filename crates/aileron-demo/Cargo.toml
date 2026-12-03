@@ -9,8 +9,8 @@ name = "aileron-demo"
 path = "src/main.rs"
 
 [dependencies]
+aileron-portal = { path = "../aileron-portal" }
 tokio    = { workspace = true }
-futures-lite = "2.6"
 anyhow   = { workspace = true }
 tracing  = { workspace = true }
 tracing-subscriber = { workspace = true }

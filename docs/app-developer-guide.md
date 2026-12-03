@@ -36,6 +36,26 @@ Use cases are stable task tokens. Apps should request the narrowest token that m
 
 ## Run a request
 
+Rust apps can use the [`aileron-portal`](../crates/aileron-portal/src/lib.rs) Tokio client. For example, to stream a summary:
+
+```rust
+use aileron_portal::{Client, ModelPortal, Options, TextEvent};
+
+async fn summarize(article: &str) -> anyhow::Result<()> {
+    let client = Client::connect().await?;
+    let session = client.create_session(ModelPortal::Language, "", "language.summarize",
+                                        "Summarize the article in three bullet points.").await?;
+    let input = serde_json::json!([{"type": "input_text", "text": article}]);
+    session.respond(&input.to_string(), &[], Options::new(), |event| {
+        if let TextEvent::Token { text, .. } = event { print!("{text}"); }
+        Ok(())
+    }).await?;
+    session.close().await
+}
+```
+
+The client subscribes before sending each request and checks both request and session handles on streamed output. Drop the in-flight future to cancel. Dropping a session schedules best-effort cleanup; `close().await` waits for acknowledgement.
+
 1. Call `GetUseCaseAvailability` for each use case your app needs.
 2. Create a session with stable instructions and read `session_handle` from the returned request's `Response` signal.
 3. Optionally prewarm the session before the first visible operation to move model startup latency earlier.

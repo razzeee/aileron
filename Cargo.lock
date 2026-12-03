@@ -89,9 +89,9 @@ dependencies = [
 name = "aileron-demo"
 version = "0.1.0"
 dependencies = [
+ "aileron-portal",
  "anyhow",
  "base64 0.23.1",
- "futures-lite",
  "gio",
  "glib",
  "gtk4",
@@ -121,6 +121,18 @@ dependencies = [
  "tokio",
  "tracing",
  "varlink",
+]
+
+[[package]]
+name = "aileron-portal"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-lite",
+ "serde",
+ "tokio",
+ "uuid",
+ "zbus",
 ]
 
 [[package]]

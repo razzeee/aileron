@@ -1,9 +1,11 @@
-mod blocking_portal;
 mod frontends;
 pub(crate) mod tool_demo;
 mod tts;
 
-use blocking_portal::BlockingProxy;
+use aileron_portal::{
+    Client, GuidedInput, GuidedOutput, ModelPortal, Options as PortalOptions, Session, TextEvent,
+    ToolCall, VisionDepthMap, VisionDetection, VisionMask, string_option as string_option_value,
+};
 use gtk4::prelude::*;
 use gtk4::{Button, DropDown, Label};
 use libadwaita::prelude::*;
@@ -12,72 +14,45 @@ use libadwaita::{
     WindowTitle,
 };
 use relm4::{ComponentParts, ComponentSender, RelmApp, SimpleComponent};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tts::phrase_buffer::{PhraseBuffer, PhraseBufferConfig};
 use tts::{CancellationToken, PcmFanout, PwPlayback, WavSink, run_ordered_synthesis};
-use zbus::{Fd, OwnedFd, OwnedObjectPath, OwnedVariant, Type, Variant};
+use zbus::block_on;
+use zbus::{OwnedVariant, Variant};
 
 const APP_ID: &str = "org.aileron.Demo";
-const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
-const LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.Language1";
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
-const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
-const SPOKEN_LANGUAGE_IFACE: &str = "org.freedesktop.portal.experimental.SpokenLanguage1";
-const VISION_IFACE: &str = "org.freedesktop.portal.experimental.Vision1";
-static PORTAL_CONNECTION: OnceLock<zbus::Connection> = OnceLock::new();
+static PORTAL: OnceLock<Client> = OnceLock::new();
 static USE_BACKGROUND_EXECUTION: AtomicBool = AtomicBool::new(false);
-
-type PortalOptions = HashMap<String, OwnedVariant>;
-
-fn empty_options() -> PortalOptions {
-    HashMap::new()
-}
 
 fn text_shorthand_json(text: &str) -> String {
     serde_json::json!([{ "type": "input_text", "text": text }]).to_string()
 }
 
-fn portal_connection() -> zbus::Result<zbus::Connection> {
-    if let Some(conn) = PORTAL_CONNECTION.get() {
-        return Ok(conn.clone());
+fn portal_client() -> anyhow::Result<Client> {
+    if let Some(client) = PORTAL.get() {
+        return Ok(client.clone());
     }
-
-    let conn = open_portal_connection()?;
-    if PORTAL_CONNECTION.set(conn.clone()).is_ok() {
-        Ok(conn)
-    } else {
-        Ok(PORTAL_CONNECTION
-            .get()
-            .expect("portal connection was set")
-            .clone())
+    let client = block_on(Client::connect())?;
+    if !Path::new("/.flatpak-info").exists()
+        && let Err(error) = block_on(client.register_host_app(APP_ID))
+    {
+        tracing::debug!(%error, "Could not register Demo with the host portal");
     }
+    Ok(PORTAL.get_or_init(|| client).clone())
 }
 
-fn open_portal_connection() -> zbus::Result<zbus::Connection> {
-    let conn = zbus::block_on(zbus::Connection::session())?;
-    // Flatpak supplies its own identity. Host processes started from a terminal
-    // may lack desktop launch metadata and must register before their first call.
-    if !Path::new("/.flatpak-info").exists() {
-        let registration = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, REGISTRY_IFACE)
-            .and_then(|proxy| proxy.call::<_, ()>("Register", &(APP_ID, empty_options())));
-        if let Err(error) = registration {
-            // Desktop-launched apps can still be identified by the portal.
-            tracing::debug!(%error, "Could not register Demo with the host portal");
-        }
-    }
-    Ok(conn)
-}
-
-fn string_option_value(value: &str) -> OwnedVariant {
-    OwnedVariant::try_from(Variant::from(value.to_string()))
-        .expect("string options are valid values")
+fn create_session(
+    portal: ModelPortal,
+    use_case: &str,
+    instructions: &str,
+) -> anyhow::Result<Session> {
+    block_on(portal_client()?.create_session(portal, "", use_case, instructions))
 }
 
 fn selected_execution_mode() -> &'static str {
@@ -144,142 +119,6 @@ fn speech_options(source_language_hint: &str) -> PortalOptions {
         string_option_value(source_language_hint),
     );
     options
-}
-
-fn create_public_session(
-    proxy: &BlockingProxy<'_>,
-    use_case: &str,
-    instructions: &str,
-) -> anyhow::Result<OwnedObjectPath> {
-    let conn = portal_connection()?;
-    create_public_session_on_connection(proxy, &conn, use_case, instructions)
-}
-
-fn create_public_session_on_connection(
-    proxy: &BlockingProxy<'_>,
-    conn: &zbus::Connection,
-    use_case: &str,
-    instructions: &str,
-) -> anyhow::Result<OwnedObjectPath> {
-    let token_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let handle_token = format!("create_{token_suffix}");
-    let session_handle_token = format!("session_{token_suffix}");
-    let mut options = empty_options();
-    options.insert(
-        "session_handle_token".to_string(),
-        string_option_value(&session_handle_token),
-    );
-
-    let mut results = call_public_request(conn, &handle_token, options, |options| {
-        proxy.call("CreateSession", &("", use_case, instructions, options))
-    })?;
-    let session_handle = results
-        .remove("session_handle")
-        .ok_or_else(|| anyhow::anyhow!("CreateSession response omitted session_handle"))?;
-    let session_handle = OwnedObjectPath::try_from(session_handle)
-        .map_err(|e| anyhow::anyhow!("CreateSession returned invalid session handle: {e}"))?;
-    Ok(session_handle)
-}
-
-fn call_public_request(
-    conn: &zbus::Connection,
-    token: &str,
-    mut options: PortalOptions,
-    call: impl FnOnce(PortalOptions) -> zbus::Result<OwnedObjectPath>,
-) -> anyhow::Result<HashMap<String, OwnedVariant>> {
-    let path = portal_request_path(conn, token)?;
-    let proxy = BlockingProxy::new(conn, PORTAL_BUS, path.as_str(), REQUEST_IFACE)?;
-    let mut responses = proxy.receive_signal("Response")?;
-    options.insert("handle_token".into(), string_option_value(token));
-    let handle = call(options)?;
-    anyhow::ensure!(
-        handle.as_str() == path,
-        "unexpected portal request handle: {handle}"
-    );
-    wait_request_response_from_iter(&mut responses)
-}
-
-fn portal_request_path(conn: &zbus::Connection, token: &str) -> anyhow::Result<String> {
-    let unique = conn
-        .unique_name()
-        .ok_or_else(|| anyhow::anyhow!("portal connection has no unique bus name"))?
-        .as_str()
-        .trim_start_matches(':')
-        .replace('.', "_");
-    Ok(format!("{PORTAL_PATH}/request/{unique}/{token}"))
-}
-
-fn wait_request_response(
-    request_handle: &OwnedObjectPath,
-) -> anyhow::Result<HashMap<String, OwnedVariant>> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
-    let mut response_iter = proxy.receive_signal("Response")?;
-    wait_request_response_from_iter(&mut response_iter)
-}
-
-fn wait_request_response_from_iter<I>(
-    response_iter: &mut I,
-) -> anyhow::Result<HashMap<String, OwnedVariant>>
-where
-    I: Iterator<Item = zbus::Message>,
-{
-    let msg = response_iter
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("request closed without a Response signal"))?;
-    portal_response_results(&msg)
-}
-
-fn portal_response_results(msg: &zbus::Message) -> anyhow::Result<HashMap<String, OwnedVariant>> {
-    let (response, results): (u32, HashMap<String, OwnedVariant>) = msg.body().deserialize()?;
-
-    if response != 0 {
-        let message = results
-            .get("error")
-            .and_then(|value| String::try_from(value.clone()).ok())
-            .unwrap_or_else(|| format!("portal request failed with response {response}"));
-        anyhow::bail!(message);
-    }
-
-    Ok(results)
-}
-
-fn wait_request_success(request_handle: &OwnedObjectPath) -> anyhow::Result<()> {
-    wait_request_response(request_handle).map(|_| ())
-}
-
-fn close_public_session(session_handle: &OwnedObjectPath) -> zbus::Result<()> {
-    let conn = portal_connection()?;
-    close_public_session_on_connection(&conn, session_handle)
-}
-
-fn close_public_session_on_connection(
-    conn: &zbus::Connection,
-    session_handle: &OwnedObjectPath,
-) -> zbus::Result<()> {
-    let proxy = BlockingProxy::new(conn, PORTAL_BUS, session_handle.as_str(), SESSION_IFACE)?;
-    proxy.call("Close", &())
-}
-
-fn close_public_request(request_handle: &OwnedObjectPath) -> zbus::Result<()> {
-    let conn = portal_connection()?;
-    close_public_request_on_connection(&conn, request_handle)
-}
-
-fn close_public_request_on_connection(
-    conn: &zbus::Connection,
-    request_handle: &OwnedObjectPath,
-) -> zbus::Result<()> {
-    let proxy = BlockingProxy::new(conn, PORTAL_BUS, request_handle.as_str(), REQUEST_IFACE)?;
-    proxy.call("Close", &())
-}
-
-fn cached_session_handle(session_handle: String) -> anyhow::Result<OwnedObjectPath> {
-    OwnedObjectPath::try_from(session_handle)
-        .map_err(|e| anyhow::anyhow!("cached portal session handle is invalid: {e}"))
 }
 
 #[derive(Debug)]
@@ -635,28 +474,6 @@ struct CancelOnDrop {
     armed: bool,
 }
 
-struct PortalOperationGuard {
-    connection: zbus::Connection,
-    request: OwnedObjectPath,
-    session: OwnedObjectPath,
-    armed: bool,
-}
-
-impl PortalOperationGuard {
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for PortalOperationGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = close_public_request_on_connection(&self.connection, &self.request);
-            let _ = close_public_session_on_connection(&self.connection, &self.session);
-        }
-    }
-}
-
 impl CancelOnDrop {
     fn new(token: CancellationToken) -> Self {
         Self { token, armed: true }
@@ -676,7 +493,7 @@ impl Drop for CancelOnDrop {
 }
 
 enum ChatEvent {
-    SessionReady(String),
+    SessionReady(Arc<Session>),
     Draft(String),
     Response(GuidedChatResponse),
     Error(String),
@@ -900,27 +717,6 @@ enum SpeechEvent {
 const LIVE_SPEECH_MIN_CHUNK_BYTES: u64 = 4 * 16_000 * 4;
 const LIVE_SPEECH_POLL_MS: u64 = 500;
 
-#[derive(Debug, Clone, Serialize, Type)]
-struct ToolDefinitionDbus {
-    name: String,
-    description: String,
-    schema_json: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Type)]
-struct ToolCallDbus {
-    id: String,
-    name: String,
-    arguments_json: String,
-}
-
-#[derive(Debug, Clone, Serialize, Type)]
-struct ToolResultDbus {
-    id: String,
-    content: String,
-    content_json: String,
-}
-
 enum SpeechPhase {
     CreatingSession,
     LoadingModel,
@@ -965,17 +761,11 @@ enum VisionEvent {
     Phase(VisionPhase),
     Description(String),
     Ocr(String),
-    Detections(Vec<VisionDetectionDbus>),
-    Masks(Vec<VisionMaskDbus>),
-    Depth(VisionDepthMapDbus),
+    Detections(Vec<VisionDetection>),
+    Masks(Vec<VisionMask>),
+    Depth(VisionDepthMap),
     Error(String),
     Done,
-}
-
-#[derive(Clone, Copy)]
-enum VisionTextKind {
-    Description,
-    Ocr,
 }
 
 enum VisionPhase {
@@ -1014,44 +804,11 @@ impl VisionPhase {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Type)]
-struct VisionDetectionDbus {
-    label: String,
-    confidence: f64,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-#[derive(Debug, Clone, Serialize, Type)]
+#[derive(Debug, Clone)]
 struct VisionPointPromptDbus {
     x: f64,
     y: f64,
     positive: bool,
-}
-
-#[derive(Debug, Clone, Deserialize, Type)]
-struct VisionMaskDbus {
-    label: String,
-    confidence: f64,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-    mask_base64: String,
-    mask_width: i32,
-    mask_height: i32,
-}
-
-#[derive(Debug, Clone, Deserialize, Type)]
-struct VisionDepthMapDbus {
-    width: i32,
-    height: i32,
-    values: Vec<f64>,
-    unit: String,
-    minimum: f64,
-    maximum: f64,
 }
 
 enum EmbedEvent {
@@ -1141,9 +898,13 @@ fn concise_error(message: &str) -> String {
 
     if (message.contains("org.freedesktop.DBus.Error.UnknownInterface")
         || message.contains("org.freedesktop.DBus.Error.UnknownMethod"))
-        && let Some(interface) = [LANGUAGE_IFACE, SPOKEN_LANGUAGE_IFACE, VISION_IFACE]
-            .into_iter()
-            .find(|interface| message.contains(interface))
+        && let Some(interface) = [
+            ModelPortal::Language.interface(),
+            ModelPortal::SpokenLanguage.interface(),
+            ModelPortal::Vision.interface(),
+        ]
+        .into_iter()
+        .find(|interface| message.contains(interface))
     {
         return format!(
             "The running portal does not support this call on {interface}. Start the patched xdg-desktop-portal with Language1,SpokenLanguage1,Vision1 in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL."
@@ -1164,68 +925,14 @@ fn summarize_streaming(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session = create_session(
+        ModelPortal::Language,
         DemoMode::Summarize.use_case(),
         DemoMode::Summarize.instructions(),
     )?;
-
-    let mut loading_iter = sig_proxy.receive_signal("ModelLoading")?;
-    let loading_session_handle = session_handle.clone();
-    let tx_loading = tx.clone();
-    std::thread::spawn(move || {
-        for msg in &mut loading_iter {
-            if let Ok((_sig_request, sig_session, message)) =
-                msg.body()
-                    .deserialize::<(OwnedObjectPath, OwnedObjectPath, String)>()
-                && sig_session.as_str() == loading_session_handle.as_str()
-            {
-                let _ = tx_loading.send(DemoEvent::Status(message));
-                break;
-            }
-        }
-    });
-
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
-
     let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
-
-    let mut token_iter = sig_proxy.receive_signal("TokenReceived")?;
-    let token_session_handle = session_handle.clone();
-    let tx_tokens = tx.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::sync_channel(64);
-    let token_event_tx = stream_event_tx.clone();
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut token_iter {
-                let body = msg.body();
-                let (_sig_request, sig_session, token, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    String,
-                    bool,
-                ) = body.deserialize()?;
-                if sig_session.as_str() != token_session_handle.as_str() {
-                    continue;
-                }
-                token_event_tx.send(Ok(TokenStreamEvent::Token(token, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = token_event_tx.send(Err(error));
-        }
-    });
 
     let speech_worker = speech_output.map(|output| {
         let (phrase_tx, phrase_rx) = std::sync::mpsc::sync_channel::<String>(8);
@@ -1257,92 +964,57 @@ fn summarize_streaming(
 
     let options = generation_options(512, "", "");
     tx.send(DemoEvent::Phase(DemoPhase::RequestingStream))?;
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamResponse",
-        &(&session_handle, &input_json, Vec::<OwnedFd>::new(), options),
-    );
-    let request_handle = match stream_result {
-        Ok(handle) => handle,
-        Err(error) => {
-            let _ = close_public_session(&session_handle);
-            return Err(error.into());
-        }
-    };
-    let mut operation_guard = PortalOperationGuard {
-        connection: call_conn.clone(),
-        request: request_handle.clone(),
-        session: session_handle.clone(),
-        armed: true,
-    };
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(TokenStreamEvent::RequestDone(result)));
-    });
-
-    let mut phrase_buffer = speech_worker
-        .as_ref()
-        .map(|_| PhraseBuffer::new(PhraseBufferConfig::default()));
-    let mut terminal_seen = false;
-    let mut request_done = false;
-    loop {
-        if cancel.is_cancelled() {
-            let _ = close_public_request(&request_handle);
-            drop(speech_worker);
-            let _ = close_public_session(&session_handle);
-            anyhow::bail!("language and speech request cancelled");
-        }
-        let wait = phrase_buffer
+    let phrase_buffer = std::cell::RefCell::new(
+        speech_worker
             .as_ref()
-            .and_then(PhraseBuffer::deadline)
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or(Duration::from_millis(50))
-            .min(Duration::from_millis(50));
-        match stream_event_rx.recv_timeout(wait) {
-            Ok(event) => match event? {
-                TokenStreamEvent::Token(token, done) => {
-                    tx_tokens.send(DemoEvent::Token(token.clone()))?;
+            .map(|_| PhraseBuffer::new(PhraseBufferConfig::default())),
+    );
+    block_on(async {
+        let response = session.respond(&input_json, &[], options, |event| {
+            match event {
+                TextEvent::Loading(message) => tx.send(DemoEvent::Status(message))?,
+                TextEvent::Token { text, done } => {
+                    tx.send(DemoEvent::Token(text.clone()))?;
                     if let (Some(buffer), Some((phrase_tx, result_rx))) =
-                        (phrase_buffer.as_mut(), speech_worker.as_ref())
+                        (phrase_buffer.borrow_mut().as_mut(), &speech_worker)
                     {
-                        let phrases = if done {
-                            let now = Instant::now();
-                            let mut phrases = buffer.push(&token, now);
+                        let now = Instant::now();
+                        let mut phrases = buffer.push(&text, now);
+                        if done {
                             phrases.extend(buffer.finish(now));
-                            phrases
-                        } else {
-                            buffer.push(&token, Instant::now())
-                        };
+                        }
                         for phrase in phrases {
                             send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?;
                         }
                     }
-                    if done {
-                        terminal_seen = true;
-                    }
                 }
-                TokenStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if let (Some(buffer), Some((phrase_tx, result_rx))) =
-                    (phrase_buffer.as_mut(), speech_worker.as_ref())
-                {
-                    for phrase in buffer.flush_due(Instant::now()) {
-                        send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?;
+                TextEvent::Reasoning(_) => {}
+            }
+            Ok(())
+        });
+        tokio::pin!(response);
+        loop {
+            if cancel.is_cancelled() {
+                anyhow::bail!("language and speech request cancelled");
+            }
+            let wait = phrase_buffer
+                .borrow()
+                .as_ref()
+                .and_then(PhraseBuffer::deadline)
+                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or(Duration::from_millis(50))
+                .min(Duration::from_millis(50));
+            tokio::select! {
+                result = &mut response => { result?; break; }
+                _ = tokio::time::sleep(wait) => {
+                    if let (Some(buffer), Some((phrase_tx, result_rx))) = (phrase_buffer.borrow_mut().as_mut(), &speech_worker) {
+                        for phrase in buffer.flush_due(Instant::now()) { send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?; }
                     }
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                anyhow::bail!("token stream ended before the request completed");
-            }
         }
-        if terminal_seen && request_done {
-            break;
-        }
-    }
+        anyhow::Ok(())
+    })?;
 
     if let Some((phrase_tx, result_rx)) = speech_worker {
         drop(phrase_tx);
@@ -1350,8 +1022,7 @@ fn summarize_streaming(
             .recv()
             .map_err(|_| anyhow::anyhow!("speech worker ended without a result"))??;
     }
-    close_public_session(&session_handle)?;
-    operation_guard.disarm();
+    block_on(session.close())?;
     cancel_on_drop.disarm();
     tx.send(DemoEvent::Done)?;
     Ok(())
@@ -1384,815 +1055,42 @@ fn send_phrase(
 }
 
 fn stream_language_text(
-    session_handle: &OwnedObjectPath,
+    session_handle: &Session,
     prompt: &str,
     options: PortalOptions,
     token_tx: Option<std::sync::mpsc::Sender<DemoEvent>>,
 ) -> anyhow::Result<String> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let input_json = text_shorthand_json(prompt);
-    stream_portal_text(
-        &proxy,
-        session_handle,
-        "TokenReceived",
-        options,
-        |options| {
-            proxy.call(
-                "StreamResponse",
-                &(session_handle, &input_json, Vec::<OwnedFd>::new(), options),
-            )
-        },
-        |token, _| {
-            if let Some(tx) = &token_tx {
-                tx.send(DemoEvent::Token(token.to_string()))?;
-            }
-            Ok(())
-        },
-    )
-}
-
-fn stream_portal_text(
-    proxy: &BlockingProxy<'_>,
-    session_handle: &OwnedObjectPath,
-    signal: &'static str,
-    mut options: PortalOptions,
-    request: impl FnOnce(PortalOptions) -> zbus::Result<OwnedObjectPath>,
-    mut receive: impl FnMut(&str, &str) -> anyhow::Result<()>,
-) -> anyhow::Result<String> {
-    let conn = portal_connection()?;
-    let token_suffix = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let handle_token = format!("text_{token_suffix}");
-    let request_path = portal_request_path(&conn, &handle_token)?;
-    let request_proxy = BlockingProxy::new(&conn, PORTAL_BUS, &request_path, REQUEST_IFACE)?;
-    let mut responses = request_proxy.receive_signal("Response")?;
-    let mut text_signals = proxy.receive_signal(signal)?;
-    options.insert("handle_token".into(), string_option_value(&handle_token));
-    let handle = request(options)?;
-    anyhow::ensure!(
-        handle.as_str() == request_path,
-        "unexpected text request handle: {handle}"
-    );
-
-    enum Signal {
-        Text(Option<zbus::Message>),
-        Response(Option<zbus::Message>),
-    }
     let mut content = String::new();
-    let mut terminal = false;
-    let mut request_done = false;
-    while !terminal || !request_done {
-        let text = async { Signal::Text(text_signals.next_async().await) };
-        let response = async { Signal::Response(responses.next_async().await) };
-        let event = if terminal {
-            zbus::block_on(response)
-        } else if request_done {
-            zbus::block_on(text)
-        } else {
-            zbus::block_on(futures_lite::future::race(text, response))
-        };
-        match event {
-            Signal::Text(Some(msg)) => {
-                let (request, session, token, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    String,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if request == handle && session == *session_handle {
-                    content.push_str(&token);
-                    receive(&token, &content)?;
-                    terminal = done;
+    block_on(
+        session_handle.respond(&text_shorthand_json(prompt), &[], options, |event| {
+            if let TextEvent::Token { text, .. } = event {
+                content.push_str(&text);
+                if let Some(tx) = &token_tx {
+                    tx.send(DemoEvent::Token(text))?;
                 }
             }
-            Signal::Response(Some(msg)) => {
-                portal_response_results(&msg)?;
-                request_done = true;
-            }
-            _ => anyhow::bail!("text stream ended before the request completed"),
-        }
-    }
+            Ok(())
+        }),
+    )?;
     Ok(content)
 }
 
-enum TokenStreamEvent {
-    Token(String, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-enum GuidedStreamEvent {
-    Snapshot(String, bool),
-    ToolCalls(Vec<ToolCallDbus>, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-type SnapshotHandler<'a> = &'a mut dyn FnMut(&str) -> anyhow::Result<()>;
-
-fn stream_guided_response(
-    session_handle: &OwnedObjectPath,
-    prompt: &str,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
+fn stream_guided(
+    session: &Session,
+    input: GuidedInput<'_>,
     options: PortalOptions,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    stream_guided_call(GuidedPortalCall {
-        results: None,
-        session_handle,
-        prompt,
-        media_files: Vec::new(),
-        fields,
-        tools,
-        options,
-        snapshot_handler: None,
-    })
-}
-
-fn stream_guided_response_with_snapshots(
-    session_handle: &OwnedObjectPath,
-    prompt: &str,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
-    options: PortalOptions,
-    snapshot_tx: std::sync::mpsc::Sender<DemoEvent>,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    let mut send_snapshot = move |snapshot: &str| {
-        snapshot_tx.send(DemoEvent::Json(snapshot.to_string()))?;
-        Ok(())
-    };
-
-    stream_guided_response_with_snapshot_handler(
-        session_handle,
-        prompt,
-        fields,
-        tools,
-        options,
-        &mut send_snapshot,
-    )
-}
-
-fn stream_guided_response_with_snapshot_handler(
-    session_handle: &OwnedObjectPath,
-    prompt: &str,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
-    options: PortalOptions,
-    snapshot_handler: &mut dyn FnMut(&str) -> anyhow::Result<()>,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    stream_guided_call(GuidedPortalCall {
-        results: None,
-        session_handle,
-        prompt,
-        media_files: Vec::new(),
-        fields,
-        tools,
-        options,
-        snapshot_handler: Some(snapshot_handler),
-    })
-}
-
-fn stream_guided_tool_results(
-    session_handle: &OwnedObjectPath,
-    prompt: &str,
-    results: Vec<ToolResultDbus>,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
-    options: PortalOptions,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    stream_guided_call(GuidedPortalCall {
-        results: Some(results),
-        session_handle,
-        prompt,
-        media_files: Vec::new(),
-        fields,
-        tools,
-        options,
-        snapshot_handler: None,
-    })
-}
-
-fn stream_guided_response_with_media_and_snapshot_handler(
-    session_handle: &OwnedObjectPath,
-    prompt: &str,
-    media_files: Vec<std::fs::File>,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
-    options: PortalOptions,
-    snapshot_handler: &mut dyn FnMut(&str) -> anyhow::Result<()>,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    stream_guided_call(GuidedPortalCall {
-        results: None,
-        session_handle,
-        prompt,
-        media_files,
-        fields,
-        tools,
-        options,
-        snapshot_handler: Some(snapshot_handler),
-    })
-}
-
-struct GuidedPortalCall<'a> {
-    results: Option<Vec<ToolResultDbus>>,
-    session_handle: &'a OwnedObjectPath,
-    prompt: &'a str,
-    media_files: Vec<std::fs::File>,
-    fields: Vec<(String, String, String, bool)>,
-    tools: Vec<ToolDefinitionDbus>,
-    options: PortalOptions,
-    snapshot_handler: Option<SnapshotHandler<'a>>,
-}
-
-fn stream_guided_call(
-    request: GuidedPortalCall<'_>,
-) -> anyhow::Result<(String, Vec<ToolCallDbus>)> {
-    let GuidedPortalCall {
-        results,
-        session_handle,
-        prompt,
-        media_files,
-        fields,
-        tools,
-        options,
-        mut snapshot_handler,
-    } = request;
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let signal_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let mut signal_iter = signal_proxy.receive_all_signals()?;
-    let signal_session_handle = session_handle.clone();
-    let (event_tx, event_rx) = std::sync::mpsc::channel::<anyhow::Result<GuidedStreamEvent>>();
-    let media_fds = media_files.iter().map(Fd::from).collect::<Vec<_>>();
-    let signal_tx = event_tx.clone();
-
-    std::thread::spawn(move || {
-        for msg in &mut signal_iter {
-            let result = (|| -> anyhow::Result<Option<GuidedStreamEvent>> {
-                let header = msg.header();
-                let member = header
-                    .member()
-                    .map(|member| member.as_str())
-                    .unwrap_or_default();
-                match member {
-                    "GuidedSnapshotReceived" => {
-                        let (_sig_request, sig_session, snapshot, done): (
-                            OwnedObjectPath,
-                            OwnedObjectPath,
-                            String,
-                            bool,
-                        ) = msg.body().deserialize()?;
-                        if sig_session.as_str() != signal_session_handle.as_str() {
-                            return Ok(None);
-                        }
-                        Ok(Some(GuidedStreamEvent::Snapshot(snapshot, done)))
-                    }
-                    "GuidedToolCallsReceived" => {
-                        let (_sig_request, sig_session, tool_calls, done): (
-                            OwnedObjectPath,
-                            OwnedObjectPath,
-                            Vec<ToolCallDbus>,
-                            bool,
-                        ) = msg.body().deserialize()?;
-                        if sig_session.as_str() != signal_session_handle.as_str() {
-                            return Ok(None);
-                        }
-                        Ok(Some(GuidedStreamEvent::ToolCalls(tool_calls, done)))
-                    }
-                    _ => Ok(None),
-                }
-            })();
-            match result {
-                Ok(Some(event)) => {
-                    let done = matches!(
-                        &event,
-                        GuidedStreamEvent::Snapshot(_, true)
-                            | GuidedStreamEvent::ToolCalls(_, true)
-                    );
-                    let _ = signal_tx.send(Ok(event));
-                    if done {
-                        break;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    let _ = signal_tx.send(Err(error));
-                    break;
-                }
-            }
-        }
-    });
-
-    let request_handle: OwnedObjectPath = if let Some(results) = results {
-        proxy.call(
-            "StreamSubmitToolResultsGuided",
-            &(
-                session_handle,
-                prompt,
-                &media_fds,
-                results,
-                fields,
-                tools,
-                options,
-            ),
-        )?
-    } else {
-        proxy.call(
-            "StreamRespondGuided",
-            &(session_handle, prompt, &media_fds, fields, tools, options),
-        )?
-    };
-
-    let response_tx = event_tx.clone();
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = response_tx.send(Ok(GuidedStreamEvent::RequestDone(result)));
-    });
-
-    let mut terminal_response = None::<(String, Vec<ToolCallDbus>)>;
-    let mut request_done = false;
-    loop {
-        match event_rx.recv() {
-            Ok(event) => match event? {
-                GuidedStreamEvent::Snapshot(snapshot, done) => {
-                    if let Some(handler) = snapshot_handler.as_mut() {
-                        handler(&snapshot)?;
-                    }
-                    if done {
-                        terminal_response = Some((snapshot, Vec::new()));
-                    }
-                }
-                GuidedStreamEvent::ToolCalls(tool_calls, done) => {
-                    if done {
-                        terminal_response = Some((String::new(), tool_calls));
-                    }
-                }
-                GuidedStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("guided stream ended before a final guided signal");
-            }
-        }
-        if request_done && let Some(response) = terminal_response.take() {
-            return Ok(response);
-        }
+    snapshot: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<(String, Vec<ToolCall>)> {
+    match block_on(session.guided(input, options, snapshot))? {
+        GuidedOutput::Snapshot(text) => Ok((text, Vec::new())),
+        GuidedOutput::ToolCalls(calls) => Ok((String::new(), calls)),
     }
-}
-
-fn stream_embedding(session_handle: &OwnedObjectPath, text: &str) -> anyhow::Result<Vec<f64>> {
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-    let mut embedding_iter = sig_proxy.receive_signal("EmbeddingReceived")?;
-    let embedding_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let embedding_event_tx = stream_event_tx.clone();
-
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut embedding_iter {
-                let (_sig_request, sig_session, embedding, _embedding_pipeline_id, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    Vec<f64>,
-                    String,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != embedding_session_handle.as_str() {
-                    continue;
-                }
-                embedding_event_tx.send(Ok(EmbeddingStreamEvent::Embedding(embedding, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = embedding_event_tx.send(Err(error));
-        }
-    });
-
-    let stream_result: zbus::Result<OwnedObjectPath> =
-        proxy.call("StreamEmbed", &(session_handle, text, execution_options()));
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(EmbeddingStreamEvent::RequestDone(result)));
-    });
-
-    let mut terminal_embedding = None::<Vec<f64>>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                EmbeddingStreamEvent::Embedding(value, done) => {
-                    if done {
-                        terminal_embedding = Some(value);
-                    }
-                }
-                EmbeddingStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("embedding stream ended before the request completed");
-            }
-        }
-        if request_done && let Some(embedding) = terminal_embedding.take() {
-            return Ok(embedding);
-        }
-    }
-}
-
-enum EmbeddingStreamEvent {
-    Embedding(Vec<f64>, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-fn stream_vision_text(
-    session_handle: &OwnedObjectPath,
-    image: &[u8],
-    instructions: &str,
-    method: &str,
-    text_tx: Option<(std::sync::mpsc::Sender<VisionEvent>, VisionTextKind)>,
-) -> anyhow::Result<String> {
-    let image_file = media_file_from_bytes(image)?;
-    let image_fd = Fd::from(&image_file);
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let mut text_iter = sig_proxy.receive_signal("VisionTextReceived")?;
-    let text_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let text_event_tx = stream_event_tx.clone();
-
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut text_iter {
-                let (_sig_request, sig_session, text, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    String,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != text_session_handle.as_str() {
-                    continue;
-                }
-                text_event_tx.send(Ok(VisionTextStreamEvent::Text(text, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = text_event_tx.send(Err(error));
-        }
-    });
-
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        method,
-        &(session_handle, image_fd, instructions, execution_options()),
-    );
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(VisionTextStreamEvent::RequestDone(result)));
-    });
-
-    let mut content = String::new();
-    let mut terminal_content = None::<String>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                VisionTextStreamEvent::Text(text, done) => {
-                    content.push_str(&text);
-                    if let Some((tx, kind)) = &text_tx {
-                        let event = match kind {
-                            VisionTextKind::Description => {
-                                VisionEvent::Description(content.clone())
-                            }
-                            VisionTextKind::Ocr => VisionEvent::Ocr(content.clone()),
-                        };
-                        tx.send(event)?;
-                    }
-                    if done {
-                        terminal_content = Some(content.clone());
-                    }
-                }
-                VisionTextStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("vision text stream ended before the request completed");
-            }
-        }
-        if request_done && let Some(content) = terminal_content.take() {
-            return Ok(content);
-        }
-    }
-}
-
-enum VisionTextStreamEvent {
-    Text(String, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-fn stream_vision_detections(
-    session_handle: &OwnedObjectPath,
-    image: &[u8],
-    instructions: &str,
-) -> anyhow::Result<Vec<VisionDetectionDbus>> {
-    let image_file = media_file_from_bytes(image)?;
-    let image_fd = Fd::from(&image_file);
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let mut detection_iter = sig_proxy.receive_signal("VisionDetectionsReceived")?;
-    let detection_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let detection_event_tx = stream_event_tx.clone();
-
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut detection_iter {
-                let (_sig_request, sig_session, detections, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    Vec<VisionDetectionDbus>,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != detection_session_handle.as_str() {
-                    continue;
-                }
-                detection_event_tx
-                    .send(Ok(VisionDetectStreamEvent::Detections(detections, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = detection_event_tx.send(Err(error));
-        }
-    });
-
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamDetect",
-        &(session_handle, image_fd, instructions, execution_options()),
-    );
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(VisionDetectStreamEvent::RequestDone(result)));
-    });
-
-    let mut terminal_detections = None::<Vec<VisionDetectionDbus>>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                VisionDetectStreamEvent::Detections(value, done) => {
-                    if done {
-                        terminal_detections = Some(value);
-                    }
-                }
-                VisionDetectStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("vision detect stream ended before the request completed");
-            }
-        }
-        if request_done && let Some(detections) = terminal_detections.take() {
-            return Ok(detections);
-        }
-    }
-}
-
-enum VisionDetectStreamEvent {
-    Detections(Vec<VisionDetectionDbus>, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-fn stream_vision_masks(
-    session_handle: &OwnedObjectPath,
-    image: &[u8],
-    instructions: &str,
-    points: Vec<VisionPointPromptDbus>,
-) -> anyhow::Result<Vec<VisionMaskDbus>> {
-    let image_file = media_file_from_bytes(image)?;
-    let image_fd = Fd::from(&image_file);
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let mut mask_iter = sig_proxy.receive_signal("VisionMasksReceived")?;
-    let mask_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let mask_event_tx = stream_event_tx.clone();
-
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut mask_iter {
-                let (_sig_request, sig_session, masks, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    Vec<VisionMaskDbus>,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != mask_session_handle.as_str() {
-                    continue;
-                }
-                mask_event_tx.send(Ok(VisionMaskStreamEvent::Masks(masks, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = mask_event_tx.send(Err(error));
-        }
-    });
-
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamSegment",
-        &(
-            session_handle,
-            image_fd,
-            instructions,
-            segment_options(points),
-        ),
-    );
-    let request_handle = stream_result?;
-    let response_request_handle = request_handle.clone();
-    std::thread::spawn(move || {
-        let result = wait_request_success(&response_request_handle);
-        let _ = stream_event_tx.send(Ok(VisionMaskStreamEvent::RequestDone(result)));
-    });
-
-    let mut terminal_masks = None::<Vec<VisionMaskDbus>>;
-    let mut request_done = false;
-    loop {
-        match stream_event_rx.recv() {
-            Ok(event) => match event? {
-                VisionMaskStreamEvent::Masks(value, done) => {
-                    if done {
-                        terminal_masks = Some(value);
-                    }
-                }
-                VisionMaskStreamEvent::RequestDone(result) => {
-                    result?;
-                    request_done = true;
-                }
-            },
-            Err(std::sync::mpsc::RecvError) => {
-                anyhow::bail!("vision mask stream ended before the request completed");
-            }
-        }
-        if request_done && let Some(masks) = terminal_masks.take() {
-            return Ok(masks);
-        }
-    }
-}
-
-enum VisionMaskStreamEvent {
-    Masks(Vec<VisionMaskDbus>, bool),
-    RequestDone(anyhow::Result<()>),
-}
-
-fn stream_vision_depth(
-    session_handle: &OwnedObjectPath,
-    image: &[u8],
-    instructions: &str,
-) -> anyhow::Result<VisionDepthMapDbus> {
-    let image_file = media_file_from_bytes(image)?;
-    let image_fd = Fd::from(&image_file);
-    let call_conn = portal_connection()?;
-    let signal_conn = call_conn.clone();
-    let proxy = BlockingProxy::new(&call_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let sig_proxy = BlockingProxy::new(&signal_conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-    let mut depth_iter = sig_proxy.receive_signal("VisionDepthReceived")?;
-    let token_suffix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let handle_token = format!("depth_{token_suffix}");
-    let request_path = portal_request_path(&call_conn, &handle_token)?;
-    let request_proxy =
-        BlockingProxy::new(&call_conn, PORTAL_BUS, request_path.as_str(), REQUEST_IFACE)?;
-    let mut response_iter = request_proxy.receive_signal("Response")?;
-    let depth_session_handle = session_handle.clone();
-    let (stream_event_tx, stream_event_rx) = std::sync::mpsc::channel();
-    let depth_event_tx = stream_event_tx.clone();
-
-    std::thread::spawn(move || {
-        let result = (|| -> anyhow::Result<()> {
-            for msg in &mut depth_iter {
-                let (_sig_request, sig_session, depth, done): (
-                    OwnedObjectPath,
-                    OwnedObjectPath,
-                    VisionDepthMapDbus,
-                    bool,
-                ) = msg.body().deserialize()?;
-                if sig_session.as_str() != depth_session_handle.as_str() {
-                    continue;
-                }
-                depth_event_tx.send(Ok(VisionDepthStreamEvent::Depth(depth, done)))?;
-                if done {
-                    break;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = depth_event_tx.send(Err(error));
-        }
-    });
-
-    let mut options = execution_options();
-    options.insert(
-        "handle_token".to_string(),
-        string_option_value(&handle_token),
-    );
-    let stream_result: zbus::Result<OwnedObjectPath> = proxy.call(
-        "StreamDepth",
-        &(session_handle, image_fd, instructions, options),
-    );
-    let request_handle = stream_result?;
-    if request_handle.as_str() != request_path {
-        anyhow::bail!(
-            "StreamDepth returned unexpected request handle: {}",
-            request_handle.as_str()
-        );
-    }
-    std::thread::spawn(move || {
-        let result = wait_request_response_from_iter(&mut response_iter).map(|_| ());
-        let _ = stream_event_tx.send(Ok(VisionDepthStreamEvent::RequestDone(result)));
-    });
-
-    let mut request_done = false;
-    loop {
-        let event = if request_done {
-            stream_event_rx
-                .recv_timeout(std::time::Duration::from_secs(10))
-                .map_err(|error| match error {
-                    std::sync::mpsc::RecvTimeoutError::Timeout => {
-                        anyhow::anyhow!("vision depth request completed without a depth signal")
-                    }
-                    std::sync::mpsc::RecvTimeoutError::Disconnected => {
-                        anyhow::anyhow!("vision depth stream ended before the request completed")
-                    }
-                })?
-        } else {
-            stream_event_rx.recv().map_err(|_| {
-                anyhow::anyhow!("vision depth stream ended before the request completed")
-            })?
-        };
-        match event? {
-            VisionDepthStreamEvent::Depth(value, done) => {
-                if done {
-                    return Ok(value);
-                }
-            }
-            VisionDepthStreamEvent::RequestDone(result) => {
-                result?;
-                request_done = true;
-            }
-        }
-    }
-}
-
-enum VisionDepthStreamEvent {
-    Depth(VisionDepthMapDbus, bool),
-    RequestDone(anyhow::Result<()>),
 }
 
 fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         DemoMode::Extract.use_case(),
         DemoMode::Extract.instructions(),
     )?;
@@ -2222,32 +1120,30 @@ fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow:
 
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
     tx.send(DemoEvent::Phase(DemoPhase::RequestingGuided))?;
-    let (content, _) = stream_guided_response_with_snapshots(
-        &session_handle,
-        &prompt,
-        fields,
-        Vec::<ToolDefinitionDbus>::new(),
-        options,
-        tx.clone(),
-    )?;
+    let input = GuidedInput {
+        prompt: &prompt,
+        fields: &fields,
+        ..Default::default()
+    };
+    let (content, _) = stream_guided(&session_handle, input, options, |snapshot| {
+        tx.send(DemoEvent::Json(snapshot.to_owned()))?;
+        Ok(())
+    })?;
     let pretty = serde_json::from_str::<serde_json::Value>(&content)
         .ok()
         .and_then(|value| serde_json::to_string_pretty(&value).ok())
         .unwrap_or(content);
     tx.send(DemoEvent::Json(pretty))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(DemoEvent::Done)?;
     Ok(())
 }
 
 fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         DemoMode::Classify.use_case(),
         DemoMode::Classify.instructions(),
     )?;
@@ -2261,23 +1157,13 @@ fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::
             "urgency": {"type":"score", "instructions":"How quickly does the reader need to act?",
                 "criteria":["No action needed", "Can wait", "Act now"]}
         });
-        let token = format!(
-            "classify_{}",
-            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
-        );
         tx.send(DemoEvent::Phase(DemoPhase::RequestingResponse))?;
-        let answers = call_public_request(&conn, &token, execution_options(), |options| {
-            proxy.call(
-                "StreamClassify",
-                &(&session_handle, text, questions.to_string(), options),
-            )
-        })?
-        .remove("answers_json")
-        .ok_or_else(|| anyhow::anyhow!("classification returned no answers"))?;
-        let answers: serde_json::Value = serde_json::from_str(&String::try_from(answers)?)?;
+        let answers =
+            block_on(session_handle.classify(text, &questions.to_string(), execution_options()))?;
+        let answers: serde_json::Value = serde_json::from_str(&answers)?;
         Ok(serde_json::to_string_pretty(&answers)?)
     })();
-    let closed = close_public_session(&session_handle);
+    let closed = block_on(session_handle.close());
     tx.send(DemoEvent::Json(result?))?;
     closed?;
     tx.send(DemoEvent::Done)?;
@@ -2289,11 +1175,9 @@ fn respond_text_task(
     text: &str,
     tx: std::sync::mpsc::Sender<DemoEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
-    let session_handle = create_public_session(&proxy, mode.use_case(), mode.instructions())?;
+    let session_handle =
+        create_session(ModelPortal::Language, mode.use_case(), mode.instructions())?;
 
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
     tx.send(DemoEvent::Phase(DemoPhase::RequestingResponse))?;
@@ -2309,7 +1193,7 @@ fn respond_text_task(
     )?;
     tx.send(DemoEvent::Text(content))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(DemoEvent::Done)?;
     Ok(())
 }
@@ -2321,29 +1205,28 @@ fn is_session_not_found_message(message: &str) -> bool {
 }
 
 fn guided_chat_turn(
-    existing_session: Option<String>,
+    existing_session: Option<Arc<Session>>,
     memory: &[String],
     messages: Vec<ChatMessage>,
     image: Option<Vec<u8>>,
     tx: std::sync::mpsc::Sender<ChatEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
     let used_existing_session = existing_session.is_some();
 
-    let create_session = || -> anyhow::Result<OwnedObjectPath> {
-        let handle = create_public_session(
-            &proxy,
+    let create_chat_session = || -> anyhow::Result<Arc<Session>> {
+        let handle = create_session(
+            ModelPortal::Language,
             "language.extract",
             "You answer chat turns and extract only durable user memory as guided JSON.",
         )?;
-        tx.send(ChatEvent::SessionReady(handle.to_string()))?;
+        let handle = Arc::new(handle);
+        tx.send(ChatEvent::SessionReady(handle.clone()))?;
         Ok(handle)
     };
 
     let mut session_handle = match existing_session {
-        Some(id) => cached_session_handle(id)?,
-        None => create_session()?,
+        Some(session) => session,
+        None => create_chat_session()?,
     };
 
     let fields = vec![
@@ -2366,7 +1249,6 @@ fn guided_chat_turn(
             true,
         ),
     ];
-    let options = generation_options(512, "", "");
     let text_prompt = guided_chat_prompt(memory, &messages);
     let image_bytes = image;
     let image_mime_type = image_bytes
@@ -2382,43 +1264,32 @@ fn guided_chat_turn(
     } else {
         text_prompt
     };
-    let media_files = chat_media_files(image_bytes.as_deref())?;
-    let mut send_draft = |snapshot: &str| {
-        if let Some(answer) = guided_chat_answer_draft(snapshot) {
-            tx.send(ChatEvent::Draft(answer))?;
-        }
-        Ok(())
-    };
-    let response_result = stream_guided_response_with_media_and_snapshot_handler(
-        &session_handle,
-        &prompt,
-        media_files,
-        fields.clone(),
-        Vec::<ToolDefinitionDbus>::new(),
-        options,
-        &mut send_draft,
-    );
-    let (content, _) = match response_result {
-        Ok(response) => response,
-        Err(e) if used_existing_session && is_session_not_found_message(&e.to_string()) => {
-            session_handle = create_session()?;
-            match stream_guided_response_with_media_and_snapshot_handler(
-                &session_handle,
-                &prompt,
-                chat_media_files(image_bytes.as_deref())?,
-                fields,
-                Vec::<ToolDefinitionDbus>::new(),
-                generation_options(512, "", ""),
-                &mut send_draft,
-            ) {
-                Ok(response) => response,
-                Err(e) => {
-                    let _ = close_public_session(&session_handle);
-                    return Err(e);
+    let send_turn = |session: &Session| {
+        let media = chat_media_files(image_bytes.as_deref())?;
+        let input = GuidedInput {
+            prompt: &prompt,
+            media: &media,
+            fields: &fields,
+            ..Default::default()
+        };
+        stream_guided(
+            session,
+            input,
+            generation_options(512, "", ""),
+            |snapshot| {
+                if let Some(answer) = guided_chat_answer_draft(snapshot) {
+                    tx.send(ChatEvent::Draft(answer))?;
                 }
-            }
+                Ok(())
+            },
+        )
+    };
+    let (content, _) = match send_turn(&session_handle) {
+        Err(e) if used_existing_session && is_session_not_found_message(&e.to_string()) => {
+            session_handle = create_chat_session()?;
+            send_turn(&session_handle)?
         }
-        Err(e) => return Err(e),
+        result => result?,
     };
     let response: GuidedChatResponse = serde_json::from_str(&content)?;
     tx.send(ChatEvent::Response(response))?;
@@ -2442,11 +1313,6 @@ fn image_mime_type(bytes: &[u8]) -> &'static str {
     } else {
         "image/png"
     }
-}
-
-fn end_guided_chat_session(session_id: &str) -> anyhow::Result<()> {
-    close_public_session(&cached_session_handle(session_id.to_string())?)?;
-    Ok(())
 }
 
 fn guided_chat_prompt(memory: &[String], messages: &[ChatMessage]) -> String {
@@ -2561,18 +1427,14 @@ fn process_speech_recording(
         )
     };
 
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SPOKEN_LANGUAGE_IFACE)?;
     tx.send(SpeechEvent::Phase(SpeechPhase::CreatingSession))?;
-    let session = create_public_session(&proxy, speech_use_case, instructions)?;
+    let session = create_session(ModelPortal::SpokenLanguage, speech_use_case, instructions)?;
     let mut text_session = None;
     let result: anyhow::Result<()> = (|| {
         if let Some(target) = target_language.filter(|_| !native_english) {
-            let language_proxy =
-                BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
             text_session = Some((
-                create_public_session(
-                    &language_proxy,
+                create_session(
+                    ModelPortal::Language,
                     "language.translate",
                     "Translate the supplied transcript. Preserve its meaning, names, numbers, and tone. Return only the translation.",
                 )
@@ -2583,20 +1445,20 @@ fn process_speech_recording(
 
         let process_audio = |audio: &[u8], mode: SpeechTranscriptMode| -> anyhow::Result<()> {
             let audio_file = media_file_from_bytes(audio)?;
-            let audio_fd = Fd::from(&audio_file);
-            let transcript = stream_portal_text(
-                &proxy,
-                &session,
-                "TranscriptionReceived",
+            let mut transcript = String::new();
+            block_on(session.transcribe(
+                &audio_file,
                 speech_options(source_language_hint),
-                |options| proxy.call("StreamTranscribe", &(&session, audio_fd, options)),
-                |token, transcript| {
-                    if text_session.is_none() {
-                        mode.send(&tx, token, transcript)?;
+                |event| {
+                    if let TextEvent::Token { text, .. } = event {
+                        transcript.push_str(&text);
+                        if text_session.is_none() {
+                            mode.send(&tx, &text, &transcript)?;
+                        }
                     }
                     Ok(())
                 },
-            )?;
+            ))?;
             if let Some((language_session, target)) = &text_session
                 && !transcript.trim().is_empty()
             {
@@ -2653,9 +1515,9 @@ fn process_speech_recording(
         process_audio(&audio, SpeechTranscriptMode::Replace)
     })();
 
-    let _ = close_public_session(&session);
+    let _ = block_on(session.close());
     if let Some((session, _)) = text_session {
-        let _ = close_public_session(&session);
+        let _ = block_on(session.close());
     }
     result?;
     tx.send(SpeechEvent::Done)?;
@@ -2696,28 +1558,29 @@ fn describe_image(
     instructions: &str,
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Vision,
         "vision.describe",
         "Describe the provided image clearly and concisely.",
     )?;
 
     tx.send(VisionEvent::Phase(VisionPhase::LoadingModel))?;
     tx.send(VisionEvent::Phase(VisionPhase::Describing))?;
-    let description = stream_vision_text(
-        &session_handle,
-        image,
-        instructions,
-        "StreamDescribe",
-        Some((tx.clone(), VisionTextKind::Description)),
+    let image = media_file_from_bytes(image)?;
+    let mut description = String::new();
+    block_on(
+        session_handle.describe(&image, instructions, execution_options(), |event| {
+            if let TextEvent::Token { text: chunk, .. } = event {
+                description.push_str(&chunk);
+                tx.send(VisionEvent::Description(description.clone()))?;
+            }
+            Ok(())
+        }),
     )?;
     tx.send(VisionEvent::Description(description))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(VisionEvent::Done)?;
     Ok(())
 }
@@ -2727,28 +1590,29 @@ fn ocr_image(
     instructions: &str,
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Vision,
         "vision.ocr",
         "Extract all text visible in the provided image exactly as written.",
     )?;
 
     tx.send(VisionEvent::Phase(VisionPhase::LoadingModel))?;
     tx.send(VisionEvent::Phase(VisionPhase::Ocr))?;
-    let text = stream_vision_text(
-        &session_handle,
-        image,
-        instructions,
-        "StreamOcr",
-        Some((tx.clone(), VisionTextKind::Ocr)),
+    let image = media_file_from_bytes(image)?;
+    let mut text = String::new();
+    block_on(
+        session_handle.ocr(&image, instructions, execution_options(), |event| {
+            if let TextEvent::Token { text: chunk, .. } = event {
+                text.push_str(&chunk);
+                tx.send(VisionEvent::Ocr(text.clone()))?;
+            }
+            Ok(())
+        }),
     )?;
     tx.send(VisionEvent::Ocr(text))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(VisionEvent::Done)?;
     Ok(())
 }
@@ -2758,22 +1622,23 @@ fn detect_image(
     instructions: &str,
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Vision,
         "vision.detect",
         "Identify visible objects and return normalized rectangular boxes.",
     )?;
 
     tx.send(VisionEvent::Phase(VisionPhase::LoadingModel))?;
     tx.send(VisionEvent::Phase(VisionPhase::Detecting))?;
-    let detections = stream_vision_detections(&session_handle, image, instructions)?;
+    let detections = block_on(session_handle.detect(
+        &media_file_from_bytes(image)?,
+        instructions,
+        execution_options(),
+    ))?;
     tx.send(VisionEvent::Detections(detections))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(VisionEvent::Done)?;
     Ok(())
 }
@@ -2784,22 +1649,23 @@ fn segment_image(
     points: Vec<VisionPointPromptDbus>,
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Vision,
         "vision.segment",
         "Return instance masks for selected image regions.",
     )?;
 
     tx.send(VisionEvent::Phase(VisionPhase::LoadingModel))?;
     tx.send(VisionEvent::Phase(VisionPhase::Segmenting))?;
-    let masks = stream_vision_masks(&session_handle, image, instructions, points)?;
+    let masks = block_on(session_handle.segment(
+        &media_file_from_bytes(image)?,
+        instructions,
+        segment_options(points),
+    ))?;
     tx.send(VisionEvent::Masks(masks))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(VisionEvent::Done)?;
     Ok(())
 }
@@ -2809,48 +1675,46 @@ fn depth_image(
     instructions: &str,
     tx: std::sync::mpsc::Sender<VisionEvent>,
 ) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, VISION_IFACE)?;
-
     tx.send(VisionEvent::Phase(VisionPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Vision,
         "vision.depth",
         "Estimate a dense distance map in meters for the provided image.",
     )?;
 
     tx.send(VisionEvent::Phase(VisionPhase::LoadingModel))?;
     tx.send(VisionEvent::Phase(VisionPhase::Depth))?;
-    let depth = stream_vision_depth(&session_handle, image, instructions)?;
+    let depth = block_on(session_handle.depth(
+        &media_file_from_bytes(image)?,
+        instructions,
+        execution_options(),
+    ))?;
     tx.send(VisionEvent::Depth(depth))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(VisionEvent::Done)?;
     Ok(())
 }
 
 fn embed_text(text: &str, tx: std::sync::mpsc::Sender<EmbedEvent>) -> anyhow::Result<()> {
-    let conn = portal_connection()?;
-    let proxy = BlockingProxy::new(&conn, PORTAL_BUS, PORTAL_PATH, LANGUAGE_IFACE)?;
-
     tx.send(EmbedEvent::Phase(EmbedPhase::CreatingSession))?;
-    let session_handle = create_public_session(
-        &proxy,
+    let session_handle = create_session(
+        ModelPortal::Language,
         "language.embed",
         "Compute an embedding vector for the provided text.",
     )?;
 
     tx.send(EmbedEvent::Phase(EmbedPhase::LoadingModel))?;
     tx.send(EmbedEvent::Phase(EmbedPhase::Embedding))?;
-    let embedding = stream_embedding(&session_handle, text)?;
+    let embedding = block_on(session_handle.embed(text, execution_options()))?;
     tx.send(EmbedEvent::Embedding(embedding))?;
 
-    close_public_session(&session_handle)?;
+    block_on(session_handle.close())?;
     tx.send(EmbedEvent::Done)?;
     Ok(())
 }
 
-fn format_detections(detections: &[VisionDetectionDbus]) -> String {
+fn format_detections(detections: &[VisionDetection]) -> String {
     if detections.is_empty() {
         return "No objects returned.".to_string();
     }
@@ -2874,7 +1738,7 @@ fn format_detections(detections: &[VisionDetectionDbus]) -> String {
         .join("\n")
 }
 
-fn format_masks(masks: &[VisionMaskDbus]) -> String {
+fn format_masks(masks: &[VisionMask]) -> String {
     if masks.is_empty() {
         return "No masks returned.".to_string();
     }
@@ -2901,7 +1765,7 @@ fn format_masks(masks: &[VisionMaskDbus]) -> String {
         .join("\n")
 }
 
-fn format_depth(depth: &VisionDepthMapDbus) -> String {
+fn format_depth(depth: &VisionDepthMap) -> String {
     let preview = depth
         .values
         .iter()
@@ -2987,7 +1851,7 @@ fn media_file_from_bytes(bytes: &[u8]) -> anyhow::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DemoMode, VisionDepthMapDbus, concise_error, format_depth, guided_chat_answer_draft,
+        DemoMode, VisionDepthMap, concise_error, format_depth, guided_chat_answer_draft,
         is_session_not_found_message, normalize_depth_for_display,
     };
     use hegel::TestCase;
@@ -3008,7 +1872,7 @@ mod tests {
         assert_eq!(normalize_depth_for_display(10.0, 2.0, 10.0), 1.0);
         assert_eq!(normalize_depth_for_display(4.0, 4.0, 4.0), 0.0);
 
-        let text = format_depth(&VisionDepthMapDbus {
+        let text = format_depth(&VisionDepthMap {
             width: 2,
             height: 1,
             values: vec![2.0, 10.0],

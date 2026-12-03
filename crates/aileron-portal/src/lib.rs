@@ -1,0 +1,444 @@
+//! Tokio client for the experimental Language1, SpokenLanguage1 and Vision1 desktop portals.
+//! Dropping an in-flight call cancels its request. Sessions close on drop; use
+//! [`Session::close`] to wait for the portal to acknowledge closure.
+mod request;
+#[cfg(test)]
+mod tests;
+mod types;
+
+use anyhow::{Context, Result};
+use request::{Handle, Request, object_path, token};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, fs::File, time::Duration};
+pub use types::*;
+use zbus::{
+    Connection, DynamicType, Fd, Message, OwnedObjectPath, OwnedVariant, Proxy, Type, Variant,
+};
+
+const BUS: &str = "org.freedesktop.portal.Desktop";
+const PATH: &str = "/org/freedesktop/portal/desktop";
+const REQUEST: &str = "org.freedesktop.portal.Request";
+const SESSION: &str = "org.freedesktop.portal.Session";
+
+pub type Options = HashMap<String, OwnedVariant>;
+pub type Field = (String, String, String, bool);
+
+pub fn string_option(value: &str) -> OwnedVariant {
+    OwnedVariant::try_from(Variant::from(value)).expect("strings are valid option values")
+}
+
+#[derive(Clone, Copy)]
+pub enum ModelPortal {
+    Language,
+    SpokenLanguage,
+    Vision,
+}
+
+impl ModelPortal {
+    pub fn interface(self) -> &'static str {
+        match self {
+            Self::Language => "org.freedesktop.portal.experimental.Language1",
+            Self::SpokenLanguage => "org.freedesktop.portal.experimental.SpokenLanguage1",
+            Self::Vision => "org.freedesktop.portal.experimental.Vision1",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Client(Connection);
+
+impl Client {
+    pub async fn connect() -> Result<Self> {
+        Ok(Self(Connection::session().await?))
+    }
+
+    /// Register the application identity when running outside a sandbox.
+    pub async fn register_host_app(&self, app_id: &str) -> Result<()> {
+        self.0
+            .call_method(
+                Some(BUS),
+                PATH,
+                Some("org.freedesktop.host.portal.Registry"),
+                "Register",
+                &(app_id, Options::new()),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn version(&self, portal: ModelPortal) -> Result<u32> {
+        let proxy = Proxy::new(&self.0, BUS, PATH, portal.interface()).await?;
+        Ok(proxy.get_property("version").await?)
+    }
+
+    pub async fn create_session(
+        &self,
+        portal: ModelPortal,
+        parent_window: &str,
+        use_case: &str,
+        instructions: &str,
+    ) -> Result<Session> {
+        let token = token();
+        let options = Options::from([("session_handle_token".into(), string_option(&token))]);
+        // The portal may have exported the session even if the caller drops the
+        // future before consuming its Response.
+        let mut handle = Handle::new(&self.0, object_path(&self.0, "session", &token)?, SESSION);
+        let request = Request::start(
+            &self.0,
+            portal.interface(),
+            "CreateSession",
+            options,
+            |options| (parent_window, use_case, instructions, options),
+        )
+        .await?;
+        let mut result = request.response().await?;
+        handle.path = result
+            .remove("session_handle")
+            .context("CreateSession response omitted session_handle")?
+            .try_into()?;
+        Ok(Session {
+            client: self.clone(),
+            portal,
+            handle,
+        })
+    }
+}
+
+pub struct Session {
+    client: Client,
+    portal: ModelPortal,
+    handle: Handle,
+}
+
+pub enum TextEvent {
+    Loading(String),
+    Reasoning(String),
+    Token { text: String, done: bool },
+}
+
+#[derive(Default)]
+pub struct GuidedInput<'a> {
+    pub prompt: &'a str,
+    pub media: &'a [File],
+    pub fields: &'a [Field],
+    pub tools: &'a [ToolDefinition],
+    pub tool_results: Option<&'a [ToolResult]>,
+}
+
+pub enum GuidedOutput {
+    Snapshot(String),
+    ToolCalls(Vec<ToolCall>),
+}
+
+pub struct ReasoningCapabilities {
+    pub thinking_modes: Vec<String>,
+    pub reasoning_efforts: Vec<String>,
+    pub reasoning_output: bool,
+}
+
+impl Session {
+    pub async fn close(self) -> Result<()> {
+        self.handle.close().await
+    }
+
+    async fn request<B: Serialize + DynamicType>(
+        &self,
+        method: &str,
+        options: Options,
+        body: impl FnOnce(Options) -> B,
+    ) -> Result<Request> {
+        Request::start(
+            &self.client.0,
+            self.portal.interface(),
+            method,
+            options,
+            body,
+        )
+        .await
+    }
+
+    pub async fn reasoning_capabilities(&self) -> Result<ReasoningCapabilities> {
+        let mut result = self
+            .request("GetReasoningCapabilities", Options::new(), |o| {
+                (&self.handle.path, o)
+            })
+            .await?
+            .response()
+            .await?;
+        Ok(ReasoningCapabilities {
+            thinking_modes: result
+                .remove("thinking_modes")
+                .context("missing thinking modes")?
+                .try_into()?,
+            reasoning_efforts: result
+                .remove("reasoning_efforts")
+                .context("missing effort levels")?
+                .try_into()?,
+            reasoning_output: result
+                .remove("reasoning_output")
+                .context("missing reasoning output capability")?
+                .try_into()?,
+        })
+    }
+
+    pub async fn classify(
+        &self,
+        text: &str,
+        questions_json: &str,
+        options: Options,
+    ) -> Result<String> {
+        let mut result = self
+            .request("StreamClassify", options, |o| {
+                (&self.handle.path, text, questions_json, o)
+            })
+            .await?
+            .response()
+            .await?;
+        Ok(result
+            .remove("answers_json")
+            .context("classification returned no answers")?
+            .try_into()?)
+    }
+
+    pub async fn respond(
+        &self,
+        input_json: &str,
+        media: &[File],
+        options: Options,
+        receive: impl FnMut(TextEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let files = media.iter().map(Fd::from).collect::<Vec<_>>();
+        let request = self
+            .request("StreamResponse", options, |o| {
+                (&self.handle.path, input_json, files, o)
+            })
+            .await?;
+        self.text(request, "TokenReceived", receive).await
+    }
+
+    pub async fn transcribe(
+        &self,
+        audio: &File,
+        options: Options,
+        receive: impl FnMut(TextEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let request = self
+            .request("StreamTranscribe", options, |o| {
+                (&self.handle.path, Fd::from(audio), o)
+            })
+            .await?;
+        self.text(request, "TranscriptionReceived", receive).await
+    }
+
+    async fn text(
+        &self,
+        request: Request,
+        signal: &str,
+        mut receive: impl FnMut(TextEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let (_, values) = request
+            .stream(None, |member, msg, request| {
+                if member == signal {
+                    if let Some((text, done)) = self.chunk::<String>(msg, request)? {
+                        receive(TextEvent::Token { text, done })?;
+                        return Ok(done.then_some(()));
+                    }
+                } else if matches!(member, "ModelLoading" | "ReasoningReceived") {
+                    let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =
+                        msg.body().deserialize()?;
+                    if id == *request && session == self.handle.path {
+                        receive(if member == "ModelLoading" {
+                            TextEvent::Loading(text)
+                        } else {
+                            TextEvent::Reasoning(text)
+                        })?;
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        Ok(values)
+    }
+
+    fn chunk<T: for<'de> Deserialize<'de> + Type>(
+        &self,
+        msg: &Message,
+        request: &OwnedObjectPath,
+    ) -> Result<Option<(T, bool)>> {
+        let (id, session, value, done): (OwnedObjectPath, OwnedObjectPath, T, bool) =
+            msg.body().deserialize()?;
+        Ok((id == *request && session == self.handle.path).then_some((value, done)))
+    }
+
+    pub async fn guided(
+        &self,
+        input: GuidedInput<'_>,
+        options: Options,
+        mut snapshot: impl FnMut(&str) -> Result<()>,
+    ) -> Result<GuidedOutput> {
+        let files = input.media.iter().map(Fd::from).collect::<Vec<_>>();
+        let path = &self.handle.path;
+        let request = if let Some(results) = input.tool_results {
+            self.request("StreamSubmitToolResultsGuided", options, |o| {
+                (
+                    path,
+                    input.prompt,
+                    files,
+                    results,
+                    input.fields,
+                    input.tools,
+                    o,
+                )
+            })
+            .await?
+        } else {
+            self.request("StreamRespondGuided", options, |o| {
+                (path, input.prompt, files, input.fields, input.tools, o)
+            })
+            .await?
+        };
+        let (output, _) = request
+            .stream(None, |member, msg, id| {
+                match member {
+                    "GuidedSnapshotReceived" => {
+                        if let Some((text, done)) = self.chunk::<String>(msg, id)? {
+                            snapshot(&text)?;
+                            return Ok(done.then_some(GuidedOutput::Snapshot(text)));
+                        }
+                    }
+                    "GuidedToolCallsReceived" => {
+                        if let Some((calls, true)) = self.chunk(msg, id)? {
+                            return Ok(Some(GuidedOutput::ToolCalls(calls)));
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(None)
+            })
+            .await?;
+        Ok(output)
+    }
+
+    pub async fn embed(&self, text: &str, options: Options) -> Result<Vec<f64>> {
+        let request = self
+            .request("StreamEmbed", options, |o| (&self.handle.path, text, o))
+            .await?;
+        let (embedding, _) = request
+            .stream(None, |member, msg, request| {
+                if member != "EmbeddingReceived" {
+                    return Ok(None);
+                }
+                let (id, session, value, _, done): (
+                    OwnedObjectPath,
+                    OwnedObjectPath,
+                    Vec<f64>,
+                    String,
+                    bool,
+                ) = msg.body().deserialize()?;
+                Ok((id == *request && session == self.handle.path && done).then_some(value))
+            })
+            .await?;
+        Ok(embedding)
+    }
+
+    async fn vision_request(
+        &self,
+        method: &str,
+        image: &File,
+        instructions: &str,
+        options: Options,
+    ) -> Result<Request> {
+        self.request(method, options, |o| {
+            (&self.handle.path, Fd::from(image), instructions, o)
+        })
+        .await
+    }
+
+    pub async fn describe(
+        &self,
+        image: &File,
+        instructions: &str,
+        options: Options,
+        receive: impl FnMut(TextEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let request = self
+            .vision_request("StreamDescribe", image, instructions, options)
+            .await?;
+        self.text(request, "VisionTextReceived", receive).await
+    }
+
+    pub async fn ocr(
+        &self,
+        image: &File,
+        instructions: &str,
+        options: Options,
+        receive: impl FnMut(TextEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let request = self
+            .vision_request("StreamOcr", image, instructions, options)
+            .await?;
+        self.text(request, "VisionTextReceived", receive).await
+    }
+
+    async fn vision_result<T: for<'de> Deserialize<'de> + Type>(
+        &self,
+        request: Request,
+        signal: &str,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let (value, _) = request
+            .stream(timeout, |member, msg, id| {
+                if member == signal
+                    && let Some((value, true)) = self.chunk(msg, id)?
+                {
+                    return Ok(Some(value));
+                }
+                Ok(None)
+            })
+            .await?;
+        Ok(value)
+    }
+
+    pub async fn detect(
+        &self,
+        image: &File,
+        instructions: &str,
+        options: Options,
+    ) -> Result<Vec<VisionDetection>> {
+        let request = self
+            .vision_request("StreamDetect", image, instructions, options)
+            .await?;
+        self.vision_result(request, "VisionDetectionsReceived", None)
+            .await
+    }
+
+    pub async fn segment(
+        &self,
+        image: &File,
+        instructions: &str,
+        options: Options,
+    ) -> Result<Vec<VisionMask>> {
+        let request = self
+            .vision_request("StreamSegment", image, instructions, options)
+            .await?;
+        self.vision_result(request, "VisionMasksReceived", None)
+            .await
+    }
+
+    pub async fn depth(
+        &self,
+        image: &File,
+        instructions: &str,
+        options: Options,
+    ) -> Result<VisionDepthMap> {
+        let request = self
+            .vision_request("StreamDepth", image, instructions, options)
+            .await?;
+        self.vision_result(
+            request,
+            "VisionDepthReceived",
+            Some(Duration::from_secs(10)),
+        )
+        .await
+    }
+}
