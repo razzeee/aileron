@@ -17,6 +17,9 @@ profile install or update. Inference must work without network access.
 - **The management app** uses the [daemon's Varlink interfaces](crates/aileron-varlink/varlink)
   to install profiles, assign tasks, and change permissions. Keep those
   operations available when the GTK app is closed.
+  When changing diagnostics, compare `aileronctl doctor` with the manager's
+  **Copy diagnostics** output in the same login. Use the
+  [shared report](crates/aileronctl/src/lib.rs) for both.
 - **Runtime adapters** use a [private Varlink protocol](docs/runtime-protocol.md).
   Keep engine-specific behavior in the adapter. When changing a wire message,
   check the daemon and the affected Rust and Python adapters against the

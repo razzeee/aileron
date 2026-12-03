@@ -1348,7 +1348,12 @@ fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result
     let mut keys = HashSet::new();
     for entry in runtime_rootfs_entries(system)? {
         let entry = entry?;
-        if entry.path().is_dir() {
+        let metadata = match std::fs::metadata(entry.path()) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if metadata.is_dir() {
             keys.insert(entry.file_name());
         }
     }
@@ -3917,6 +3922,7 @@ mod tests {
         }
         std::fs::write(user.join("rootfs/not-an-image"), b"").unwrap();
         std::os::unix::fs::symlink("absent", user.join("rootfs/dangling")).unwrap();
+        std::os::unix::fs::symlink("absent", system.join("rootfs/dangling")).unwrap();
         assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 2);
         let packaged = root.path().join("packaged");
         std::fs::create_dir(&packaged).unwrap();
@@ -3927,6 +3933,20 @@ mod tests {
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
         std::fs::write(journal, b"").unwrap();
         assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 3);
+    }
+
+    #[test]
+    fn installed_image_count_propagates_system_metadata_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("system");
+        std::fs::create_dir_all(system.join("rootfs")).unwrap();
+        std::os::unix::fs::symlink("cycle", system.join("rootfs/cycle")).unwrap();
+
+        let error = count_installed_runtime_images(&root.path().join("user"), &system).unwrap_err();
+        assert_eq!(
+            error.raw_os_error(),
+            Some(rustix::io::Errno::LOOP.raw_os_error())
+        );
     }
 
     #[tokio::test]
