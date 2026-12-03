@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Aileron Demo
+Comment=Try local text, speech and vision models
+Exec=aileron-demo
+Icon=io.github.razzeee.aileron.Demo
+Terminal=false
+Categories=Development;
+Keywords=AI;models;portal;summarize;transcribe;

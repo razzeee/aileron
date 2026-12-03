@@ -1,6 +1,6 @@
-app-id: org.aileron.Demo
+app-id: io.github.razzeee.aileron.Demo
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '51'
 sdk: org.gnome.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
@@ -13,13 +13,12 @@ finish-args:
   - --share=ipc
   - --share=network
   - --filesystem=xdg-run/pipewire-0
-  - --talk-name=org.freedesktop.portal.Desktop
   - --talk-name=org.espeak.Speech.Provider
   - --talk-name=ai.piper.Speech.Provider
   - --talk-name=ai.mimic3.Speech.Provider
   # Flatpak serializes policy values as lists in /.flatpak-info. The space
   # lets the portal read the integer 1 before the appended semicolon.
-  - "--metadata=Policy entitlement=version=1\x20"
+  - "--add-policy=entitlement.version=1\x20"
   - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Language1
   - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.SpokenLanguage1
   - --add-policy=entitlement.grant=org.freedesktop.portal.experimental.Vision1
@@ -47,9 +46,14 @@ modules:
   - name: aileron-demo
     buildsystem: simple
     build-commands:
-      - cargo build --release --package aileron-demo
-      - install -Dm755 target/release/aileron-demo /app/bin/aileron-demo
+      - cargo build --frozen --release --package aileron-demo
+      - PREFIX=/app sh crates/aileron-demo/install.sh target/release/aileron-demo
     sources:
-      - type: git
-        url: .
-        branch: main
+      - type: file
+        path: ../../../Cargo.toml
+      - type: file
+        path: ../../../Cargo.lock
+      - type: dir
+        path: ../../../crates
+        dest: crates
+      - cargo-sources.json

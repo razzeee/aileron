@@ -141,13 +141,15 @@ jobs:
       - name: cargo check (all crates)
         run: cargo check --locked --workspace
 
-      - name: Validate installed management app metadata
+      - name: Validate installed desktop app metadata
         run: |
-          cargo build --locked -p aileron
-          root=$(mktemp -d)
-          DESTDIR="$root" PREFIX=/usr sh crates/aileron/install.sh target/debug/aileron
-          desktop-file-validate "$root"/usr/share/applications/*.desktop
-          appstreamcli validate-tree --strict --no-net "$root"
+          cargo build --locked -p aileron -p aileron-demo
+          for app in aileron aileron-demo; do
+            root=$(mktemp -d)
+            DESTDIR="$root" PREFIX=/usr sh "crates/$app/install.sh" "target/debug/$app"
+            desktop-file-validate "$root"/usr/share/applications/*.desktop
+            appstreamcli validate-tree --strict --no-net "$root"
+          done
 
       - name: cargo clippy (GTK crates)
         run: >

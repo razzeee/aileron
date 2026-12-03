@@ -17,8 +17,9 @@ each task. Use test inputs rather than personal documents.
    summarize again without relaunching the app or granting access again.
 4. **Change consent.** Reopen the manager to load the fresh permission.
    In Aileron's Permissions page, deny text generation
-   for `org.aileron.Demo`. Start a new summary. Expect denial and no generated
-   text. Allow text generation again and check that a new request succeeds.
+   for `io.github.razzeee.aileron.Demo`. Start a new summary. Expect denial
+   and no generated text. Allow text generation again and check that a new
+   request succeeds.
 5. **Try vision and speech.** With compatible assigned profiles, use Vision
    Lab to describe a test image with a recognizable object. In Speech Lab,
    record “the library opens on Friday” and transcribe it. Check the actual
