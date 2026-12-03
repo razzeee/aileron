@@ -244,6 +244,13 @@ def main():
             for name, response in (
                 ("silent", ""),
                 ("closed", "IFS= read -r -d '' request\nexit 0\n"),
+                ("malformed", (
+                    "IFS= read -r -d '' request || exit 1\n"
+                    "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
+                    "\"product\":\"Legacy runtime\",\"version\":\"1\","
+                    "\"url\":\"https://example.org\","
+                    "\"interfaces\":\"not found\"}}' >&0\n"
+                )),
                 ("incompatible", (
                     "IFS= read -r -d '' request || exit 1\n"
                     "printf '%s\\0' '{\"parameters\":{\"vendor\":\"Test\","
@@ -371,6 +378,17 @@ def main():
                 result = classify("closed_classify", questions)
                 assert result.response == 2, result
                 assert "runtime closed the protocol socket" in result.results.get("error", ""), result
+                management("aileron.Models.AssignUseCase", profile_id="ci-malformed", use_case="language.classify")
+                result = classify("malformed_classify", questions)
+                assert result.response == 2, result
+                assert "invalid Varlink GetInfo reply" in result.results.get("error", ""), result
+                daemon_events = (root / "daemon.log").read_text().splitlines()
+                assert any(
+                    'event="runtime_start_failed"' in line
+                    and "image_ref=aileron/malformed:ci " in line
+                    and "failure_code=start_failed " in line
+                    for line in daemon_events
+                ), "malformed GetInfo reply should be logged as a startup failure"
                 management("aileron.Models.AssignUseCase", profile_id="ci-incompatible", use_case="language.classify")
                 result = classify("incompatible_classify", questions)
                 assert result.response == 2, result
