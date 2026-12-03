@@ -1,6 +1,6 @@
 {
   "runtime_id": "vision-foundation",
   "images": {
-    "cpu": "ghcr.io/razzeee/aileron-runtime-vision-foundation:cpu"
+    "cpu": "ghcr.io/razzeee/aileron-runtime-vision-foundation:cpu@sha256:0bab30e9e8fadcfba213fb43bdacc2bd12f1221422e185b494b5940381785efa"
   }
 }

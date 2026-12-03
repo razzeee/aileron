@@ -379,6 +379,41 @@ impl RuntimeManifestStore {
         candidates
     }
 
+    pub(crate) fn local_candidates_for_profile(
+        &self,
+        profile: &crate::profiles::Profile,
+        detected: Variant,
+    ) -> Vec<RuntimeCandidate> {
+        let mut local = Vec::new();
+        for mut candidate in self.candidates_for_profile(profile, detected) {
+            let variant = candidate.variant;
+            let mut legacy = None;
+            if let Some((name, _)) = candidate.image_ref.split_once('@') {
+                if let Some(saved) = profile.runtime_images.iter().find(|image| {
+                    image.variant == variant.as_tag()
+                        && image
+                            .image_ref
+                            .split_once('@')
+                            .is_some_and(|(saved_name, _)| saved_name == name)
+                }) {
+                    candidate.image_ref.clone_from(&saved.image_ref);
+                } else if name
+                    .rsplit_once(':')
+                    .is_some_and(|(_, tag)| tag == variant.as_tag())
+                {
+                    // Profiles installed before release pins may have only a tag-keyed rootfs.
+                    legacy = Some(RuntimeCandidate {
+                        variant,
+                        image_ref: name.to_string(),
+                    });
+                }
+            }
+            local.push(candidate);
+            local.extend(legacy);
+        }
+        local
+    }
+
     pub fn all(&self) -> Vec<RuntimeManifestInfo> {
         let mut runtimes: Vec<_> = self
             .runtimes
@@ -1669,11 +1704,11 @@ mod tests {
                 })
                 .collect(),
         };
-        let candidates = manifests.candidates_for_profile(&profile, Variant::Cpu);
+        let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cpu);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].image_ref, "local/whisper-cpp:cpu");
         profile.source = "system".to_string();
-        let candidates = manifests.candidates_for_profile(&profile, Variant::Cuda);
+        let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
         assert_eq!(
             candidates
                 .iter()
@@ -1686,6 +1721,54 @@ mod tests {
                 "local/llm-vision-whisper:cpu",
             ]
         );
+    }
+
+    #[test]
+    fn existing_profiles_find_their_local_release_in_hardware_order() {
+        let manifests = RuntimeManifestStore::load_from_dirs(vec![
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let mut profile = parse_model_manifest_json(
+            r#"{"profile_id":"existing","runtime_id":"llama-cpp","use_cases":["language.summarize"]}"#,
+        )
+        .unwrap()
+        .into_profile(PathBuf::from("/model"));
+        let release = manifests.resolve_runtime_candidates(LLAMA_RUNTIME_ID, Variant::Cuda);
+        let cuda = &release[0];
+        let legacy = cuda.image_ref.split_once('@').unwrap().0;
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let install = |store: &std::path::Path, image_ref| {
+            std::fs::create_dir_all(
+                store
+                    .join("rootfs")
+                    .join(crate::container::store_key(image_ref)),
+            )
+            .unwrap();
+        };
+        install(system.path(), legacy);
+        install(user.path(), &release.last().unwrap().image_ref);
+        let selected = |candidates: &[RuntimeCandidate]| {
+            crate::container::first_installed_candidate(candidates, user.path(), system.path())
+                .unwrap()
+                .clone()
+        };
+        let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(selected(&candidates).image_ref, legacy);
+        assert_eq!(selected(&release).variant, Variant::Cpu);
+
+        // A profile installed from a pinned catalog retains that release after a refresh.
+        let previous = format!("{legacy}@sha256:{}", "a".repeat(64));
+        profile.runtime_images = vec![RuntimeImage {
+            variant: "cuda".into(),
+            image_ref: previous.clone(),
+        }];
+        install(user.path(), &previous);
+        install(system.path(), &cuda.image_ref);
+        let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
+        assert_eq!(selected(&candidates).image_ref, previous);
+        assert_eq!(selected(&release), *cuda);
     }
 
     #[test]
@@ -1967,8 +2050,15 @@ mod tests {
             }
             let data =
                 std::fs::read_to_string(&path).expect("read profile library runtime manifest");
-            parse_runtime_manifest_json(&data)
+            let runtime = parse_runtime_manifest_json(&data)
                 .expect("profile library runtime manifest should be valid");
+            for (variant, image_ref) in runtime.images {
+                let (name, digest) = image_ref
+                    .split_once("@sha256:")
+                    .unwrap_or_else(|| panic!("release image is not pinned: {image_ref}"));
+                assert_eq!(name.rsplit_once(':').unwrap().1, variant);
+                validate_sha256(digest).unwrap();
+            }
             count += 1;
         }
         assert!(

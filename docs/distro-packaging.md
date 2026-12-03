@@ -94,6 +94,14 @@ Recommended package split:
 
 Runtime manifests are small JSON files that map runtime IDs to OCI image refs. A distro can ship upstream runtime manifests as-is, replace image refs with distro-hosted registry refs, or split hardware families into separate packages. For example, a conservative base package can include only CPU runtime manifests, while separate packages add CUDA, ROCm, or Vulkan runtime manifests.
 
+Upstream release refs use `repository:variant@sha256:digest`. The tag identifies
+the hardware variant; the digest selects the published manifest or multi-platform
+index. To refresh the catalog after a successful **Runtime Images** workflow,
+run `python3 runtimes/update-catalog.py <full-build-commit-sha>` from the source
+tree with `skopeo` installed. It resolves the workflow's `commit-variant` tags
+and reads each manifest back by digest before writing any files. Review the
+changes under `manifests/runtimes/` and ship them together.
+
 Model catalog manifests are also small JSON files. They describe downloadable artifacts, checksums, sizes, use-cases, runtime IDs, and llmfit metadata IDs. Shipping a model manifest does not install the model weights. It only makes the profile visible in the management UI and available to `InstallManifest`; the user still chooses to download it.
 
 For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
@@ -134,6 +142,12 @@ $XDG_DATA_HOME/aileron/models/<model-id>/
 ```
 
 `<store-key>` is derived from the image reference by keeping ASCII letters, digits, `.`, `-`, and `_`, and replacing every other character with `_`. For example, `ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu` becomes `ghcr.io_razzeee_aileron-runtime-llm-vision-whisper_cpu`.
+
+Use the full catalog ref, including the digest, to name a packaged release
+rootfs. To fetch it with `skopeo`, pass `docker://repository@sha256:digest`.
+Profiles installed before digest pinning can still run their existing
+tag-keyed rootfs offline. New installs use the catalog pins and record them in
+the user profile. Reinstall the profile to adopt a refreshed release.
 
 Runtime packages for offline use should install pre-rendered rootfs trees and optional metadata:
 

@@ -1,6 +1,6 @@
 {
   "runtime_id": "tts-vits",
   "images": {
-    "cpu": "ghcr.io/razzeee/aileron-runtime-tts-vits:cpu"
+    "cpu": "ghcr.io/razzeee/aileron-runtime-tts-vits:cpu@sha256:384c2e869a0b8b4421fff4ab1af764b9685dbedba29fbda860b8315187eeee3f"
   }
 }

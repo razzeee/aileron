@@ -381,7 +381,7 @@ impl VarlinkInterface for InferenceHandler {
                 }
                 let candidates = guard
                     .runtimes
-                    .candidates_for_profile(profile, guard.variant);
+                    .local_candidates_for_profile(profile, guard.variant);
                 if candidates.is_empty() {
                     return call.reply(ModelAvailability {
                         is_available: false,
@@ -3019,7 +3019,7 @@ fn profile_runtime(
         .ok_or_else(|| format!("assigned profile {profile_id} is not installed"))?;
     let candidates = guard
         .runtimes
-        .candidates_for_profile(profile, guard.variant);
+        .local_candidates_for_profile(profile, guard.variant);
     if candidates.is_empty() {
         return Err(format!(
             "runtime {} does not support {}",

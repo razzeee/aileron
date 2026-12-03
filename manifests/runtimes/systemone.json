@@ -1,9 +1,9 @@
 {
   "runtime_id": "systemone",
   "images": {
-    "cpu": "ghcr.io/razzeee/aileron-runtime-systemone:cpu",
-    "cuda": "ghcr.io/razzeee/aileron-runtime-systemone:cuda",
-    "rocm": "ghcr.io/razzeee/aileron-runtime-systemone:rocm",
-    "vulkan": "ghcr.io/razzeee/aileron-runtime-systemone:vulkan"
+    "cpu": "ghcr.io/razzeee/aileron-runtime-systemone:cpu@sha256:efdf87d6e03e593755f795240546af0247961b7ebf98c580bff1cabea6617a56",
+    "cuda": "ghcr.io/razzeee/aileron-runtime-systemone:cuda@sha256:668c177dfd335b631f96459b97f2ae9b8b8459b2032bacd8de9bb69724f390ac",
+    "rocm": "ghcr.io/razzeee/aileron-runtime-systemone:rocm@sha256:cd181352b8b9cb26c49a08044fd709b2ce3379027beee61f7f5f9b4de048a02d",
+    "vulkan": "ghcr.io/razzeee/aileron-runtime-systemone:vulkan@sha256:a00840a5538285d0656ffb01025fc5d1eac4c50edc3aa31ea40bb626f4b36cb9"
   }
 }

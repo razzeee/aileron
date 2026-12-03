@@ -1,9 +1,9 @@
 {
   "runtime_id": "whisper-cpp",
   "images": {
-    "cpu": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cpu",
-    "cuda": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cuda",
-    "rocm": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:rocm",
-    "vulkan": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:vulkan"
+    "cpu": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cpu@sha256:6235269cb6a5aca3fadc0161f8956af1159ea47489abb000bb3a8915ffdca106",
+    "cuda": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cuda@sha256:5e3caf6c4875da83fb824525999769eadb42ca8ff1cf89faa6bc92875b3be185",
+    "rocm": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:rocm@sha256:2c2d6020856c7b38a164273411bea8553c65525414f7986d4b38cc92ae759ebd",
+    "vulkan": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:vulkan@sha256:dea5e62ce083591a713f9a4fe5c542e98838ae9149d1b0cccb262fb35baf50a1"
   }
 }

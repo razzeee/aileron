@@ -1,9 +1,9 @@
 {
   "runtime_id": "llm-vision-whisper",
   "images": {
-    "cpu": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu",
-    "cuda": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cuda",
-    "rocm": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:rocm",
-    "vulkan": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:vulkan"
+    "cpu": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu@sha256:84431f344f2f7506cca392c77b3ac67e56cd83b4a4a3ef677f5cbcec730944e1",
+    "cuda": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cuda@sha256:42b72932159844ab85244aa36f08f917c41850a78d50b3dcd6a3a8895d0ef203",
+    "rocm": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:rocm@sha256:cc95d8be32126cf114e04d067293cf317842b570c3e42c21d59d8b959338a09c",
+    "vulkan": "ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:vulkan@sha256:78f477116060eb47e6a1e9793bf06b76e7040fe6aa3ae7218e303dd9c4daea5c"
   }
 }
