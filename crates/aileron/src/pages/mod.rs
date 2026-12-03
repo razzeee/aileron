@@ -5,30 +5,6 @@ pub mod overview_page;
 pub mod permissions_page;
 pub mod runtimes_page;
 
-use std::{cell::Cell, rc::Rc};
-
-pub(super) fn poll_installs_while_visible(
-    active: Rc<Cell<bool>>,
-    tick: impl Fn() -> Option<bool> + 'static,
-) {
-    if active.replace(true) {
-        return;
-    }
-
-    let mut grace_ticks = 15;
-    glib::timeout_add_seconds_local(2, move || {
-        match tick() {
-            Some(true) => grace_ticks = 15,
-            Some(false) if grace_ticks > 0 => grace_ticks -= 1,
-            _ => {
-                active.set(false);
-                return glib::ControlFlow::Break;
-            }
-        }
-        glib::ControlFlow::Continue
-    });
-}
-
 pub(super) fn install_is_terminal_status(status: &str) -> bool {
     status.starts_with("Failed:") || status == "Completed"
 }
