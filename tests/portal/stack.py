@@ -206,7 +206,10 @@ def main():
 
         def copy_executable(executable, rootfs, executable_path):
             shutil.copy2(executable, rootfs / executable_path)
-            libraries = subprocess.check_output(["ldd", str(executable)], text=True)
+            libraries = subprocess.check_output(
+                ["/usr/bin/ldd", str(executable)], text=True,
+                env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            )
             assert "not found" not in libraries, libraries
             for library in set(re.findall(r"/[^\s()]+", libraries)):
                 path = rootfs / library.lstrip("/")
@@ -329,40 +332,33 @@ def main():
                 capability="language.generate",
                 allowed=True,
             )
+            created = create_session(bus, "classify", task="language.classify")
+            assert created.response == 0, created
+            session = xdp.Session.from_response(bus, created)
+            questions = {
+                "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
+            }
             if args.systemone:
-                created = create_session(bus, "classify", task="language.classify")
-                assert created.response == 0, created
-                session = xdp.Session.from_response(bus, created)
-                questions = {
+                questions.update({
                     "route": {"type": "choice", "instructions": "Which team handles this?",
                               "criteria": {"billing": "Charges and refunds", "shipping": "Deliveries"}},
-                    "urgent": {"type": "noul", "instructions": "Is immediate action required?"},
                     "priority": {"type": "score", "instructions": "How urgent is it?",
                                  "criteria": ["Can wait", "Today", "Immediately"]},
-                }
-                result = xdp.Request(bus, interface).call(
-                    "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
-                    questions_json=json.dumps(questions), options={},
-                )
+                })
+            result = xdp.Request(bus, interface).call(
+                "StreamClassify", session_handle=session.handle, text="Please refund the duplicate charge.",
+                questions_json=json.dumps(questions), options={},
+            )
+            session.session_interface.Close(timeout=5)
+            if args.systemone:
                 assert result.response == 0, result
                 answers = json.loads(result.results["answers_json"])
                 assert answers["route"]["choice"] == "billing", answers
                 assert 0 <= answers["urgent"]["noul"] <= 1 and 0 <= answers["priority"]["score"] <= 2, answers
-                session.session_interface.Close(timeout=5)
                 print("PASS: installed Elephant and received choice, yes/no and score answers through the portal")
             else:
-                created = create_session(bus, "legacy_classify", task="language.classify")
-                assert created.response == 0, created
-                session = xdp.Session.from_response(bus, created)
-                result = xdp.Request(bus, interface).call(
-                    "StreamClassify", session_handle=session.handle,
-                    text="Please refund the duplicate charge.",
-                    questions_json='{"urgent":{"type":"noul","instructions":"Is immediate action required?"}}',
-                    options={},
-                )
                 assert result.response == 2, result
                 assert "update the runtime image" in result.results.get("error", ""), result
-                session.session_interface.Close(timeout=5)
                 print("PASS: incompatible cached runtime returns an update error through the portal")
             direct = management(
                 "aileron.Inference.CreateSession",

@@ -7,6 +7,12 @@ The daemon and all shipped runtimes use the same Rust implementation in
 extension. To run their adapters or benchmark clients from a source checkout,
 add `$(sh runtimes/build-python-wire.sh)` to `PYTHONPATH`.
 
+After the readiness marker, the daemon sends the standard Varlink call
+`{"method":"org.varlink.service.GetInfo"}`. Respond within two seconds with
+`"aileron.Runtime"` in the reply's `parameters.interfaces` array. The daemon
+checks this reply before admitting inference requests and still applies the
+overall startup deadline.
+
 ## Frames and file descriptors
 
 - Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
@@ -33,13 +39,14 @@ The daemon can include `prompt_cache_session` on a generation request. The llama
 
 ## Request IDs
 
-Every call includes an `id` in its parameters:
+Every `aileron.Runtime` call includes an `id` in its parameters. Standard
+`org.varlink.service` calls such as `GetInfo` do not carry a request ID.
 
 ```json
 {"method":"aileron.Runtime.Capabilities","parameters":{"id":"request-id"}}
 ```
 
-Every response contains:
+Every `aileron.Runtime` response contains:
 
 ```json
 {"id":"request-id"}

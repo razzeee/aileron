@@ -133,10 +133,39 @@ pub fn write_frame(socket: &UnixStream, value: &Value, files: &Attachments) -> R
 }
 
 pub fn read_frame(socket: &UnixStream) -> Result<Option<(Value, Attachments)>> {
+    read_frame_after(socket, || Ok(()))
+}
+
+/// Probe a ready runtime. The caller waits for readability before each read.
+pub fn probe_runtime(
+    socket: &UnixStream,
+    wait_for_reply: impl FnMut() -> Result<()>,
+) -> Result<()> {
+    write_frame(
+        socket,
+        &json!({"method": "org.varlink.service.GetInfo"}),
+        &Attachments::default(),
+    )?;
+    let (reply, _) =
+        read_frame_after(socket, wait_for_reply)?.context("runtime closed the protocol socket")?;
+    ensure!(
+        reply["parameters"]["interfaces"]
+            .as_array()
+            .is_some_and(|interfaces| interfaces.iter().any(|name| name == "aileron.Runtime")),
+        "runtime did not advertise aileron.Runtime"
+    );
+    Ok(())
+}
+
+fn read_frame_after(
+    socket: &UnixStream,
+    mut before_read: impl FnMut() -> Result<()>,
+) -> Result<Option<(Value, Attachments)>> {
     let mut bytes = Vec::new();
     let mut files = Attachments::default();
     let mut buf = [0; 8192];
     loop {
+        before_read()?;
         // Never consume another frame's descriptors, even when the kernel
         // combines consecutive writes in one stream read.
         let (n, _) = retry_on_intr(|| recv(socket, &mut buf[..], RecvFlags::PEEK))?;

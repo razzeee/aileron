@@ -331,34 +331,41 @@ pub(crate) fn is_runtime_ready_record(line: &str) -> bool {
 }
 
 impl Container {
-    fn check_runtime_protocol(&self, deadline: std::time::Instant) -> Result<()> {
-        let timeout = RUNTIME_PROTOCOL_TIMEOUT.min(
-            deadline
-                .checked_duration_since(std::time::Instant::now())
-                .context("container startup timed out")?,
-        );
-        self.socket.set_read_timeout(Some(timeout))?;
-        self.socket.set_write_timeout(Some(timeout))?;
-        let result = (|| {
-            aileron_runtime_wire::write_frame(
-                &self.socket,
-                &serde_json::json!({"method": "org.varlink.service.GetInfo"}),
-                &Default::default(),
-            )?;
-            let (reply, _) = aileron_runtime_wire::read_frame(&self.socket)?
-                .context("runtime closed the protocol socket")?;
-            anyhow::ensure!(
-                reply["parameters"]["interfaces"]
-                    .as_array()
-                    .is_some_and(|interfaces| interfaces
-                        .iter()
-                        .any(|name| name == "aileron.Runtime")),
-                "runtime did not advertise aileron.Runtime"
-            );
-            Ok(())
-        })();
-        self.socket.set_read_timeout(None)?;
-        self.socket.set_write_timeout(None)?;
+    fn check_runtime_protocol(
+        &self,
+        deadline: std::time::Instant,
+        mut should_continue: impl FnMut() -> Result<(), String>,
+    ) -> Result<()> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        use std::time::{Duration, Instant};
+
+        let probe_deadline = Instant::now() + RUNTIME_PROTOCOL_TIMEOUT;
+        let mut check_deadline = || {
+            should_continue().map_err(anyhow::Error::msg)?;
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("container startup timed out");
+            }
+            if now >= probe_deadline {
+                bail!(
+                    "runtime did not answer the Varlink startup probe; if this is an older image, update the runtime image"
+                );
+            }
+            Ok(deadline.min(probe_deadline) - now)
+        };
+        check_deadline()?;
+        let mut fds = [PollFd::new(&self.socket, PollFlags::IN)];
+        let result = aileron_runtime_wire::probe_runtime(&self.socket, || {
+            loop {
+                let wait = check_deadline()?.min(Duration::from_millis(100));
+                match poll(&mut fds, Some(&Timespec::try_from(wait)?)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        });
+        check_deadline()?;
         result.context("runtime protocol is incompatible; update the runtime image")
     }
 
@@ -589,7 +596,7 @@ impl Container {
         });
 
         let readiness = wait_for_runtime_ready(&ready_rx, &mut should_continue, deadline)
-            .and_then(|()| container.check_runtime_protocol(deadline));
+            .and_then(|()| container.check_runtime_protocol(deadline, &mut should_continue));
         if let Err(error) = readiness {
             container.process.terminate();
             container.process.wait_terminated_blocking();
@@ -4596,6 +4603,48 @@ mod tests {
             socket,
             last_used: std::time::Instant::now(),
         }
+    }
+
+    #[test]
+    fn runtime_protocol_probe_rejects_a_reply_completed_after_startup_deadline() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let (socket, mut peer) = UnixStream::pair().unwrap();
+        container.socket = socket;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let reply = thread::spawn(move || {
+            peer.write_all(b"{").unwrap();
+            thread::sleep(Duration::from_millis(200));
+            let _ = peer.write_all(b"\"parameters\":");
+            thread::sleep(Duration::from_millis(200));
+            let _ = peer.write_all(b"{\"interfaces\":[\"aileron.Runtime\"]}}\0");
+        });
+        let result = container.check_runtime_protocol(deadline, || Ok(()));
+        reply.join().unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "container startup timed out"
+        );
+    }
+
+    #[test]
+    fn runtime_protocol_probe_observes_cancellation_while_waiting() {
+        let container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut checks = 0;
+        let error = container
+            .check_runtime_protocol(deadline, || {
+                checks += 1;
+                if checks < 3 {
+                    Ok(())
+                } else {
+                    Err("startup cancelled".into())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "startup cancelled");
     }
 
     #[test]
