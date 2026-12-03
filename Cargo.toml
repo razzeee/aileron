@@ -5,6 +5,7 @@ members = [
     "crates/aileron-ipc",
     "crates/aileron-daemon",
     "crates/aileron",
+    "crates/aileronctl",
     "crates/aileron-demo",
     "crates/aileron-portal-client",
     "crates/aileron-runtime",

@@ -9,6 +9,7 @@ name = "aileron"
 path = "src/main.rs"
 
 [dependencies]
+aileronctl       = { path = "../aileronctl" }
 aileron-varlink = { workspace = true }
 aileron-ipc     = { workspace = true }
 tokio           = { workspace = true }

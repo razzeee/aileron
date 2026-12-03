@@ -48,6 +48,24 @@ pub use aileron_Models as models;
 pub use aileron_Permissions as permissions;
 pub use aileron_Sessions as sessions;
 
+pub const SUPPORTED_USE_CASES: &[&str] = &[
+    "language.summarize",
+    "language.translate",
+    "language.rephrase",
+    "language.classify",
+    "language.extract",
+    "language.analyze",
+    "language.embed",
+    "speech.transcribe",
+    "speech.translate",
+    "speech.synthesize",
+    "vision.describe",
+    "vision.detect",
+    "vision.segment",
+    "vision.depth",
+    "vision.ocr",
+];
+
 #[cfg(test)]
 mod tests {
     use crate::inference;
