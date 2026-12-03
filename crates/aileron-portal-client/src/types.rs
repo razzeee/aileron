@@ -1,6 +1,37 @@
 use serde::{Deserialize, Serialize};
 use zbus::Type;
 
+#[derive(Debug, Deserialize, Type)]
+pub struct Availability {
+    pub is_available: bool,
+    pub status: String,
+    pub reason: String,
+}
+
+#[derive(Debug)]
+pub struct Embedding {
+    pub vector: Vec<f64>,
+    pub embedding_pipeline_id: String,
+}
+
+#[derive(Debug)]
+pub struct PortalError {
+    pub code: u32,
+    pub error_name: Option<String>,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Display for PortalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(message) => f.write_str(message),
+            None => write!(f, "portal request failed with response {}", self.code),
+        }
+    }
+}
+
+impl std::error::Error for PortalError {}
+
 #[derive(Debug, Clone, Serialize, Type)]
 pub struct ToolDefinition {
     pub name: String,

@@ -1,10 +1,12 @@
-use crate::{BUS, Options, PATH, REQUEST, string_option};
+use crate::{BUS, Options, PATH, PortalError, REQUEST, string_option};
 use anyhow::{Context, Result, ensure};
 use futures_lite::StreamExt;
 use serde::Serialize;
 use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 use uuid::Uuid;
 use zbus::{Connection, DynamicType, MatchRule, Message, MessageStream, OwnedObjectPath};
+
+const MAX_EARLY_BYTES: usize = 128 * 1024 * 1024;
 
 pub(crate) struct Handle {
     connection: Connection,
@@ -90,10 +92,17 @@ pub(crate) struct Request {
     early: VecDeque<Message>,
 }
 
+fn matches_prediction(path: &str, prediction: &OwnedObjectPath) -> bool {
+    path == prediction.as_str()
+        || path
+            .strip_prefix(prediction.as_str())
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
 fn is_for_request(message: &Message, request: &OwnedObjectPath, interface: &str) -> bool {
     let header = message.header();
     let path = header.path().map(|p| p.as_str());
-    if path == Some(request.as_str()) {
+    if path.is_some_and(|path| matches_prediction(path, request)) {
         return true;
     }
     path == Some(PATH)
@@ -101,14 +110,14 @@ fn is_for_request(message: &Message, request: &OwnedObjectPath, interface: &str)
         && message
             .body()
             .deserialize_ignore_signature::<zbus::ObjectPath<'_>>()
-            .is_ok_and(|id| id.as_str() == request.as_str())
+            .is_ok_and(|id| matches_prediction(id.as_str(), request))
 }
 
 impl Request {
-    pub(crate) async fn start<B: Serialize + DynamicType>(
+    pub(crate) async fn start<B: Serialize + DynamicType + Send + Sync + 'static>(
         connection: &Connection,
         interface: &'static str,
-        method: &str,
+        method: &'static str,
         mut options: Options,
         body: impl FnOnce(Options) -> B,
     ) -> Result<Self> {
@@ -125,44 +134,55 @@ impl Request {
             .build()?;
         let mut signals =
             MessageStream::for_match_rule(rule, connection, NonZeroUsize::new(1024)).await?;
-        let mut handle = Handle::new(connection, path, REQUEST);
         let body = body(options);
-        let call = connection.call_method(Some(BUS), PATH, Some(interface), method, &body);
-        tokio::pin!(call);
-        let mut early = VecDeque::new();
-        let mut queued_bytes = 0;
-        let reply = loop {
-            tokio::select! {
-                biased;
-                reply = &mut call => break reply?,
-                message = signals.next() => {
-                    let message = message.context("portal closed before returning a request handle")??;
-                    if is_for_request(&message, &handle.path, interface) {
-                        queued_bytes += message.data().len();
-                        ensure!(queued_bytes <= 128 * 1024 * 1024, "portal sent too much data before returning the request handle");
-                        early.push_back(message);
+        let connection = connection.clone();
+        // If the caller cancels during the method call, finish reading the reply
+        // so that Drop closes the exported handle, not another request at the prediction.
+        let finish_call = async move {
+            let call = connection.call_method(Some(BUS), PATH, Some(interface), method, &body);
+            tokio::pin!(call);
+            let mut early = VecDeque::new();
+            let mut queued_bytes = 0;
+            let reply = loop {
+                tokio::select! {
+                    biased;
+                    reply = &mut call => break reply?,
+                    message = signals.next() => {
+                        let message = message.context("portal closed before returning a request handle")??;
+                        if queued_bytes <= MAX_EARLY_BYTES && is_for_request(&message, &path, interface) {
+                            queued_bytes += message.data().len();
+                            if queued_bytes <= MAX_EARLY_BYTES {
+                                early.push_back(message);
+                            }
+                        }
                     }
                 }
-            }
+            };
+            let returned: OwnedObjectPath = reply.body().deserialize()?;
+            ensure!(
+                matches_prediction(returned.as_str(), &path),
+                "unexpected portal request handle: {returned}"
+            );
+            let handle = Handle::new(&connection, returned, REQUEST);
+            ensure!(
+                queued_bytes <= MAX_EARLY_BYTES,
+                "portal sent too much data before returning the request handle"
+            );
+            let owner = reply
+                .header()
+                .sender()
+                .context("portal reply has no sender")?
+                .to_owned()
+                .into();
+            Ok(Self {
+                handle,
+                owner,
+                interface,
+                signals,
+                early,
+            })
         };
-        let returned: OwnedObjectPath = reply.body().deserialize()?;
-        if returned != handle.path {
-            handle.path = returned;
-            anyhow::bail!("unexpected portal request handle: {}", handle.path);
-        }
-        let owner = reply
-            .header()
-            .sender()
-            .context("portal reply has no sender")?
-            .to_owned()
-            .into();
-        Ok(Self {
-            handle,
-            owner,
-            interface,
-            signals,
-            early,
-        })
+        tokio::spawn(finish_call).await?
     }
 
     pub(crate) async fn response(&mut self) -> Result<Options> {
@@ -246,15 +266,20 @@ impl Request {
             {
                 self.handle.disarm();
                 let (code, values): (u32, Options) = message.body().deserialize()?;
-                ensure!(
-                    code == 0,
-                    "{}",
-                    values
-                        .get("error")
-                        .and_then(|v| <&str>::try_from(v).ok())
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("portal request failed with response {code}"))
-                );
+                if code != 0 {
+                    let string = |key| {
+                        values
+                            .get(key)
+                            .and_then(|v| <&str>::try_from(v).ok())
+                            .map(str::to_owned)
+                    };
+                    return Err(PortalError {
+                        code,
+                        error_name: string("error_name"),
+                        message: string("error"),
+                    }
+                    .into());
+                }
                 response = Some(values);
                 deadline = after_response_timeout.map(|t| tokio::time::Instant::now() + t);
             } else if terminal.is_none() && path == Some(PATH) && interface == Some(self.interface)

@@ -9,7 +9,9 @@ profile install or update. Inference must work without network access.
 ## Which interface to change
 
 - **Apps and the demo** use the public D-Bus interfaces in the patched
-  [`xdg-desktop-portal` submodule](xdg-desktop-portal). Start with the
+  [`xdg-desktop-portal` submodule](xdg-desktop-portal). Put shared Rust
+  request handling, streaming, and cancellation in the
+  [portal client](crates/aileron-portal-client). Start with the
   [app developer guide](docs/app-developer-guide.md) for task names, sandbox
   entitlements, and request signals. An entitlement and the user's consent
   are separate checks. Test both when changing access to a task. If a change
