@@ -5,6 +5,21 @@ pub mod overview_page;
 pub mod permissions_page;
 pub mod runtimes_page;
 
+#[derive(Clone, Default)]
+struct RefreshGeneration(std::rc::Rc<std::cell::Cell<u64>>);
+
+impl RefreshGeneration {
+    fn begin(&self) -> u64 {
+        let next = self.0.get().wrapping_add(1);
+        self.0.set(next);
+        next
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.0.get() == generation
+    }
+}
+
 pub(super) fn install_is_terminal_status(status: &str) -> bool {
     status.starts_with("Failed:") || status == "Completed"
 }

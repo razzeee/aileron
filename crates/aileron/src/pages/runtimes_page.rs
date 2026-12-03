@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use aileron_varlink::aileron_Models::{InstallStatus, OciRuntimeImage};
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, ListBox, Orientation, ScrolledWindow};
+use gtk4::{Box, Button, Label, ListBox, Orientation};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -62,16 +62,13 @@ impl SimpleComponent for RuntimesPage {
 
 fn build_page(page: &PreferencesPage) -> ListBox {
     let group = PreferencesGroup::new();
-    group.set_title("OCI runtime images");
-    group.set_description(Some(
-        "Aileron only manages OCI images labeled as Aileron runtimes.",
-    ));
+    group.set_title("Runtime Images");
+    group.set_description(Some("Profiles share these local engines to run models."));
 
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     actions.set_halign(gtk4::Align::End);
     actions.set_valign(gtk4::Align::Center);
     let prune_button = Button::with_label("Remove unused");
-    prune_button.add_css_class("destructive-action");
     prune_button.set_valign(gtk4::Align::Center);
     prune_button.set_tooltip_text(Some(
         "Remove Aileron runtime images that are not used by any installed profile.",
@@ -83,13 +80,7 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
 
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .min_content_height(300)
-        .child(&list_box)
-        .build();
-    group.add(&scroll);
+    group.add(&list_box);
 
     {
         let list_box = list_box.clone();

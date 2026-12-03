@@ -1,28 +1,32 @@
-use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use aileron_varlink::aileron_Models::InstallStatus;
 use gtk4::pango;
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, ListBox, Orientation, ProgressBar, ScrolledWindow, Spinner};
+use gtk4::{Box, Button, Label, ListBox, Orientation, ProgressBar, Spinner};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{format_duration, format_speed, install_is_terminal_status};
+use super::{RefreshGeneration, format_duration, format_speed, install_is_terminal_status};
 
 pub struct DownloadsPage {
-    poll_active: Rc<Cell<bool>>,
+    pending_installs: Vec<Option<String>>,
 }
 
 #[derive(Debug)]
 pub enum DownloadsMsg {
     Refresh,
+    InstallStarted(Option<String>),
+    InstallFinished(Option<String>),
 }
 
 pub struct DownloadsWidgets {
     list_box: ListBox,
+    group: PreferencesGroup,
+    refresh: RefreshGeneration,
+    retries: Rc<Cell<u8>>,
 }
 
 impl SimpleComponent for DownloadsPage {
@@ -39,87 +43,160 @@ impl SimpleComponent for DownloadsPage {
     fn init(
         (): Self::Init,
         page: Self::Root,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let list_box = build_page(&page);
+        let (group, list_box) = build_page(&page, sender.clone());
+        page.connect_map(move |_| sender.input(DownloadsMsg::Refresh));
         let model = DownloadsPage {
-            poll_active: Rc::new(Cell::new(false)),
+            pending_installs: Vec::new(),
         };
-        let widgets = DownloadsWidgets { list_box };
+        let widgets = DownloadsWidgets {
+            group,
+            list_box,
+            refresh: RefreshGeneration::default(),
+            retries: Rc::default(),
+        };
         ComponentParts { model, widgets }
     }
 
-    fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        if refresh_downloads_list(&widgets.list_box) {
-            start_poll(self.poll_active.clone(), widgets.list_box.clone());
+    fn update(&mut self, message: Self::Input, _: ComponentSender<Self>) {
+        match message {
+            DownloadsMsg::InstallStarted(profile) => self.pending_installs.push(profile),
+            DownloadsMsg::InstallFinished(profile) => {
+                if let Some(i) = self.pending_installs.iter().position(|p| *p == profile) {
+                    self.pending_installs.remove(i);
+                }
+            }
+            DownloadsMsg::Refresh => {}
         }
+    }
+
+    fn update_view(&self, widgets: &mut Self::Widgets, _: ComponentSender<Self>) {
+        let refresh = widgets.refresh.clone();
+        let generation = refresh.begin();
+        let list = widgets.list_box.clone();
+        let pending = self.pending_installs.clone();
+        widgets
+            .group
+            .set_description(Some(if pending.contains(&None) {
+                "Installing from URL. Download and runtime progress appear below."
+            } else {
+                "Active profile installs, model artifact downloads, and runtime image pulls."
+            }));
+        let retries = widgets.retries.clone();
+        glib::spawn_future_local(async move {
+            let mut runtime_ids = HashMap::new();
+            while list.is_mapped() && refresh.is_current(generation) {
+                let result = gio::spawn_blocking(move || {
+                    let installs = load_installs();
+                    if let Ok(installs) = &installs
+                        && runtime_ids.is_empty()
+                        && installs.iter().any(|i| is_runtime_download(&i.profile_id))
+                        && installs.iter().any(|i| {
+                            is_runtime_setup_status(&i.status)
+                                && !is_runtime_download(&i.profile_id)
+                        })
+                    {
+                        runtime_ids = catalog_profile_runtime_ids();
+                    }
+                    (installs, runtime_ids)
+                })
+                .await;
+                if !list.is_mapped() || !refresh.is_current(generation) {
+                    return;
+                }
+                let (installs, ids) = result.unwrap_or_else(|_| {
+                    (Err("Download status task failed.".into()), HashMap::new())
+                });
+                runtime_ids = ids;
+                let active = installs
+                    .as_ref()
+                    .is_ok_and(|rows| rows.iter().any(|row| !install_is_terminal(row)));
+                if active {
+                    retries.set(15);
+                }
+                let keep_polling = !pending.is_empty() || active || retries.get() > 0;
+                if !active {
+                    retries.set(retries.get().saturating_sub(1));
+                }
+                render_downloads(&list, installs, &runtime_ids, &pending);
+                if !keep_polling {
+                    return;
+                }
+                glib::timeout_future_seconds(2).await;
+            }
+        });
     }
 }
 
-fn start_poll(active: Rc<Cell<bool>>, list: ListBox) {
-    if active.replace(true) {
-        return;
-    }
-
-    let mut grace_ticks = 15;
-    glib::timeout_add_seconds_local(2, move || {
-        if list.is_mapped() {
-            if refresh_downloads_list(&list) {
-                grace_ticks = 15;
-                return glib::ControlFlow::Continue;
-            }
-            if grace_ticks > 0 {
-                grace_ticks -= 1;
-                return glib::ControlFlow::Continue;
-            }
-        }
-        active.set(false);
-        glib::ControlFlow::Break
-    });
-}
-
-fn build_page(page: &PreferencesPage) -> ListBox {
+fn build_page(
+    page: &PreferencesPage,
+    sender: ComponentSender<DownloadsPage>,
+) -> (PreferencesGroup, ListBox) {
     let group = PreferencesGroup::new();
     group.set_title("Downloads");
-    group.set_description(Some(
-        "Active profile installs, model artifact downloads, and runtime image pulls.",
-    ));
+    let refresh = Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh downloads")
+        .css_classes(["flat"])
+        .build();
+    refresh.connect_clicked(move |_| sender.input(DownloadsMsg::Refresh));
+    group.set_header_suffix(Some(&refresh));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
 
-    let scroll = ScrolledWindow::builder()
-        .hexpand(true)
-        .vexpand(true)
-        .min_content_height(300)
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&list_box)
-        .build();
-    group.add(&scroll);
+    group.add(&list_box);
     page.add(&group);
-    list_box
+    (group, list_box)
 }
 
-fn refresh_downloads_list(list: &ListBox) -> bool {
-    clear_list(list);
-
+pub(super) fn load_installs() -> Result<Vec<InstallStatus>, String> {
     use aileron_varlink::aileron_Models::VarlinkClientInterface;
-    let installs = aileron_ipc::client::connect()
+    aileron_ipc::client::connect_with_timeout(std::time::Duration::from_secs(3))
         .map_err(|e| e.to_string())
         .and_then(|conn| {
             let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client.list_installs().call().map_err(|e| e.to_string())
-        });
+            client
+                .list_installs()
+                .call()
+                .map(|reply| reply.installs)
+                .map_err(|e| e.to_string())
+        })
+}
 
+fn render_downloads(
+    list: &ListBox,
+    installs: Result<Vec<InstallStatus>, String>,
+    profile_runtime_ids: &HashMap<String, String>,
+    pending: &[Option<String>],
+) {
+    clear_list(list);
+    for profile in pending
+        .iter()
+        .flatten()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if installs.as_ref().is_ok_and(|rows| {
+            rows.iter()
+                .any(|row| row.profile_id == *profile && !install_is_terminal(row))
+        }) {
+            continue;
+        }
+        let row = ActionRow::new();
+        row.set_title("Preparing profile installation…");
+        row.set_subtitle(profile);
+        list.append(&row);
+    }
     let installs = match installs {
-        Ok(reply) => reply.installs,
+        Ok(installs) => installs,
         Err(reason) => {
             let row = ActionRow::new();
             row.set_title("Downloads unavailable");
             row.set_subtitle(&reason);
             list.append(&row);
-            return false;
+            return;
         }
     };
 
@@ -128,28 +205,26 @@ fn refresh_downloads_list(list: &ListBox) -> bool {
         .filter(|install| install.status != "Completed")
         .collect::<Vec<_>>();
 
-    if installs.is_empty() {
+    if installs.is_empty() && pending.is_empty() {
         let row = ActionRow::new();
         row.set_title("No active downloads");
         row.set_subtitle(
             "Install and runtime image progress appears here while downloads are running.",
         );
         list.append(&row);
-        return false;
+        return;
     }
 
-    let has_active = installs.iter().any(|install| !install_is_terminal(install));
     let (profile_installs, runtime_installs): (Vec<_>, Vec<_>) = installs
         .into_iter()
         .partition(|install| !is_runtime_download(&install.profile_id));
 
-    let profile_runtime_ids = catalog_profile_runtime_ids();
     let mut grouped_runtime_downloads = HashSet::new();
 
     for install in &profile_installs {
         list.append(&profile_download_row(install, None, None));
         for runtime_install in
-            matching_runtime_installs(install, &runtime_installs, &profile_runtime_ids)
+            matching_runtime_installs(install, &runtime_installs, profile_runtime_ids)
         {
             grouped_runtime_downloads.insert(runtime_install.profile_id.clone());
             list.append(&runtime_setup_row(runtime_install, true));
@@ -160,7 +235,6 @@ fn refresh_downloads_list(list: &ListBox) -> bool {
             list.append(&runtime_setup_row(install, false));
         }
     }
-    has_active
 }
 
 fn profile_download_row(

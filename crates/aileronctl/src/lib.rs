@@ -243,17 +243,17 @@ fn task_result(code: &str) -> (&'static str, Option<&'static str>) {
             Some("Update the daemon to a version that supports this task."),
         ),
         "no_profile_assigned" => (
-            "Unassigned (choose a profile in Profiles → Tasks to use these tasks)",
+            "Unassigned (choose a profile in Task Assignments to use these tasks)",
             None,
         ),
         "profile_not_installed" => (
             "Assigned profile not installed",
-            Some("Select an installed profile in Profiles → Tasks."),
+            Some("Select an installed profile in Task Assignments."),
         ),
         "runtime_missing" => (
             "Runtime image missing",
             Some(
-                "Install the matching distro runtime package or reinstall the profile from Profiles.",
+                "Install the matching distro runtime package or reinstall the profile. Use Profile Library for catalog profiles, or Installed Profiles → Add from URL for custom profiles.",
             ),
         ),
         "runtime_unsupported" => (
@@ -268,7 +268,7 @@ fn task_result(code: &str) -> (&'static str, Option<&'static str>) {
         ),
         "permission_denied" => (
             "Availability hidden by manager permission",
-            Some("Review the manager's capability decision in Permissions."),
+            Some("Review the manager's capability decision in App Permissions."),
         ),
         _ => (
             "Task availability unknown",

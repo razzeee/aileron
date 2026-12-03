@@ -1,7 +1,7 @@
 use libadwaita::prelude::*;
 use libadwaita::{
-    ApplicationWindow, HeaderBar, OverlaySplitView, ToolbarView, ViewStack, ViewSwitcherSidebar,
-    WindowTitle,
+    ApplicationWindow, Breakpoint, BreakpointCondition, HeaderBar, NavigationPage,
+    NavigationSplitView, ToolbarView, ViewStack, ViewSwitcherSidebar,
 };
 use relm4::{
     Component, ComponentController, ComponentParts, ComponentSender, Controller, RelmApp,
@@ -17,7 +17,6 @@ pub enum AppMsg {}
 
 pub struct AppModel {
     _overview: Controller<overview_page::OverviewPage>,
-    _models: Controller<models_page::ModelsPage>,
     _runtimes: Controller<runtimes_page::RuntimesPage>,
     _permissions: Controller<permissions_page::PermissionsPage>,
     _downloads: Controller<downloads_page::DownloadsPage>,
@@ -42,8 +41,10 @@ impl SimpleComponent for AppModel {
     fn init_root() -> Self::Root {
         ApplicationWindow::builder()
             .title("Aileron")
-            .default_width(860)
-            .default_height(640)
+            .default_width(900)
+            .default_height(680)
+            .width_request(360)
+            .height_request(294)
             .build()
     }
 
@@ -55,30 +56,103 @@ impl SimpleComponent for AppModel {
         let overview = overview_page::OverviewPage::builder().launch(()).detach();
         let runtimes = runtimes_page::RuntimesPage::builder().launch(()).detach();
         let runtimes_sender = runtimes.sender().clone();
-        let models = models_page::ModelsPage::builder()
-            .launch(std::rc::Rc::new(move || {
+        let overview_sender = overview.sender().clone();
+        let downloads = downloads_page::DownloadsPage::builder().launch(()).detach();
+        let [tasks, library, installed] = models_page::build_pages(
+            downloads.sender().clone(),
+            std::rc::Rc::new(move || {
                 let _ = runtimes_sender.send(runtimes_page::RuntimesMsg::Refresh);
-            }))
-            .detach();
+                let _ = overview_sender.send(overview_page::OverviewMsg::Refresh);
+            }),
+        );
         let permissions = permissions_page::PermissionsPage::builder()
             .launch(())
             .detach();
-        let downloads = downloads_page::DownloadsPage::builder().launch(()).detach();
         let activity = activity_page::ActivityPage::builder().launch(()).detach();
 
-        build_window(
-            &window,
-            &overview,
-            &models,
-            &runtimes,
-            &permissions,
-            &downloads,
-            &activity,
-        );
+        let stack = ViewStack::new();
+        for (child, name, title, icon, section) in [
+            (
+                overview.widget(),
+                "overview",
+                "Overview",
+                "user-home-symbolic",
+                None,
+            ),
+            (
+                &tasks,
+                "tasks",
+                "Task Assignments",
+                "view-list-symbolic",
+                Some("Model Setup"),
+            ),
+            (
+                &library,
+                "library",
+                "Profile Library",
+                "folder-symbolic",
+                None,
+            ),
+            (
+                &installed,
+                "installed",
+                "Installed Profiles",
+                "drive-harddisk-symbolic",
+                None,
+            ),
+            (
+                runtimes.widget(),
+                "runtimes",
+                "Runtimes",
+                "applications-system-symbolic",
+                None,
+            ),
+            (
+                permissions.widget(),
+                "permissions",
+                "App Permissions",
+                "system-lock-screen-symbolic",
+                Some("Usage"),
+            ),
+            (
+                downloads.widget(),
+                "downloads",
+                "Downloads",
+                "folder-download-symbolic",
+                None,
+            ),
+            (
+                activity.widget(),
+                "activity",
+                "Active Sessions",
+                "system-run-symbolic",
+                None,
+            ),
+        ] {
+            let page = stack.add_titled(child, Some(name), title);
+            page.set_icon_name(Some(icon));
+            if let Some(section) = section {
+                page.set_starts_section(true);
+                page.set_section_title(Some(section));
+            }
+        }
+        let runtimes_sender = runtimes.sender().clone();
+        let overview_sender = overview.sender().clone();
+        stack.connect_visible_child_name_notify(move |stack| {
+            match stack.visible_child_name().as_deref() {
+                Some("overview") => {
+                    let _ = overview_sender.send(overview_page::OverviewMsg::Refresh);
+                }
+                Some("runtimes") => {
+                    let _ = runtimes_sender.send(runtimes_page::RuntimesMsg::Refresh);
+                }
+                _ => {}
+            }
+        });
+        build_window(&window, &stack);
         ComponentParts {
             model: AppModel {
                 _overview: overview,
-                _models: models,
                 _runtimes: runtimes,
                 _permissions: permissions,
                 _downloads: downloads,
@@ -93,91 +167,59 @@ impl SimpleComponent for AppModel {
     }
 }
 
-fn build_window(
-    window: &ApplicationWindow,
-    overview: &Controller<overview_page::OverviewPage>,
-    models: &Controller<models_page::ModelsPage>,
-    runtimes: &Controller<runtimes_page::RuntimesPage>,
-    permissions: &Controller<permissions_page::PermissionsPage>,
-    downloads: &Controller<downloads_page::DownloadsPage>,
-    activity: &Controller<activity_page::ActivityPage>,
-) {
-    // AdwViewStack provides the per-page title/icon metadata that AdwViewSwitcher needs.
-    let stack = ViewStack::new();
-
-    let overview_page = stack.add_titled(overview.widget(), Some("overview"), "Overview");
-    overview_page.set_icon_name(Some("view-grid-symbolic"));
-
-    let models_page = stack.add_titled(models.widget(), Some("profiles"), "Profiles");
-    models_page.set_icon_name(Some("preferences-system-symbolic"));
-
-    let runtimes_page = stack.add_titled(runtimes.widget(), Some("runtimes"), "Runtimes");
-    runtimes_page.set_icon_name(Some("applications-system-symbolic"));
-
-    let perms_page = stack.add_titled(permissions.widget(), Some("permissions"), "Permissions");
-    perms_page.set_icon_name(Some("system-lock-screen-symbolic"));
-
-    let downloads_page = stack.add_titled(downloads.widget(), Some("downloads"), "Downloads");
-    downloads_page.set_icon_name(Some("folder-download-symbolic"));
-
-    let activity_page = stack.add_titled(activity.widget(), Some("activity"), "Activity");
-    activity_page.set_icon_name(Some("media-playlist-repeat-symbolic"));
-    stack.set_visible_child_name("overview");
-
-    let downloads_sender = downloads.sender().clone();
-    let runtimes_sender = runtimes.sender().clone();
-    let overview_sender = overview.sender().clone();
-    stack.connect_visible_child_name_notify(move |stack| {
-        match stack.visible_child_name().as_deref() {
-            Some("overview") => {
-                let _ = overview_sender.send(overview_page::OverviewMsg::Refresh);
-            }
-            Some("runtimes") => {
-                let _ = runtimes_sender.send(runtimes_page::RuntimesMsg::Refresh);
-            }
-            Some("downloads") => {
-                let _ = downloads_sender.send(downloads_page::DownloadsMsg::Refresh);
-            }
-            _ => {}
-        }
-    });
-
-    let split_view = OverlaySplitView::new();
-    split_view.set_min_sidebar_width(180.0);
-    split_view.set_max_sidebar_width(230.0);
-    split_view.set_show_sidebar(true);
-
-    let sidebar = ViewSwitcherSidebar::builder().stack(&stack).build();
-    let sidebar_header = HeaderBar::new();
-    sidebar_header.set_title_widget(Some(&gtk4::Label::new(Some("Aileron"))));
+fn build_window(window: &ApplicationWindow, stack: &ViewStack) {
+    let sidebar = ViewSwitcherSidebar::builder().stack(stack).build();
     let sidebar_view = ToolbarView::new();
-    sidebar_view.add_top_bar(&sidebar_header);
+    sidebar_view.add_top_bar(&HeaderBar::new());
     sidebar_view.set_content(Some(&sidebar));
 
-    let header = HeaderBar::new();
-    let title = WindowTitle::builder()
-        .title("Overview")
-        .subtitle("Aileron")
-        .build();
-    let title_for_stack = title.clone();
-    stack.connect_visible_child_name_notify(move |stack| {
-        title_for_stack.set_title(match stack.visible_child_name().as_deref() {
-            Some("overview") => "Overview",
-            Some("profiles") => "Profiles",
-            Some("runtimes") => "Runtimes",
-            Some("permissions") => "Permissions",
-            Some("downloads") => "Downloads",
-            Some("activity") => "Activity",
-            _ => "Aileron",
-        });
-    });
-    header.set_title_widget(Some(&title));
-
     let toolbar_view = ToolbarView::new();
-    toolbar_view.add_top_bar(&header);
-    toolbar_view.set_content(Some(&stack));
+    toolbar_view.add_top_bar(&HeaderBar::new());
+    toolbar_view.set_content(Some(stack));
+    let content = NavigationPage::new(&toolbar_view, "Overview");
+    let split = NavigationSplitView::builder()
+        .min_sidebar_width(194.0)
+        .max_sidebar_width(222.0)
+        .sidebar(&NavigationPage::new(&sidebar_view, "Aileron"))
+        .content(&content)
+        .show_content(true)
+        .build();
+    let breakpoint = Breakpoint::new(BreakpointCondition::parse("max-width: 680sp").unwrap());
+    breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
+    window.add_breakpoint(breakpoint);
+    let overlay = libadwaita::ToastOverlay::new();
+    overlay.set_child(Some(&split));
+    window.set_content(Some(&overlay));
 
-    split_view.set_sidebar(Some(&sidebar_view));
-    split_view.set_content(Some(&toolbar_view));
-    window.set_content(Some(&split_view));
+    stack.connect_visible_child_notify(glib::clone!(
+        #[weak]
+        content,
+        move |stack| {
+            if let Some(title) = stack
+                .visible_child()
+                .and_then(|child| stack.page(&child).title())
+            {
+                content.set_title(&title);
+            }
+        }
+    ));
+    sidebar.connect_activated(glib::clone!(
+        #[weak]
+        split,
+        move |_| split.set_show_content(true)
+    ));
+    let visit = gio::SimpleAction::new("visit", Some(glib::VariantTy::STRING));
+    visit.connect_activate(glib::clone!(
+        #[weak]
+        split,
+        #[weak]
+        stack,
+        move |_, target| {
+            if let Some(name) = target.and_then(|v| v.str()) {
+                stack.set_visible_child_name(name);
+                split.set_show_content(true);
+            }
+        }
+    ));
+    window.add_action(&visit);
 }
