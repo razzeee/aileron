@@ -5,13 +5,13 @@ use gtk4::{Align, Box, Button, Label, Orientation, Spinner, TextBuffer};
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let vbox = super::workspace(
-        "Turn text into a vector",
+        "Turn Text Into a Vector",
         "An embedding represents meaning as numbers. Try a sentence to see the values an app could use for semantic search.",
     );
 
     let input_buffer = TextBuffer::new(None);
     input_buffer.set_text("The quick brown fox jumps over the lazy dog.");
-    vbox.append(&super::editor("Source Text", &input_buffer, true, 100));
+    vbox.append(&super::editor("Source text", &input_buffer, true, 100));
 
     let button_row = Box::new(Orientation::Horizontal, 8);
     let embed_button = Button::builder()

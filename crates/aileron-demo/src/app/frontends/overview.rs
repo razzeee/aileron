@@ -24,7 +24,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         .build();
     copy.append(
         &Label::builder()
-            .label("Try a local model")
+            .label("Try a Local Model")
             .xalign(0.0)
             .wrap(true)
             .css_classes(["title-1"])
@@ -32,7 +32,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
     );
     copy.append(
         &Label::builder()
-            .label("Explore the models on this computer through the desktop portal.")
+            .label("Choose an experiment to run on this computer.")
             .xalign(0.0)
             .wrap(true)
             .build(),
@@ -41,7 +41,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
     root.append(&introduction);
 
     let inputs = PreferencesGroup::builder()
-        .title("Start with an Input")
+        .title("Start With an Input")
         .build();
     let shelf = Box::new(Orientation::Horizontal, 12);
     shelf.set_homogeneous(true);
@@ -57,6 +57,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         .study-speech { background: alpha(#df8d79,.23); }
         .study-vision { background: alpha(#8eabe2,.26); }
         .study-tile { padding: 0; }
+        .experiments row label.subtitle { opacity: max(80%, var(--dim-opacity)); }
     ",
     );
     gtk4::style_context_add_provider_for_display(
@@ -68,7 +69,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         (
             "text",
             "Text",
-            "Summarize or transform a passage",
+            "Summarize or rewrite a passage",
             include_bytes!("../../../data/text-study.svg").as_slice(),
         ),
         (
@@ -80,7 +81,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         (
             "vision",
             "Image",
-            "Read text, find objects or map depth",
+            "Read text or find objects",
             include_bytes!("../../../data/image-study.svg").as_slice(),
         ),
     ] {
@@ -91,12 +92,13 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
             "orientation",
             Some(&Orientation::Horizontal.to_value()),
         );
-        compact.add_setter(&image, "pixel-size", Some(&72.to_value()));
+        compact.add_setter(&image, "pixel-size", Some(&56.to_value()));
         image.add_css_class(&format!("study-{tag}"));
         body.append(&image);
         let copy = Box::builder()
             .orientation(Orientation::Vertical)
             .spacing(4)
+            .valign(Align::Center)
             .margin_top(10)
             .margin_bottom(14)
             .margin_start(14)
@@ -133,30 +135,31 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
 
     let experiments = PreferencesGroup::builder()
         .title("More Experiments")
+        .css_classes(["experiments"])
         .build();
     for (tag, title, subtitle, icon) in [
         (
             "chat",
             "Conversation",
-            "Ask a follow-up that relies on an earlier message.",
+            "Ask a question, then try a follow-up",
             "user-available-symbolic",
         ),
         (
             "reasoning",
             "Reasoning",
-            "Compare an answer with the model’s reasoning.",
+            "Compare the model’s reasoning with its answer",
             "dialog-question-symbolic",
         ),
         (
             "tools",
             "Tool Calls",
-            "Let a model request a tool and inspect the exchange.",
+            "Review a tool request and decide whether to run it",
             "applications-system-symbolic",
         ),
         (
             "embed",
             "Embeddings",
-            "Turn a passage into a vector and inspect its values.",
+            "See how a model represents text as numbers",
             "view-grid-symbolic",
         ),
     ] {

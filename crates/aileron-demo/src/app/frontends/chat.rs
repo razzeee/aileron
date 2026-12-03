@@ -84,11 +84,11 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     let clear_button = Button::builder()
         .icon_name("edit-clear-all-symbolic")
-        .tooltip_text("Clear conversation and memory")
+        .tooltip_text("Clear Conversation and Memory")
         .build();
     let choose_image_button = Button::builder()
         .icon_name("mail-attachment-symbolic")
-        .tooltip_text("Attach an image")
+        .tooltip_text("Attach an Image")
         .build();
     input_row.append(&choose_image_button);
     input_row.append(&input_entry);
@@ -99,7 +99,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let attachment_row = Box::new(Orientation::Horizontal, 8);
     let clear_image_button = Button::builder()
         .icon_name("edit-clear-symbolic")
-        .tooltip_text("Remove attached image")
+        .tooltip_text("Remove Attached Image")
         .build();
     clear_image_button.set_sensitive(false);
     let attachment_label = Label::builder()
@@ -129,7 +129,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let clear_image_button = clear_image_button.clone();
         let overlay = overlay.downgrade();
         choose_image_button.connect_clicked(move |button| {
-            let dialog = FileDialog::builder().title("Choose chat image").build();
+            let dialog = FileDialog::builder().title("Choose Chat Image").build();
             let selected_image = selected_image.clone();
             let attachment_label = attachment_label.clone();
             let clear_image_button = clear_image_button.clone();
@@ -405,7 +405,7 @@ fn render_chat(chat_box: &Box, history: &[ChatMessage], pending_assistant: Optio
     if history.is_empty() && pending_assistant.is_none() {
         let empty_state = libadwaita::StatusPage::builder()
             .icon_name("user-available-symbolic")
-            .title("Start a conversation")
+            .title("Start a Conversation")
             .description("Tell the model a detail, then ask a follow-up that uses it. Clearing the conversation also clears its memory.")
             .vexpand(true).build();
         chat_box.append(&empty_state);

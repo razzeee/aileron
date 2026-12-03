@@ -21,7 +21,7 @@ enum PromptEditMode {
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let page = super::workspace(
-        "Explore an image",
+        "Explore an Image",
         "Choose a PNG or JPEG to read its text, identify objects or estimate depth.",
     );
     let vbox = Box::new(Orientation::Vertical, 12);
@@ -84,8 +84,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .label("Prompt mode: Add points")
         .xalign(0.0)
         .build();
-    let add_prompt_button = Button::with_label("Add points");
-    let remove_prompt_button = Button::with_label("Remove points");
+    let add_prompt_button = Button::with_label("Add Points");
+    let remove_prompt_button = Button::with_label("Remove Points");
     prompt_mode_row.append(&prompt_mode_label);
     prompt_mode_row.append(&add_prompt_button);
     prompt_mode_row.append(&remove_prompt_button);
@@ -389,7 +389,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
         choose_button.connect_clicked(move |button| {
-            let dialog = FileDialog::builder().title("Choose image").build();
+            let dialog = FileDialog::builder().title("Choose Image").build();
             let selected_image = selected_image.clone();
             let selected_image_size = selected_image_size.clone();
             let selected_label = selected_label.clone();

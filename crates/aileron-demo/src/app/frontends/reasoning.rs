@@ -131,7 +131,7 @@ fn selection(dropdown: &DropDown) -> Option<String> {
 
 pub(crate) fn build_page() -> gtk4::Widget {
     let root = super::workspace(
-        "Look inside an answer",
+        "Look Inside an Answer",
         "Check which reasoning controls the assigned model supports, then try a question.",
     );
     let load = Button::builder()
