@@ -1,98 +1,62 @@
 # Aileron
 
-Aileron lets Linux apps use local models through the desktop portal. The user
-chooses which model profile handles each task and which apps can use it. The
-daemon fetches model files and runtime images. Inference runs in OCI containers
-without network access. Aileron is an early prototype that uses the patched
-`xdg-desktop-portal` in this repository.
+Linux apps ask the desktop portal for a task such as `language.summarize`.
+The user chooses the model and which apps can use it. Keep model names and
+file paths out of app requests. The daemon downloads models and runtime
+images at installation. Inference must work without network access.
 
-## What to preserve
+## Which interface to change
 
-- **Permissions.** Preserve app identity, permission checks, and revocation in
-  the portal and daemon. Enforce permissions outside the UI.
-- **Local inference.** Keep runtime images usable without network access and
-  model artifacts read-only inside the container.
-- **Inference latency.** Check startup time, time to first visible output, and
-  delays during streaming or cancellation. Use the existing file descriptor
-  transport to avoid buffering or copying large media unnecessarily.
-- **Component responsibilities.** Keep policy in the daemon and app identity
-  and D-Bus request handling in the portal frontend. Keep engine-specific
-  behavior in runtime adapters. Keep the daemon and portal usable without the
-  management UI.
+- **Apps and the demo** use the public D-Bus interfaces in the patched
+  [`xdg-desktop-portal` submodule](xdg-desktop-portal). Start with the
+  [app developer guide](docs/app-developer-guide.md) for task names, sandbox
+  entitlements, and request signals. An entitlement and the user's consent
+  are separate checks. Test both when changing access to a task.
+- **The management app** uses the [daemon's Varlink interfaces](crates/aileron-varlink/varlink)
+  to install profiles, assign tasks, and change permissions. Keep those
+  operations available when the GTK app is closed.
+- **Runtime adapters** use a [private Varlink protocol](docs/runtime-protocol.md).
+  Keep engine-specific behavior in the adapter. When changing a wire message,
+  check the daemon and the affected Rust and Python adapters against the
+  [shared interface](crates/aileron-runtime-wire/aileron.Runtime.varlink).
+  Pass media as sealed file descriptors and mount model files read-only.
 
-## Protect the live desktop
+For catalog or installation changes, check both user-installed and
+distribution-packaged models and runtimes. The [packaging guide](docs/distro-packaging.md)
+defines their lookup order and which files belong to the user.
 
-- Use the [private portal test stack](tests/portal/README.md) for automated
-  portal tests. It uses private D-Bus buses, a separate daemon socket, temporary
-  data directories, and a stub runtime. Leave the user's models, assignments,
-  permissions, and container store alone.
-- Use a disposable graphical login for tests that replace the session portal
-  or stop the installed daemon. The [development setup](docs/development.md)
-  has instructions for replacing the portal by hand.
-- Stop only processes you started and identified when launching them. Keep
-  privileged cgroup tests inside the disposable CI container described in the
-  portal test guide.
+## Test without replacing the desktop portal
 
-## Check every affected path
+Run the [portal integration tests](tests/portal/README.md) for changes that
+cross the portal and daemon. They start a private bus and daemon, use temporary
+stores, and run inference with a stub. No model download or service restart
+is necessary. Run the privileged cgroup checks only in the disposable
+container described in the test guide.
 
-- **Interfaces.** Check public D-Bus calls for apps, including the sandboxed
-  demo. Check daemon Varlink calls for management and private runtime Varlink
-  calls for inference. When an interface changes, check its definition and
-  both the caller and the implementation. Include any affected Python adapters.
-- **Tasks and backends.** Check which language, speech, and vision tasks share
-  the changed path. For runtime selection or packaging, account for the
-  affected CPU and GPU variants and user-installed and distro-provided assets.
-- **Reversal and recovery.** Where applicable, exercise grant and revoke, cancel and
-  retry, close and reopen, or install and remove. For lifecycle changes, check
-  active and queued requests and whether a fresh request still works.
-- **UI entry points.** Try the action everywhere the UI offers it. Check what
-  the UI shows after the action and after reversing it.
+The stub cannot test a graphical permission prompt or identify a real Flatpak
+caller. Use the [desktop acceptance test](tests/portal/user-acceptance.md)
+with the sandboxed demo for those changes. If you need to stop a desktop
+service, use a disposable login and follow the [development setup](docs/development.md).
 
-## Where to start
+## Check what happens after the first request
 
-Read the matching reference before changing that area. Interface definitions,
-Cargo manifests, and CI workflows are the sources of truth for schemas,
-features, and check commands.
+- When changing cancellation, close a request while it is running. Check that
+  output stops and the same session can run the next request.
+- When changing revocation, revoke access during inference. Grant it again
+  and check that a new session works while the old handle stays invalid.
+- When changing streaming performance, measure when the caller receives the
+  first output. Check a cold start separately from a request that reuses the
+  container. The [runtime protocol](docs/runtime-protocol.md#generation-latency)
+  explains how to distinguish model startup time from generation time.
 
-| Area | Start here |
-| --- | --- |
-| App-facing tasks, permissions, and sessions | [App developer guide](docs/app-developer-guide.md), interface definitions under `data/` in [the portal submodule](xdg-desktop-portal), [portal tests](tests/portal/README.md) |
-| Daemon API and request lifetime | [`aileron-varlink`](crates/aileron-varlink/varlink), [`aileron-ipc`](crates/aileron-ipc), [`aileron-daemon`](crates/aileron-daemon), [request lifecycle](docs/request-lifecycle.md) |
-| Container protocol and adapters | [Runtime protocol](docs/runtime-protocol.md), [`aileron-runtime-wire`](crates/aileron-runtime-wire), [`aileron-runtime`](crates/aileron-runtime), [`runtimes/`](runtimes) |
-| Tool conversations | [Tool calling](docs/tool-calling.md) |
-| Management UI and sandboxed demo | [`aileron`](crates/aileron), [`aileron-demo`](crates/aileron-demo), [desktop acceptance test](tests/portal/user-acceptance.md) |
-| Model catalog, runtime images, and user services | [`manifests/`](manifests), [distribution packaging](docs/distro-packaging.md), [runtime image workflow](.github/workflows/runtime-images.yml) |
+## Before opening a pull request
 
-`xdg-desktop-portal` is a pinned fork submodule. Check its own guidance and
-repository status before editing it. If the change spans both repositories,
-verify the portal revision and the parent checkout together.
+For Rust changes, run `cargo fmt --all -- --check` and
+`cargo test --locked -p <crate>` for the affected crate. Use the feature flags
+and Clippy command from the matching [CI job](.github/workflows/ci.yml).
+For a bug fix, include a test that fails before the fix when practical.
 
-## Verifying
-
-- Run `cargo test --locked -p <crate>` for the affected Rust crate. Enable the
-  Cargo features needed by the adapter under test. For Rust edits, run
-  `cargo fmt --all -- --check` and the relevant Clippy check. Follow
-  [CI](.github/workflows/ci.yml) for Python adapters, image checks, and native
-  dependencies. The GTK crates have a separate CI job.
-- Add a regression test for bug fixes where practical. Show what failed
-  before the fix. In asynchronous lifecycle tests, wait for an observable
-  event instead of sleeping for a fixed time.
-- Use the stub stack for portal, permission, and lifecycle changes. Use a real
-  model or image when the behavior depends on it. For visible GTK changes,
-  exercise the flow in a GNOME Wayland session and check the affected window
-  sizes and color schemes. Report which paths and checks ran and any blockers.
-
-## Documentation and pull requests
-
-- Update existing guidance when behavior changes. Put app-facing contract
-  guidance in the app developer guide, deployment steps in the packaging
-  guide, and cross-component constraints in the relevant design doc. Link to
-  code and tests instead of restating them.
-- Keep plans, scratch files, and PR-only captures outside the checkout.
-  Leave short code comments for constraints the code cannot show.
-- Open a pull request only when asked. Keep it to one problem. Use a title
-  consistent with the repository's history and explain how you fixed and
-  tested the change. Attach comparable screenshots before and after visible
-  changes. Use short recordings for motion or timing changes.
-
-Adapted from [T3 Code's agent guide](https://github.com/pingdotgg/t3code/blob/main/AGENTS.md).
+Open a pull request only when asked. Say which checks ran and which you
+skipped. For GTK changes, exercise the affected action in a GNOME Wayland
+session. Attach before and after screenshots to the pull request, or a short
+recording when the change affects motion or timing.
