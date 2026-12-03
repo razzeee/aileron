@@ -14,6 +14,8 @@ use libadwaita::{ActionRow, AlertDialog, EntryRow, PreferencesGroup, Preferences
 use super::downloads_page::DownloadsMsg;
 use super::{RefreshGeneration, source_label};
 
+const LIBRARY_PAGE_SIZE: usize = 24;
+
 pub fn build_pages(
     downloads: relm4::Sender<DownloadsMsg>,
     models_changed: Rc<dyn Fn()>,
@@ -100,7 +102,9 @@ pub fn build_pages(
         library_profiles: Rc::new(RefCell::new(None)),
         library_query: Rc::new(RefCell::new(String::new())),
         library_type_filter: Rc::new(Cell::new(LibraryTypeFilter::All)),
+        library_limit: Rc::new(Cell::new(LIBRARY_PAGE_SIZE)),
         library_refresh_generation: RefreshGeneration::default(),
+        assignments: AssignmentQueue::default(),
         models_changed,
     };
 
@@ -125,6 +129,7 @@ pub fn build_pages(
         let lists = lists.clone();
         library_search.connect_search_changed(move |search| {
             *lists.library_query.borrow_mut() = search.text().to_string();
+            lists.library_limit.set(LIBRARY_PAGE_SIZE);
             render_cached_library_list(&lists);
         });
     }
@@ -135,6 +140,7 @@ pub fn build_pages(
             lists
                 .library_type_filter
                 .set(LibraryTypeFilter::from_selected(dropdown.selected()));
+            lists.library_limit.set(LIBRARY_PAGE_SIZE);
             render_cached_library_list(&lists);
         });
     }
@@ -167,8 +173,18 @@ struct ModelLists {
     library_profiles: Rc<RefCell<Option<Vec<aileron_varlink::aileron_Models::CatalogProfileInfo>>>>,
     library_query: Rc<RefCell<String>>,
     library_type_filter: Rc<Cell<LibraryTypeFilter>>,
+    library_limit: Rc<Cell<usize>>,
     library_refresh_generation: RefreshGeneration,
+    assignments: AssignmentQueue,
     models_changed: Rc<dyn Fn()>,
+}
+
+impl ModelLists {
+    fn toast_overlay(&self) -> Option<libadwaita::ToastOverlay> {
+        self.library
+            .ancestor(libadwaita::ToastOverlay::static_type())
+            .and_downcast()
+    }
 }
 
 #[derive(Clone)]
@@ -337,14 +353,15 @@ fn show_url_install_dialog(window: Option<&gtk4::Window>, lists: ModelLists) {
 fn refresh_library_list(lists: &ModelLists) {
     let library = &lists.library;
     let generation = lists.library_refresh_generation.begin();
-    *lists.library_profiles.borrow_mut() = None;
-    while let Some(child) = library.first_child() {
-        library.remove(&child);
+    if lists.library_profiles.borrow().is_none() {
+        while let Some(child) = library.first_child() {
+            library.remove(&child);
+        }
+        let row = ActionRow::new();
+        row.set_title("Loading profile library");
+        row.set_subtitle("Scoring profiles against this machine.");
+        library.append(&row);
     }
-    let row = ActionRow::new();
-    row.set_title("Loading profile library");
-    row.set_subtitle("Scoring profiles against this machine.");
-    library.append(&row);
 
     let lists = lists.clone();
     glib::spawn_future_local(async move {
@@ -372,15 +389,14 @@ fn render_library_list(
     lists: &ModelLists,
     profiles: Result<aileron_varlink::aileron_Models::ListCatalog_Reply, String>,
 ) {
-    let library = &lists.library;
-    while let Some(child) = library.first_child() {
-        library.remove(&child);
-    }
-
     let mut profiles = match profiles {
         Ok(reply) => reply.profiles,
         Err(reason) => {
             *lists.library_profiles.borrow_mut() = None;
+            let library = &lists.library;
+            while let Some(child) = library.first_child() {
+                library.remove(&child);
+            }
             let row = ActionRow::new();
             row.set_title("Profile library unavailable");
             row.set_subtitle(&reason);
@@ -420,7 +436,7 @@ fn render_cached_library_list(lists: &ModelLists) {
 }
 
 fn append_library_page(lists: &ModelLists, offset: usize) {
-    const PAGE_SIZE: usize = 24;
+    let limit = lists.library_limit.get();
     let library = &lists.library;
     let cached = lists.library_profiles.borrow();
     let Some(profiles) = cached.as_ref() else {
@@ -452,7 +468,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         return;
     }
 
-    for profile in matching_profiles.by_ref().take(PAGE_SIZE).cloned() {
+    for profile in matching_profiles.by_ref().take(limit - offset).cloned() {
         let row = ActionRow::new();
         row.set_use_markup(false);
         row.set_title(&profile.profile_id);
@@ -537,9 +553,9 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         let lists = lists.clone();
         more.connect_activated(move |row| {
             lists.library.remove(row);
-            let next = offset + PAGE_SIZE;
-            append_library_page(&lists, next);
-            if let Some(first) = lists.library.row_at_index(next as i32) {
+            lists.library_limit.set(limit + LIBRARY_PAGE_SIZE);
+            append_library_page(&lists, limit);
+            if let Some(first) = lists.library.row_at_index(limit as i32) {
                 first.grab_focus();
             }
         });
@@ -1201,11 +1217,7 @@ fn run_profile_install(
             Ok(Ok((auto_assigned, conflicts))) => {
                 if !conflicts.is_empty() {
                     show_pull_result_dialog(window.as_ref(), auto_assigned, conflicts, lists);
-                } else if let Some(overlay) = lists
-                    .library
-                    .ancestor(libadwaita::ToastOverlay::static_type())
-                    .and_downcast::<libadwaita::ToastOverlay>()
-                {
+                } else if let Some(overlay) = lists.toast_overlay() {
                     overlay.add_toast(
                         libadwaita::Toast::builder()
                             .title("Profile installed")
@@ -2067,6 +2079,24 @@ fn asr_quality_rank(profile: &aileron_varlink::aileron_Models::CatalogProfileInf
     }
 }
 
+#[derive(Clone, Default)]
+struct AssignmentQueue {
+    last_batch: Rc<Cell<Option<glib::JoinHandle<()>>>>,
+}
+
+impl AssignmentQueue {
+    fn submit(&self, batch: impl Future<Output = ()> + 'static) {
+        let previous = self.last_batch.take();
+        let current = glib::spawn_future_local(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            batch.await;
+        });
+        self.last_batch.set(Some(current));
+    }
+}
+
 fn assign_tasks(
     assignments: Vec<(String, String)>,
     lists: ModelLists,
@@ -2075,7 +2105,8 @@ fn assign_tasks(
     if assignments.is_empty() {
         return;
     }
-    glib::spawn_future_local(async move {
+    let task_count = assignments.len();
+    lists.assignments.clone().submit(async move {
         let result = gio::spawn_blocking(move || {
             use aileron_varlink::aileron_Models::VarlinkClientInterface;
             let conn = aileron_ipc::client::connect()
@@ -2102,8 +2133,18 @@ fn assign_tasks(
         .await
         .unwrap_or_else(|_| Err("Assignment task failed.".into()));
         refresh_model_page(&lists);
-        if let Err(reason) = result {
-            show_message(window.as_ref(), "Assign failed", &reason);
+        match result {
+            Ok(()) => {
+                if let Some(overlay) = lists.toast_overlay() {
+                    let message = if task_count == 1 {
+                        "1 task assigned".into()
+                    } else {
+                        format!("{task_count} tasks assigned")
+                    };
+                    overlay.add_toast(libadwaita::Toast::new(&message));
+                }
+            }
+            Err(reason) => show_message(window.as_ref(), "Assign failed", &reason),
         }
     });
 }
@@ -2359,6 +2400,32 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn later_assignments_wait_for_an_unfinished_batch() {
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let queue = AssignmentQueue::default();
+                let (release, waiting) = relm4::channel();
+                let applied = Rc::new(RefCell::new(Vec::new()));
+                let first = applied.clone();
+                queue.submit(async move {
+                    waiting.recv().await.unwrap();
+                    first.borrow_mut().push("first");
+                });
+                for profile in ["second", "third"] {
+                    let applied = applied.clone();
+                    queue.submit(async move { applied.borrow_mut().push(profile) });
+                }
+                while context.iteration(false) {}
+                assert!(applied.borrow().is_empty());
+                release.emit(());
+                while context.iteration(false) {}
+                assert_eq!(*applied.borrow(), ["first", "second", "third"]);
+            })
+            .unwrap();
+    }
 
     #[test]
     fn incomplete_install_stream_is_not_a_success() {

@@ -552,7 +552,7 @@ fn runtime_download_runtime_id(profile_id: &str) -> Option<String> {
 fn catalog_profile_runtime_ids() -> HashMap<String, String> {
     use aileron_varlink::aileron_Models::VarlinkClientInterface;
 
-    aileron_ipc::client::connect()
+    aileron_ipc::client::connect_with_timeout(std::time::Duration::from_secs(3))
         .map_err(|e| e.to_string())
         .and_then(|conn| {
             let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
