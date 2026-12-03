@@ -106,8 +106,8 @@ def main():
     sys.path.insert(0, str(source))
     import dbus
     if args.systemone:
-        # A cold CPU run spends this budget on both model loading and inference.
-        os.environ.setdefault("XDP_DBUS_TIMEOUT", "360000")
+        cold_classification_timeout_ms = 6 * 60 * 1000
+        os.environ.setdefault("XDP_DBUS_TIMEOUT", str(cold_classification_timeout_ms))
     import tests.xdp_utils as xdp
 
     app_id = "org.aileron.StackTest"
