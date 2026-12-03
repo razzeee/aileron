@@ -8,6 +8,38 @@ pub(crate) use audio::{AudioFormat, PcmFanout, PcmSink, PwPlayback, WavSink};
 use anyhow::{Result, bail};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
+
+pub(crate) struct SpeechWorker {
+    phrases: Sender<String>,
+    thread: JoinHandle<Result<()>>,
+}
+
+impl SpeechWorker {
+    pub(crate) fn start(
+        synthesize: impl FnOnce(Receiver<String>) -> Result<()> + Send + 'static,
+    ) -> Self {
+        let (phrases, receiver) = mpsc::channel();
+        let thread = std::thread::spawn(move || synthesize(receiver));
+        Self { phrases, thread }
+    }
+
+    pub(crate) fn queue(&self, phrase: String) {
+        let _ = self.phrases.send(phrase);
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.thread.is_finished()
+    }
+
+    pub(crate) fn finish(self) -> Result<()> {
+        drop(self.phrases);
+        self.thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("speech worker ended without a result"))?
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct CancellationToken(Arc<AtomicBool>);
@@ -102,6 +134,22 @@ mod tests {
     }
 
     struct CollectSink(Arc<Mutex<Vec<u8>>>);
+
+    #[test]
+    fn queues_summary_phrases_while_speech_is_stalled() {
+        let (resume, paused) = mpsc::channel();
+        let worker = SpeechWorker::start(move |phrases| {
+            paused.recv_timeout(std::time::Duration::from_secs(2))?;
+            let spoken: Vec<_> = phrases.into_iter().collect();
+            assert_eq!(spoken, (0..16).map(|i| i.to_string()).collect::<Vec<_>>());
+            Ok(())
+        });
+        for i in 0..16 {
+            worker.queue(i.to_string());
+        }
+        resume.send(()).unwrap();
+        worker.finish().unwrap();
+    }
 
     impl PcmSink for CollectSink {
         fn start(&mut self, _format: &AudioFormat) -> Result<()> {

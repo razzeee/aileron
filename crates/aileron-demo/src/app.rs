@@ -935,31 +935,25 @@ fn summarize_streaming(
     let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
 
     let speech_worker = speech_output.map(|output| {
-        let (phrase_tx, phrase_rx) = std::sync::mpsc::sync_channel::<String>(8);
-        let (result_tx, result_rx) = std::sync::mpsc::channel();
         let speech_cancel = cancel.clone();
         let speech_status = tx.clone();
-        std::thread::spawn(move || {
-            let result = (|| -> anyhow::Result<()> {
-                let synthesizer = tts::SpielSpeaker::new()?;
-                let mut sinks: Vec<Box<dyn tts::PcmSink>> = vec![Box::new(PwPlayback::new())];
-                if let Some(path) = output.wav_path {
-                    sinks.push(Box::new(WavSink::new(path)));
-                }
-                speech_status.send(DemoEvent::Status(
-                    "Waiting for the first phrase to read aloud...".into(),
-                ))?;
-                run_ordered_synthesis(
-                    phrase_rx,
-                    synthesizer,
-                    PcmFanout::new(sinks, 8),
-                    speech_cancel,
-                    output.keep_partial,
-                )
-            })();
-            let _ = result_tx.send(result);
-        });
-        (phrase_tx, result_rx)
+        tts::SpeechWorker::start(move |phrase_rx| {
+            let synthesizer = tts::SpielSpeaker::new()?;
+            let mut sinks: Vec<Box<dyn tts::PcmSink>> = vec![Box::new(PwPlayback::new())];
+            if let Some(path) = output.wav_path {
+                sinks.push(Box::new(WavSink::new(path)));
+            }
+            speech_status.send(DemoEvent::Status(
+                "Waiting for the first phrase to read aloud...".into(),
+            ))?;
+            run_ordered_synthesis(
+                phrase_rx,
+                synthesizer,
+                PcmFanout::new(sinks, 8),
+                speech_cancel,
+                output.keep_partial,
+            )
+        })
     });
 
     let options = generation_options(512, "", "");
@@ -975,7 +969,7 @@ fn summarize_streaming(
                 TextEvent::Loading(message) => tx.send(DemoEvent::Status(message))?,
                 TextEvent::Token { text, done } => {
                     tx.send(DemoEvent::Token(text.clone()))?;
-                    if let (Some(buffer), Some((phrase_tx, result_rx))) =
+                    if let (Some(buffer), Some(worker)) =
                         (phrase_buffer.borrow_mut().as_mut(), &speech_worker)
                     {
                         let now = Instant::now();
@@ -984,7 +978,7 @@ fn summarize_streaming(
                             phrases.extend(buffer.finish(now));
                         }
                         for phrase in phrases {
-                            send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?;
+                            worker.queue(phrase.text);
                         }
                     }
                 }
@@ -997,6 +991,12 @@ fn summarize_streaming(
             if cancel.is_cancelled() {
                 anyhow::bail!("language and speech request cancelled");
             }
+            if speech_worker
+                .as_ref()
+                .is_some_and(tts::SpeechWorker::is_finished)
+            {
+                break;
+            }
             let wait = phrase_buffer
                 .borrow()
                 .as_ref()
@@ -1007,8 +1007,10 @@ fn summarize_streaming(
             tokio::select! {
                 result = &mut response => { result?; break; }
                 _ = tokio::time::sleep(wait) => {
-                    if let (Some(buffer), Some((phrase_tx, result_rx))) = (phrase_buffer.borrow_mut().as_mut(), &speech_worker) {
-                        for phrase in buffer.flush_due(Instant::now()) { send_phrase(phrase_tx, result_rx, phrase.text, &cancel)?; }
+                    if let (Some(buffer), Some(worker)) = (phrase_buffer.borrow_mut().as_mut(), &speech_worker) {
+                        for phrase in buffer.flush_due(Instant::now()) {
+                            worker.queue(phrase.text);
+                        }
                     }
                 }
             }
@@ -1016,42 +1018,13 @@ fn summarize_streaming(
         anyhow::Ok(())
     })?;
 
-    if let Some((phrase_tx, result_rx)) = speech_worker {
-        drop(phrase_tx);
-        result_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("speech worker ended without a result"))??;
+    if let Some(worker) = speech_worker {
+        worker.finish()?;
     }
     block_on(session.close())?;
     cancel_on_drop.disarm();
     tx.send(DemoEvent::Done)?;
     Ok(())
-}
-
-fn send_phrase(
-    sender: &std::sync::mpsc::SyncSender<String>,
-    result: &std::sync::mpsc::Receiver<anyhow::Result<()>>,
-    mut phrase: String,
-    cancel: &CancellationToken,
-) -> anyhow::Result<()> {
-    loop {
-        if cancel.is_cancelled() {
-            anyhow::bail!("language and speech request cancelled");
-        }
-        match sender.try_send(phrase) {
-            Ok(()) => return Ok(()),
-            Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                phrase = returned;
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                if let Ok(Err(error)) = result.recv() {
-                    return Err(error);
-                }
-                anyhow::bail!("speech worker stopped");
-            }
-        }
-    }
 }
 
 fn stream_language_text(
