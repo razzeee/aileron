@@ -1346,16 +1346,8 @@ fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRunti
 
 fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result<i64> {
     let mut keys = HashSet::new();
-    for entry in runtime_rootfs_entries(system)? {
-        let entry = entry?;
-        let metadata = match std::fs::metadata(entry.path()) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
-        };
-        if metadata.is_dir() {
-            keys.insert(entry.file_name());
-        }
+    for entry in runtime_rootfs_directories(system)? {
+        keys.insert(entry.file_name());
     }
     for entry in runtime_rootfs_entries(user)? {
         let key = entry?.file_name();
@@ -1618,13 +1610,23 @@ fn runtime_rootfs_entries(
     Ok(entries.into_iter().flatten())
 }
 
-fn stored_runtime_images(store: &Path, source: &str) -> anyhow::Result<Vec<StoredRuntimeImage>> {
+fn runtime_rootfs_directories(store: &Path) -> std::io::Result<Vec<std::fs::DirEntry>> {
     let mut images = Vec::new();
     for entry in runtime_rootfs_entries(store)? {
         let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_dir() => images.push(entry),
+            Ok(_) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
         }
+    }
+    Ok(images)
+}
+
+fn stored_runtime_images(store: &Path, source: &str) -> anyhow::Result<Vec<StoredRuntimeImage>> {
+    let mut images = Vec::new();
+    for entry in runtime_rootfs_directories(store)? {
         let image_id = entry.file_name().to_string_lossy().to_string();
         let metadata =
             read_runtime_rootfs_metadata(store, &image_id, &entry.path()).unwrap_or_default();
@@ -1640,7 +1642,8 @@ fn stored_runtime_images(store: &Path, source: &str) -> anyhow::Result<Vec<Store
             .unwrap_or_else(|| image_ref_variant(&image_ref).unwrap_or_default());
         let runtime_id = metadata.runtime_id.unwrap_or_default();
         let digest = metadata.digest;
-        let size_bytes = directory_size_bytes(&entry.path())
+        // Follow the rootfs entry itself, but never symlinks inside the image.
+        let size_bytes = directory_size_bytes(&entry.path().join("."))
             .unwrap_or(0)
             .min(i64::MAX as u64) as i64;
         images.push(StoredRuntimeImage {
@@ -3926,9 +3929,15 @@ mod tests {
         assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 2);
         let packaged = root.path().join("packaged");
         std::fs::create_dir(&packaged).unwrap();
+        std::fs::write(packaged.join("payload"), b"abc").unwrap();
         std::os::unix::fs::symlink(&packaged, user.join("rootfs/user-linked")).unwrap();
         std::os::unix::fs::symlink(&packaged, system.join("rootfs/system-linked")).unwrap();
         assert_eq!(count_installed_runtime_images(&user, &system).unwrap(), 4);
+        let images = stored_runtime_images(&system, "system").unwrap();
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().any(|image| image.image_id == "system-linked"
+            && image.source == "system"
+            && image.size_bytes == 3));
         let journal = activation_journal(&user, "gpu");
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
         std::fs::write(journal, b"").unwrap();
