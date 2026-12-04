@@ -62,7 +62,9 @@ Environment=XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL=Language1,SpokenLanguage1,Vis
 
 If the frontend already enables other experimental portals, include their names in the same comma-separated value. Run `systemctl --user daemon-reload` and restart `xdg-desktop-portal.service` for the setting to take effect. Setting it on `aileron-daemon` or in the app sandbox does not enable the interfaces.
 
-For interactive model permission prompts, install a desktop portal backend that implements `org.freedesktop.impl.portal.Access`. Ensure the desktop's `portals.conf` selects it for that interface. The frontend calls the backend's `AccessDialog` method when a task needs a new permission decision.
+For interactive model permission prompts, select a backend in `portals.conf` that implements `org.freedesktop.impl.portal.Access` and returns boolean `AccessDialog` choices. The checkbox records allow or deny only when the user saves; dismissing the dialog leaves consent unchanged.
+
+On Plasma, require `xdg-desktop-portal-kde` **6.4.0 or newer** if using the KDE Access backend. KDE 6.3.5 ignores choices. On older installations, install `xdg-desktop-portal-gtk` and set `org.freedesktop.impl.portal.Access=gtk` in the `[preferred]` section of the desktop's `portals.conf`. Leave the other backend selections in place and restart the portal frontend.
 
 On upgrade, retire the old `aileron-portal` binary, its user unit and D-Bus activation file, and its model portal descriptor and preference entries. Preserve preferences for unrelated desktop portals.
 

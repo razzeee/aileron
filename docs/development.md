@@ -4,7 +4,7 @@ Run these commands from the repository root. You need Rust, `pkg-config`,
 D-Bus development headers, GTK 4 and libadwaita development headers. The
 daemon needs `skopeo` to fetch images and `crun` to run them. To test
 permission prompts, run in a graphical login with a portal backend that
-implements `org.freedesktop.impl.portal.Access`.
+supports [AccessDialog choices](distro-packaging.md) (KDE backend 6.4.0 or newer).
 
 ## Start the daemon
 
@@ -23,8 +23,8 @@ and select **Classify** on the demo’s Text page.
 
 Run `./target/release/aileronctl doctor` in the same login as the app, or select
 **Overview → Copy Diagnostics** in the manager. Both check the active portal,
-the prompt helper on the frontend's startup `PATH` when accessible, and local
-OCI tools. They ask the daemon how many runtime images are installed and which
+whether it selected an Access backend, and local OCI tools. This check does
+not open a dialog or verify choice support. They ask the daemon how many runtime images are installed and which
 tasks have a profile and runtime available to the manager. Neither downloads
 a model, starts a session, or sends the report anywhere. The report omits
 paths, model and app IDs, and raw service errors. The CLI exits with status 1
