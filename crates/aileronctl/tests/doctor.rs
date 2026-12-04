@@ -25,7 +25,7 @@ fn missing_services_still_report_local_checks() {
     let runtime = tempfile::tempdir().unwrap();
     let report = doctor(runtime.path());
     assert!(report.contains("session bus unreachable"));
-    assert!(report.contains("portal PATH not checked"));
+    assert!(report.contains("Access backend not checked"));
     assert!(report.contains("crun: missing"));
     assert!(report.contains("Daemon: unreachable"));
     assert!(report.contains("runtime availability not checked"));

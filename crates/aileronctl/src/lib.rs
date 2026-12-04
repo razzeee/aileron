@@ -1,13 +1,9 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fmt::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aileron_varlink::{SUPPORTED_USE_CASES, inference, models};
 use gio::{DBusCallFlags, DBusNodeInfo, glib};
-use glib::variant::ToVariant;
 
 pub const MANAGER_APP_ID: &str = "io.github.razzeee.aileron";
 
@@ -53,7 +49,7 @@ fn check_portal(report: &mut Report) {
             "Desktop portal: session bus unreachable; model interfaces not checked.",
             "Run the check inside the same graphical login as the app.",
         );
-        report.line("Permission prompt helper: portal PATH not checked (no session bus).");
+        report.line("Permission prompts: Access backend not checked (no session bus).");
         return;
     };
     let reply = bus.call_sync(
@@ -78,7 +74,6 @@ fn check_portal(report: &mut Report) {
             "Check systemctl --user status xdg-desktop-portal.service and restart the patched frontend.",
         ),
     }
-    check_prompt_helpers(report, &bus);
 }
 
 fn report_interfaces(report: &mut Report, node: &DBusNodeInfo) {
@@ -98,55 +93,16 @@ fn report_interfaces(report: &mut Report, node: &DBusNodeInfo) {
             &format!("Install the patched xdg-desktop-portal frontend. Include {} in XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL on the frontend service, preserving other entries. Run systemctl --user daemon-reload and systemctl --user restart xdg-desktop-portal.service.", PORTALS.join(",")),
         );
     }
-}
-
-fn check_prompt_helpers(report: &mut Report, bus: &gio::DBusConnection) {
-    let helpers = bus
-        .call_sync(
-            Some("org.freedesktop.DBus"),
-            "/org/freedesktop/DBus",
-            "org.freedesktop.DBus",
-            "GetConnectionUnixProcessID",
-            Some(&(DESKTOP_PORTAL,).to_variant()),
-            Some(glib::VariantTy::new("(u)").unwrap()),
-            DBusCallFlags::NONE,
-            TIMEOUT.as_millis() as i32,
-            gio::Cancellable::NONE,
-        )
-        .ok()
-        .and_then(|reply| reply.get::<(u32,)>())
-        .and_then(|(pid,)| portal_prompt_helpers(&PathBuf::from(format!("/proc/{pid}"))));
-    match helpers {
-        Some(names) if names.is_empty() => report.problem(
-            "Permission prompt helper: neither zenity nor kdialog found on the portal's PATH.",
-            "Install zenity or kdialog on the portal frontend's PATH and restart the frontend.",
-        ),
-        Some(names) => report.line(&format!("Permission prompt helper on the portal's PATH: {}.", names.join(", "))),
-        None => report.line("Permission prompt helper: portal PATH could not be inspected. Verify that the frontend can run zenity or kdialog."),
+    // The pinned frontend exports Camera only after selecting an Access backend.
+    // Checking the interface does not request camera access or display a dialog.
+    if node
+        .lookup_interface("org.freedesktop.portal.Camera")
+        .is_some()
+    {
+        report.line("Permission prompts: frontend selected an Access backend.");
+    } else {
+        report.line("Permission prompts: could not confirm an Access backend. Check the desktop's portals.conf selection for org.freedesktop.impl.portal.Access.");
     }
-}
-
-fn portal_prompt_helpers(proc_dir: &Path) -> Option<Vec<&'static str>> {
-    let environment = std::fs::read(proc_dir.join("environ")).ok()?;
-    std::fs::metadata(proc_dir.join("root")).ok()?;
-    let path = environment
-        .split(|&b| b == 0)
-        .find_map(|s| s.strip_prefix(b"PATH="))?;
-    let dirs: Vec<_> = std::env::split_paths(OsStr::from_bytes(path))
-        .map(|dir| match dir.strip_prefix("/") {
-            Ok(relative) => proc_dir.join("root").join(relative),
-            Err(_) => proc_dir.join("cwd").join(dir),
-        })
-        .collect();
-    Some(
-        ["zenity", "kdialog"]
-            .into_iter()
-            .filter(|name| {
-                dirs.iter()
-                    .any(|dir| glib::find_program_in_path(dir.join(name)).is_some())
-            })
-            .collect(),
-    )
 }
 
 fn check_local_oci_tools(report: &mut Report) {
@@ -282,21 +238,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prompt_helpers_follow_the_frontends_path() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let proc = tempfile::tempdir().unwrap();
-        let bin = proc.path().join("root/helpers");
-        std::fs::create_dir_all(&bin).unwrap();
-        std::fs::write(bin.join("zenity"), b"").unwrap();
-        std::fs::set_permissions(bin.join("zenity"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        let env = proc.path().join("environ");
-        assert_eq!(portal_prompt_helpers(proc.path()), None);
-        std::fs::write(&env, b"PATH=/other\0").unwrap();
-        assert_eq!(portal_prompt_helpers(proc.path()), Some(vec![]));
-        std::fs::write(&env, b"OTHER=private\0PATH=/helpers\0").unwrap();
-        assert_eq!(portal_prompt_helpers(proc.path()), Some(vec!["zenity"]));
+    fn detects_selected_access_backend_without_opening_a_dialog() {
+        let node =
+            DBusNodeInfo::for_xml("<node><interface name='org.freedesktop.portal.Camera'/></node>")
+                .unwrap();
+        let mut report = Report::new();
+        report_interfaces(&mut report, &node);
+        assert!(report.text.contains("selected an Access backend"));
     }
 
     #[test]
@@ -312,6 +260,7 @@ mod tests {
         let mut report = Report::new();
         report_interfaces(&mut report, &node);
         assert!(report.needs_attention);
+        assert!(report.text.contains("could not confirm an Access backend"));
         assert!(report.text.contains("Language1: exposed"));
         assert!(report.text.contains("SpokenLanguage1: not exposed"));
         assert!(report.text.contains("Vision1: not exposed"));
