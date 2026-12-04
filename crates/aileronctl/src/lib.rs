@@ -101,7 +101,10 @@ fn report_interfaces(report: &mut Report, node: &DBusNodeInfo) {
     {
         report.line("Permission prompts: frontend selected an Access backend.");
     } else {
-        report.line("Permission prompts: could not confirm an Access backend. Check the desktop's portals.conf selection for org.freedesktop.impl.portal.Access.");
+        report.problem(
+            "Permission prompts: could not confirm an Access backend.",
+            "Select a backend that supports AccessDialog choices for org.freedesktop.impl.portal.Access in portals.conf and restart the frontend.",
+        );
     }
 }
 
@@ -245,6 +248,23 @@ mod tests {
         let mut report = Report::new();
         report_interfaces(&mut report, &node);
         assert!(report.text.contains("selected an Access backend"));
+    }
+
+    #[test]
+    fn missing_access_backend_alone_requires_attention() {
+        let node = DBusNodeInfo::for_xml(
+            "<node>
+               <interface name='org.freedesktop.portal.experimental.Language1'/>
+               <interface name='org.freedesktop.portal.experimental.SpokenLanguage1'/>
+               <interface name='org.freedesktop.portal.experimental.Vision1'/>
+             </node>",
+        )
+        .unwrap();
+        let mut report = Report::new();
+        report_interfaces(&mut report, &node);
+        assert!(report.needs_attention);
+        assert!(!report.text.contains("not exposed"));
+        assert!(report.text.contains("could not confirm an Access backend"));
     }
 
     #[test]
