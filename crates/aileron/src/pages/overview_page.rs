@@ -86,7 +86,7 @@ impl SimpleComponent for OverviewPage {
         page: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let widgets = build_page(&page, sender.clone());
+        let widgets = build_page(&page);
         sender.input(OverviewMsg::Refresh);
         ComponentParts {
             model: OverviewPage::default(),
@@ -126,7 +126,7 @@ impl SimpleComponent for OverviewPage {
         let (title, description, action, destination) = match summary.profiles {
             None => (
                 "Model Setup Unavailable".into(),
-                "Refresh to check again, or see Diagnostics below for details.",
+                "See Diagnostics below for details.",
                 "",
                 "",
             ),
@@ -186,7 +186,7 @@ impl SimpleComponent for OverviewPage {
     }
 }
 
-fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> OverviewWidgets {
+fn build_page(page: &PreferencesPage) -> OverviewWidgets {
     let hero_group = PreferencesGroup::new();
     let hero = Box::builder()
         .orientation(Orientation::Vertical)
@@ -226,13 +226,6 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<OverviewPage>) -> 
 
     let group = PreferencesGroup::new();
     group.set_title("On This Computer");
-    let refresh = Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh Overview")
-        .css_classes(["flat"])
-        .build();
-    refresh.connect_clicked(move |_| sender.input(OverviewMsg::Refresh));
-    group.set_header_suffix(Some(&refresh));
     let sessions_value =
         destination_row(&group, "Active Sessions", "system-run-symbolic", "activity");
     let permissions_value = destination_row(

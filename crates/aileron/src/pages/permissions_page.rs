@@ -1,6 +1,8 @@
+use super::RefreshGeneration;
+use aileron_varlink::aileron_Permissions::{AppPermission, VarlinkClient, VarlinkClientInterface};
 use chrono::{DateTime, Local, TimeZone};
+use gtk4::ListBox;
 use gtk4::prelude::*;
-use gtk4::{Button, ListBox};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -8,10 +10,13 @@ use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 pub struct PermissionsPage;
 
 #[derive(Debug)]
-pub enum PermissionsMsg {}
+pub enum PermissionsMsg {
+    Refresh,
+}
 
 pub struct PermissionsWidgets {
     list_box: ListBox,
+    refresh: RefreshGeneration,
 }
 
 impl SimpleComponent for PermissionsPage {
@@ -28,22 +33,21 @@ impl SimpleComponent for PermissionsPage {
     fn init(
         (): Self::Init,
         page: Self::Root,
-        _sender: ComponentSender<Self>,
+        sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let list_box = build_page(&page);
-        list_box.connect_map(refresh_permissions);
+        list_box.connect_map(move |_| sender.input(PermissionsMsg::Refresh));
         ComponentParts {
             model: PermissionsPage,
-            widgets: PermissionsWidgets { list_box },
+            widgets: PermissionsWidgets {
+                list_box,
+                refresh: RefreshGeneration::default(),
+            },
         }
     }
 
-    fn update(&mut self, msg: Self::Input, _sender: ComponentSender<Self>) {
-        match msg {}
-    }
-
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        refresh_permissions(&widgets.list_box);
+        refresh_permissions(&widgets.list_box, &widgets.refresh);
     }
 }
 
@@ -55,17 +59,6 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
-    let refresh = Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh App Permissions")
-        .css_classes(["flat"])
-        .build();
-    refresh.connect_clicked(glib::clone!(
-        #[weak]
-        list_box,
-        move |_| refresh_permissions(&list_box)
-    ));
-    group.set_header_suffix(Some(&refresh));
 
     group.add(&list_box);
 
@@ -73,27 +66,46 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     list_box
 }
 
-fn refresh_permissions(list_box: &ListBox) {
+fn permissions_client() -> anyhow::Result<VarlinkClient> {
+    Ok(VarlinkClient::new(
+        aileron_ipc::client::connect_with_timeout(std::time::Duration::from_secs(3))?,
+    ))
+}
+
+fn refresh_permissions(list_box: &ListBox, refresh: &RefreshGeneration) {
+    if !list_box.is_mapped() || !list_box.is_sensitive() {
+        return;
+    }
+    let generation = refresh.begin();
+    let refresh = refresh.clone();
+    let list_box = list_box.clone();
+    glib::spawn_future_local(async move {
+        let result = gio::spawn_blocking(|| {
+            Ok(permissions_client()?
+                .list_app_permissions()
+                .call()?
+                .permissions)
+        })
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not load permissions.")));
+        if refresh.is_current(generation) && list_box.is_mapped() {
+            render_permissions(&list_box, result, &refresh);
+        }
+    });
+}
+
+fn render_permissions(
+    list_box: &ListBox,
+    result: anyhow::Result<Vec<AppPermission>>,
+    refresh: &RefreshGeneration,
+) {
     while let Some(child) = list_box.first_child() {
         list_box.remove(&child);
     }
 
-    use aileron_varlink::aileron_Permissions::VarlinkClientInterface;
-    let conn = match aileron_ipc::client::connect() {
-        Ok(c) => c,
-        Err(e) => {
-            let row = ActionRow::new();
-            row.set_title("Permissions unavailable");
-            row.set_subtitle(&e.to_string());
-            list_box.append(&row);
-            return;
-        }
-    };
-
-    let mut client = aileron_varlink::aileron_Permissions::VarlinkClient::new(conn);
-    match client.list_app_permissions().call() {
-        Ok(reply) => {
-            if reply.permissions.is_empty() {
+    match result {
+        Ok(permissions) => {
+            if permissions.is_empty() {
                 let row = ActionRow::new();
                 row.set_title("No permissions recorded");
                 row.set_subtitle(
@@ -102,7 +114,7 @@ fn refresh_permissions(list_box: &ListBox) {
                 list_box.append(&row);
                 return;
             }
-            for perm in &reply.permissions {
+            for perm in permissions {
                 let row = SwitchRow::builder()
                     .title(match perm.capability.as_str() {
                         "language.generate" => "Generate text",
@@ -131,34 +143,39 @@ fn refresh_permissions(list_box: &ListBox) {
 
                 let app_id = perm.app_id.clone();
                 let capability = perm.capability.clone();
-                let permissions_list = list_box.clone();
+                let permissions_list = list_box.downgrade();
+                let refresh = refresh.clone();
                 row.connect_active_notify(move |switch| {
-                    use aileron_varlink::aileron_Permissions::VarlinkClientInterface;
+                    let Some(list) = permissions_list.upgrade() else {
+                        return;
+                    };
+                    refresh.begin();
+                    list.set_sensitive(false);
                     let allowed = switch.is_active();
-                    let result = aileron_ipc::client::connect()
-                        .map_err(|error| error.to_string())
-                        .and_then(|conn| {
-                            let mut c =
-                                aileron_varlink::aileron_Permissions::VarlinkClient::new(conn);
-                            c.set_app_permission(app_id.clone(), capability.clone(), allowed, None)
-                                .call()
-                                .map_err(|error| error.to_string())
-                        });
-                    if let Err(reason) = result {
-                        refresh_permissions(&permissions_list);
-                        let dialog = AlertDialog::builder()
-                            .heading("Permission update failed")
-                            .body(&reason)
-                            .build();
-                        dialog.add_response("close", "Close");
-                        dialog.set_close_response("close");
-                        dialog.present(
-                            permissions_list
-                                .root()
-                                .and_downcast::<gtk4::Window>()
-                                .as_ref(),
-                        );
-                    }
+                    let app_id = app_id.clone();
+                    let capability = capability.clone();
+                    let refresh = refresh.clone();
+                    glib::spawn_future_local(async move {
+                        let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
+                            permissions_client()?
+                                .set_app_permission(app_id, capability, allowed, None)
+                                .call()?;
+                            Ok(())
+                        })
+                        .await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not update permission.")));
+                        list.set_sensitive(true);
+                        refresh_permissions(&list, &refresh);
+                        if let Err(reason) = result {
+                            let dialog = AlertDialog::builder()
+                                .heading("Permission update failed")
+                                .body(reason.to_string())
+                                .build();
+                            dialog.add_response("close", "Close");
+                            dialog.set_close_response("close");
+                            dialog.present(list.root().and_downcast::<gtk4::Window>().as_ref());
+                        }
+                    });
                 });
                 list_box.append(&row);
             }

@@ -45,7 +45,7 @@ impl SimpleComponent for DownloadsPage {
         page: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let (group, list_box) = build_page(&page, sender.clone());
+        let (group, list_box) = build_page(&page);
         page.connect_map(move |_| sender.input(DownloadsMsg::Refresh));
         let model = DownloadsPage {
             pending_installs: Vec::new(),
@@ -129,19 +129,9 @@ impl SimpleComponent for DownloadsPage {
     }
 }
 
-fn build_page(
-    page: &PreferencesPage,
-    sender: ComponentSender<DownloadsPage>,
-) -> (PreferencesGroup, ListBox) {
+fn build_page(page: &PreferencesPage) -> (PreferencesGroup, ListBox) {
     let group = PreferencesGroup::new();
     group.set_title("Downloads");
-    let refresh = Button::builder()
-        .icon_name("view-refresh-symbolic")
-        .tooltip_text("Refresh downloads")
-        .css_classes(["flat"])
-        .build();
-    refresh.connect_clicked(move |_| sender.input(DownloadsMsg::Refresh));
-    group.set_header_suffix(Some(&refresh));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
