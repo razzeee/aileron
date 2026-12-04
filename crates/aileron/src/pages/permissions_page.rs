@@ -6,6 +6,7 @@ use gtk4::prelude::*;
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 pub struct PermissionsPage;
 
@@ -14,7 +15,15 @@ pub enum PermissionsMsg {
     Refresh,
 }
 
+type PermissionKey = (String, String);
+
+struct PermissionRow {
+    widget: SwitchRow,
+    handler: glib::SignalHandlerId,
+}
+
 pub struct PermissionsWidgets {
+    rows: RefCell<HashMap<PermissionKey, PermissionRow>>,
     list_box: ListBox,
     refresh: RefreshGeneration,
     operations: OperationQueue,
@@ -24,7 +33,7 @@ impl SimpleComponent for PermissionsPage {
     type Init = ();
     type Input = PermissionsMsg;
     type Output = ();
-    type Widgets = PermissionsWidgets;
+    type Widgets = Rc<PermissionsWidgets>;
     type Root = PreferencesPage;
 
     fn init_root() -> Self::Root {
@@ -40,16 +49,17 @@ impl SimpleComponent for PermissionsPage {
         list_box.connect_map(move |_| sender.input(PermissionsMsg::Refresh));
         ComponentParts {
             model: PermissionsPage,
-            widgets: PermissionsWidgets {
+            widgets: Rc::new(PermissionsWidgets {
+                rows: RefCell::default(),
                 list_box,
                 refresh: RefreshGeneration::default(),
                 operations: OperationQueue::default(),
-            },
+            }),
         }
     }
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        refresh_permissions(&widgets.list_box, &widgets.refresh, &widgets.operations);
+        widgets.reload();
     }
 }
 
@@ -74,129 +84,127 @@ fn permissions_client() -> anyhow::Result<VarlinkClient> {
     ))
 }
 
-fn refresh_permissions(
-    list_box: &ListBox,
-    refresh: &RefreshGeneration,
-    operations: &OperationQueue,
-) {
-    if !list_box.is_mapped() {
-        return;
-    }
-    let generation = refresh.begin();
-    let refresh = refresh.clone();
-    let list_box = list_box.clone();
-    let queue = operations.clone();
-    operations.submit(async move {
-        if !refresh.is_current(generation) || !list_box.is_mapped() {
-            return;
-        }
-        let result = gio::spawn_blocking(|| {
-            Ok(permissions_client()?
-                .list_app_permissions()
-                .call()?
-                .permissions)
-        })
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not load permissions.")));
-        if refresh.is_current(generation) && list_box.is_mapped() {
-            render_permissions(&list_box, result, &refresh, &queue);
-        }
-    });
-}
-
-fn render_permissions(
-    list_box: &ListBox,
-    result: anyhow::Result<Vec<AppPermission>>,
-    refresh: &RefreshGeneration,
-    operations: &OperationQueue,
-) {
-    while let Some(child) = list_box.first_child() {
-        list_box.remove(&child);
-    }
-
-    match result {
-        Ok(permissions) => {
-            if permissions.is_empty() {
-                let row = ActionRow::new();
-                row.set_title("No permissions recorded");
-                row.set_subtitle(
-                    "App decisions appear here after you respond to a permission request.",
-                );
-                list_box.append(&row);
+impl PermissionsWidgets {
+    fn reload(self: &Rc<Self>) {
+        let generation = self.refresh.begin();
+        let page = Rc::clone(self);
+        self.operations.submit(async move {
+            if !page.refresh.is_current(generation) || !page.list_box.is_mapped() {
                 return;
             }
-            for perm in permissions {
-                let row = SwitchRow::builder()
-                    .title(match perm.capability.as_str() {
-                        "language.generate" => "Generate text",
-                        "language.embed" => "Compute text embeddings",
-                        "speech.transcribe" => "Transcribe speech",
-                        "speech.translate" => "Translate speech into English",
-                        "speech.synthesize" => "Synthesize speech",
-                        "vision.image_to_text" => "Generate text from images",
-                        "language.audio_input" => "Use audio in language prompts",
-                        "vision.detect" => "Detect objects in images",
-                        "vision.segment" => "Segment objects in images",
-                        "vision.depth" => "Estimate depth in images",
-                        other => other,
-                    })
-                    .active(perm.allowed)
-                    .build();
-                let subtitle = match &perm.last_used {
-                    Some(lu) => format!(
-                        "{} — last used (local): {}",
-                        perm.app_id,
-                        format_local_time(lu)
-                    ),
-                    None => perm.app_id.clone(),
-                };
-                row.set_subtitle(&subtitle);
-
-                let app_id = perm.app_id.clone();
-                let capability = perm.capability.clone();
-                let permissions_list = list_box.downgrade();
-                let refresh = refresh.clone();
-                let operations = operations.clone();
-                row.connect_active_notify(move |switch| {
-                    let Some(list) = permissions_list.upgrade() else {
-                        return;
-                    };
-                    refresh.begin();
-                    let allowed = switch.is_active();
-                    let app_id = app_id.clone();
-                    let capability = capability.clone();
-                    let refresh = refresh.clone();
-                    let queue = operations.clone();
-                    operations.submit(async move {
-                        let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
-                            permissions_client()?
-                                .set_app_permission(app_id, capability, allowed, None)
-                                .call()?;
-                            Ok(())
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not update permission.")));
-                        if let Err(reason) = result {
-                            refresh_permissions(&list, &refresh, &queue);
-                            let dialog = AlertDialog::builder()
-                                .heading("Permission update failed")
-                                .body(reason.to_string())
-                                .build();
-                            dialog.add_response("close", "Close");
-                            dialog.set_close_response("close");
-                            dialog.present(list.root().and_downcast::<gtk4::Window>().as_ref());
-                        }
-                    });
-                });
-                list_box.append(&row);
+            let result = gio::spawn_blocking(|| {
+                Ok(permissions_client()?
+                    .list_app_permissions()
+                    .call()?
+                    .permissions)
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not load permissions.")));
+            if page.refresh.is_current(generation) && page.list_box.is_mapped() {
+                page.render(result);
             }
+        });
+    }
+
+    fn render(self: &Rc<Self>, result: anyhow::Result<Vec<AppPermission>>) {
+        let permissions = match result {
+            Ok(permissions) if !permissions.is_empty() => permissions,
+            other => {
+                let row = ActionRow::new();
+                match other {
+                    Ok(_) => {
+                        row.set_title("No permissions recorded");
+                        row.set_subtitle(
+                            "App decisions appear here after you respond to a permission request.",
+                        );
+                    }
+                    Err(error) => {
+                        row.set_title("Permissions unavailable");
+                        row.set_use_markup(false);
+                        row.set_subtitle(&error.to_string());
+                    }
+                }
+                self.list_box.set_placeholder(Some(&row));
+                Vec::new()
+            }
+        };
+        let mut old = self.rows.take();
+        let mut rows = self.rows.borrow_mut();
+        for perm in permissions {
+            let key = (perm.app_id, perm.capability);
+            let row = old.remove(&key).unwrap_or_else(|| {
+                let row = self.create_row(&key);
+                self.list_box.append(&row.widget);
+                row
+            });
+            row.widget.block_signal(&row.handler);
+            row.widget.set_active(perm.allowed);
+            row.widget.unblock_signal(&row.handler);
+            let subtitle = match perm.last_used {
+                Some(time) => format!(
+                    "{} — last used (local): {}",
+                    key.0,
+                    format_local_time(&time)
+                ),
+                None => key.0.clone(),
+            };
+            row.widget.set_subtitle(&subtitle);
+            rows.insert(key, row);
         }
-        Err(e) => {
-            let row = ActionRow::new();
-            row.set_title("Permissions unavailable");
-            row.set_subtitle(&e.to_string());
-            list_box.append(&row);
+        for row in old.into_values() {
+            self.list_box.remove(&row.widget);
         }
+    }
+
+    fn create_row(self: &Rc<Self>, key: &PermissionKey) -> PermissionRow {
+        let (app_id, capability) = key.clone();
+        let widget = SwitchRow::builder()
+            .use_markup(false)
+            .title(match capability.as_str() {
+                "language.generate" => "Generate text",
+                "language.embed" => "Compute text embeddings",
+                "speech.transcribe" => "Transcribe speech",
+                "speech.translate" => "Translate speech into English",
+                "speech.synthesize" => "Synthesize speech",
+                "vision.image_to_text" => "Generate text from images",
+                "language.audio_input" => "Use audio in language prompts",
+                "vision.detect" => "Detect objects in images",
+                "vision.segment" => "Segment objects in images",
+                "vision.depth" => "Estimate depth in images",
+                other => other,
+            })
+            .build();
+        let weak = Rc::downgrade(self);
+        let handler = widget.connect_active_notify(move |switch| {
+            if let Some(page) = weak.upgrade() {
+                page.set_permission(app_id.clone(), capability.clone(), switch.is_active());
+            }
+        });
+        PermissionRow { widget, handler }
+    }
+
+    fn set_permission(self: &Rc<Self>, app_id: String, capability: String, allowed: bool) {
+        let list = self.list_box.clone();
+        self.operations.submit(async move {
+            let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
+                permissions_client()?
+                    .set_app_permission(app_id, capability, allowed, None)
+                    .call()?;
+                Ok(())
+            })
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not update permission.")));
+            if let Err(reason) = result {
+                let dialog = AlertDialog::builder()
+                    .heading("Permission update failed")
+                    .body(reason.to_string())
+                    .build();
+                dialog.add_response("close", "Close");
+                dialog.set_close_response("close");
+                dialog.present(list.root().and_downcast::<gtk4::Window>().as_ref());
+            }
+        });
+        self.reload();
     }
 }
 
@@ -224,6 +232,45 @@ mod tests {
     use chrono::FixedOffset;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    #[ignore = "requires a graphical session"]
+    fn reloading_decisions_preserves_keyboard_focus() {
+        libadwaita::init().unwrap();
+        let list_box = ListBox::new();
+        let window = gtk4::Window::builder().child(&list_box).build();
+        let page = Rc::new(PermissionsWidgets {
+            rows: RefCell::default(),
+            list_box,
+            refresh: RefreshGeneration::default(),
+            operations: OperationQueue::default(),
+        });
+        let decision = |app: &str, allowed| AppPermission {
+            app_id: app.into(),
+            capability: "language.generate".into(),
+            last_used: None,
+            allowed,
+        };
+        page.render(Ok(vec![decision("A", true), decision("B", false)]));
+        window.present();
+        let row = page.list_box.row_at_index(1).unwrap();
+        assert!(row.grab_focus());
+        let focus = gtk4::prelude::RootExt::focus(&window).unwrap();
+        page.render(Ok(vec![decision("B", true), decision("A", false)]));
+        assert_eq!(gtk4::prelude::RootExt::focus(&window), Some(focus));
+        assert_eq!(page.list_box.row_at_index(1), Some(row.clone()));
+        assert!(row.downcast::<SwitchRow>().unwrap().is_active());
+        assert!(
+            !page
+                .list_box
+                .row_at_index(0)
+                .unwrap()
+                .downcast::<SwitchRow>()
+                .unwrap()
+                .is_active()
+        );
+        window.close();
+    }
 
     #[test]
     fn formats_rfc3339_timestamp_in_requested_timezone() {
