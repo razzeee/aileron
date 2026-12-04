@@ -150,6 +150,22 @@ impl SimpleComponent for AppModel {
             }
         });
         build_window(&window, &stack);
+        let overview_sender = overview.sender().clone();
+        let permissions_sender = permissions.sender().clone();
+        let downloads_sender = downloads.sender().clone();
+        window.connect_is_active_notify(move |window| {
+            if !window.is_active() || !stack.is_mapped() {
+                return;
+            }
+            match stack.visible_child_name().as_deref() {
+                Some("overview") => overview_sender.emit(overview_page::OverviewMsg::Refresh),
+                Some("permissions") => {
+                    permissions_sender.emit(permissions_page::PermissionsMsg::Refresh)
+                }
+                Some("downloads") => downloads_sender.emit(downloads_page::DownloadsMsg::Refresh),
+                _ => {}
+            }
+        });
         ComponentParts {
             model: AppModel {
                 _overview: overview,
