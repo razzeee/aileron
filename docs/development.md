@@ -3,7 +3,8 @@
 Run these commands from the repository root. You need Rust, `pkg-config`,
 D-Bus development headers, GTK 4 and libadwaita development headers. The
 daemon needs `skopeo` to fetch images and `crun` to run them. To test
-permission prompts, install `zenity` or `kdialog`.
+permission prompts, run in a graphical login with a portal backend that
+implements `org.freedesktop.impl.portal.Access`.
 
 ## Start the daemon
 
