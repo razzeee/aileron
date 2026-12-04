@@ -69,6 +69,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .selected(DemoMode::Summarize.index())
         .build();
     options.add(&mode_dropdown);
+    let target_language = libadwaita::EntryRow::builder()
+        .title("Translate into")
+        .text("Spanish")
+        .visible(false)
+        .build();
+    options.add(&target_language);
 
     let speak_response = SwitchRow::builder().title("Read Summary Aloud").build();
     options.add(&speak_response);
@@ -95,6 +101,19 @@ pub(crate) fn build_page() -> gtk4::Widget {
     destination.add_suffix(&playback_only);
     destination.set_activatable_widget(Some(&choose_wav_button));
     text_box.append(&options);
+    let language_error = Label::builder()
+        .label("Enter the language to translate the passage into.")
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["error"])
+        .build();
+    text_box.append(&language_error);
+    target_language.connect_changed(glib::clone!(
+        #[weak]
+        language_error,
+        move |_| language_error.set_visible(false)
+    ));
     let recording_options = PreferencesGroup::new();
     recording_options.add(&destination);
     recording_options.add(&keep_partial);
@@ -198,9 +217,13 @@ pub(crate) fn build_page() -> gtk4::Widget {
     {
         let summarize_button = summarize_button.clone();
         let speak_response = speak_response.clone();
+        let target_language = target_language.clone();
+        let language_error = language_error.clone();
         mode_dropdown.connect_selected_notify(move |dropdown| {
             let mode = DemoMode::from_index(dropdown.selected()).unwrap_or(DemoMode::Summarize);
             summarize_button.set_label(mode.ready_label());
+            target_language.set_visible(matches!(mode, DemoMode::Translate));
+            language_error.set_visible(false);
             let can_speak = matches!(mode, DemoMode::Summarize);
             speak_response.set_visible(can_speak);
             recording_options.set_visible(can_speak && speak_response.is_active());
@@ -318,15 +341,28 @@ pub(crate) fn build_page() -> gtk4::Widget {
         summarize_button.connect_clicked(move |_| {
             let (start, end) = source_buffer.bounds();
             let text = source_buffer.text(&start, &end, false).to_string();
-            status_row.set_visible(true);
             if text.trim().is_empty() {
+                status_row.set_visible(true);
                 status_title.set_text("Source text is empty");
                 status_detail.set_text("Enter a passage or import an article to run this task.");
                 return;
             }
             let mode =
                 DemoMode::from_index(mode_dropdown.selected()).unwrap_or(DemoMode::Summarize);
+            let language = if matches!(mode, DemoMode::Translate) {
+                let language = target_language.text().trim().to_owned();
+                if language.is_empty() {
+                    status_row.set_visible(false);
+                    language_error.set_visible(true);
+                    target_language.grab_focus();
+                    return;
+                }
+                language
+            } else {
+                String::new()
+            };
             output_buffer.set_text("");
+            status_row.set_visible(true);
             summarize_button_for_click.set_sensitive(false);
             summarize_button_for_click.set_label(mode.busy_label());
             status_spinner.start();
@@ -445,7 +481,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                     DemoMode::Extract => extract_guided(&text, tx),
                     DemoMode::Classify => classify_text(&text, tx),
                     DemoMode::Translate | DemoMode::Rephrase | DemoMode::Analyze => {
-                        respond_text_task(mode, &text, tx)
+                        respond_text_task(mode, &text, &language, tx)
                     }
                 };
                 if let Err(e) = result {
