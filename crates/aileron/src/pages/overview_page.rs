@@ -87,7 +87,7 @@ impl SimpleComponent for OverviewPage {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let widgets = build_page(&page);
-        sender.input(OverviewMsg::Refresh);
+        page.connect_map(move |_| sender.input(OverviewMsg::Refresh));
         ComponentParts {
             model: OverviewPage::default(),
             widgets,

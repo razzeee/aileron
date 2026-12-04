@@ -450,10 +450,10 @@ struct GuidedChatResponse {
     _confidence: i64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DemoMode {
     Summarize,
-    Translate,
+    Translate(String),
     Rephrase,
     Classify,
     Extract,
@@ -464,7 +464,7 @@ impl DemoMode {
     fn labels() -> [&'static str; 6] {
         [
             DemoMode::Summarize.ready_label(),
-            DemoMode::Translate.ready_label(),
+            "Translate",
             DemoMode::Rephrase.ready_label(),
             DemoMode::Classify.ready_label(),
             DemoMode::Extract.ready_label(),
@@ -475,7 +475,7 @@ impl DemoMode {
     fn index(&self) -> u32 {
         match self {
             DemoMode::Summarize => 0,
-            DemoMode::Translate => 1,
+            DemoMode::Translate(_) => 1,
             DemoMode::Rephrase => 2,
             DemoMode::Classify => 3,
             DemoMode::Extract => 4,
@@ -483,10 +483,10 @@ impl DemoMode {
         }
     }
 
-    fn from_index(index: u32) -> Option<Self> {
+    fn from_index(index: u32, target_language: &str) -> Option<Self> {
         match index {
             0 => Some(DemoMode::Summarize),
-            1 => Some(DemoMode::Translate),
+            1 => Some(DemoMode::Translate(target_language.trim().to_owned())),
             2 => Some(DemoMode::Rephrase),
             3 => Some(DemoMode::Classify),
             4 => Some(DemoMode::Extract),
@@ -498,7 +498,7 @@ impl DemoMode {
     fn ready_label(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "Summarize",
-            DemoMode::Translate => "Translate",
+            DemoMode::Translate(_) => "Translate",
             DemoMode::Rephrase => "Rephrase",
             DemoMode::Classify => "Classify",
             DemoMode::Extract => "Extract JSON",
@@ -509,7 +509,7 @@ impl DemoMode {
     fn busy_label(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "Summarizing...",
-            DemoMode::Translate => "Translating...",
+            DemoMode::Translate(_) => "Translating...",
             DemoMode::Rephrase => "Rephrasing...",
             DemoMode::Classify => "Classifying...",
             DemoMode::Extract => "Extracting JSON...",
@@ -520,7 +520,7 @@ impl DemoMode {
     fn initial_title(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "Creating summary session",
-            DemoMode::Translate => "Creating translation session",
+            DemoMode::Translate(_) => "Creating translation session",
             DemoMode::Rephrase => "Creating rephrase session",
             DemoMode::Classify => "Creating classification session",
             DemoMode::Extract => "Creating extraction session",
@@ -531,7 +531,7 @@ impl DemoMode {
     fn initial_detail(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "Opening a language.summarize session through the portal...",
-            DemoMode::Translate => "Opening a language.translate session through the portal...",
+            DemoMode::Translate(_) => "Opening a language.translate session through the portal...",
             DemoMode::Rephrase => "Opening a language.rephrase session through the portal...",
             DemoMode::Classify => "Opening a language.classify session through the portal...",
             DemoMode::Extract => "Opening a language.extract session through the portal...",
@@ -542,7 +542,7 @@ impl DemoMode {
     fn complete_title(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "Summary complete",
-            DemoMode::Translate => "Translation complete",
+            DemoMode::Translate(_) => "Translation complete",
             DemoMode::Rephrase => "Rephrase complete",
             DemoMode::Classify => "Classification complete",
             DemoMode::Extract => "Extract JSON complete",
@@ -553,7 +553,7 @@ impl DemoMode {
     fn complete_detail(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "The local model finished streaming its response.",
-            DemoMode::Translate | DemoMode::Rephrase | DemoMode::Analyze => {
+            DemoMode::Translate(_) | DemoMode::Rephrase | DemoMode::Analyze => {
                 "The local model returned the task result through StreamResponse."
             }
             DemoMode::Classify => "The local model returned decisions and probabilities.",
@@ -566,7 +566,7 @@ impl DemoMode {
     fn use_case(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "language.summarize",
-            DemoMode::Translate => "language.translate",
+            DemoMode::Translate(_) => "language.translate",
             DemoMode::Rephrase => "language.rephrase",
             DemoMode::Classify => "language.classify",
             DemoMode::Extract => "language.extract",
@@ -577,7 +577,7 @@ impl DemoMode {
     fn instructions(&self) -> &'static str {
         match self {
             DemoMode::Summarize => "You summarize user-provided text clearly and concisely.",
-            DemoMode::Translate => "You translate text accurately while preserving meaning.",
+            DemoMode::Translate(_) => "You translate text accurately while preserving meaning.",
             DemoMode::Rephrase => "You rewrite text clearly while preserving meaning.",
             DemoMode::Classify => "",
             DemoMode::Extract => "You extract concise, factual summary data as valid JSON.",
@@ -585,13 +585,13 @@ impl DemoMode {
         }
     }
 
-    fn prompt(&self, text: &str, target_language: &str) -> String {
+    fn prompt(&self, text: &str) -> String {
         let trimmed = &text[..text.floor_char_boundary(8192)];
         match self {
             DemoMode::Summarize => format!(
                 "Summarize the following article in 3-5 sentences. Return only the summary. Do not repeat or answer the instruction/question:\n\n{trimmed}"
             ),
-            DemoMode::Translate => format!(
+            DemoMode::Translate(target_language) => format!(
                 "Translate the following text into {target_language}. Preserve names, numbers, formatting intent, and tone. Return only the translation:\n\n{trimmed}"
             ),
             DemoMode::Rephrase => format!(
@@ -870,7 +870,7 @@ fn summarize_streaming(
         DemoMode::Summarize.instructions(),
     )?;
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
-    let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text, ""));
+    let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
 
     let speech_worker = speech_output.map(|output| {
         let speech_cancel = cancel.clone();
@@ -1006,7 +1006,7 @@ fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow:
         DemoMode::Extract.instructions(),
     )?;
 
-    let prompt = DemoMode::Extract.prompt(text, "");
+    let prompt = DemoMode::Extract.prompt(text);
     let fields = vec![
         (
             "summary".to_string(),
@@ -1084,7 +1084,6 @@ fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::
 fn respond_text_task(
     mode: DemoMode,
     text: &str,
-    target_language: &str,
     tx: std::sync::mpsc::Sender<DemoEvent>,
 ) -> anyhow::Result<()> {
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
@@ -1093,10 +1092,14 @@ fn respond_text_task(
 
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
     tx.send(DemoEvent::Phase(DemoPhase::RequestingResponse))?;
+    let target_language = match &mode {
+        DemoMode::Translate(language) => language.as_str(),
+        _ => "",
+    };
     let options = generation_options(512, "", target_language);
     let content = stream_language_text(
         &session_handle,
-        &mode.prompt(text, target_language),
+        &mode.prompt(text),
         options,
         Some(tx.clone()),
     )?;
@@ -1769,14 +1772,14 @@ mod tests {
     #[test]
     fn long_passage_stops_before_a_partial_character() {
         let prefix = "a".repeat(8191);
-        assert_eq!(DemoMode::Classify.prompt(&format!("{prefix}é"), ""), prefix);
+        assert_eq!(DemoMode::Classify.prompt(&format!("{prefix}é")), prefix);
     }
 
     #[test]
     fn translates_into_the_requested_language() {
         assert!(
-            DemoMode::Translate
-                .prompt("Hello", "German")
+            DemoMode::Translate("German".into())
+                .prompt("Hello")
                 .contains("into German.")
         );
     }
@@ -1868,7 +1871,7 @@ mod tests {
     fn demo_prompts_include_generated_input_prefix(tc: TestCase) {
         let mode = match tc.draw(gs::integers::<u8>().max_value(5)) {
             0 => DemoMode::Summarize,
-            1 => DemoMode::Translate,
+            1 => DemoMode::Translate("Spanish".into()),
             2 => DemoMode::Rephrase,
             3 => DemoMode::Classify,
             4 => DemoMode::Extract,
@@ -1880,6 +1883,6 @@ mod tests {
             "Aileron routes tasks by use-case".to_string(),
         ]));
 
-        assert!(mode.prompt(&text, "Spanish").contains(&text));
+        assert!(mode.prompt(&text).contains(&text));
     }
 }

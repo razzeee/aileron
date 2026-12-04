@@ -1,4 +1,4 @@
-use super::RefreshGeneration;
+use super::{OperationQueue, RefreshGeneration};
 use aileron_varlink::aileron_Permissions::{AppPermission, VarlinkClient, VarlinkClientInterface};
 use chrono::{DateTime, Local, TimeZone};
 use gtk4::ListBox;
@@ -17,6 +17,7 @@ pub enum PermissionsMsg {
 pub struct PermissionsWidgets {
     list_box: ListBox,
     refresh: RefreshGeneration,
+    operations: OperationQueue,
 }
 
 impl SimpleComponent for PermissionsPage {
@@ -42,12 +43,13 @@ impl SimpleComponent for PermissionsPage {
             widgets: PermissionsWidgets {
                 list_box,
                 refresh: RefreshGeneration::default(),
+                operations: OperationQueue::default(),
             },
         }
     }
 
     fn update_view(&self, widgets: &mut Self::Widgets, _sender: ComponentSender<Self>) {
-        refresh_permissions(&widgets.list_box, &widgets.refresh);
+        refresh_permissions(&widgets.list_box, &widgets.refresh, &widgets.operations);
     }
 }
 
@@ -72,14 +74,22 @@ fn permissions_client() -> anyhow::Result<VarlinkClient> {
     ))
 }
 
-fn refresh_permissions(list_box: &ListBox, refresh: &RefreshGeneration) {
-    if !list_box.is_mapped() || !list_box.is_sensitive() {
+fn refresh_permissions(
+    list_box: &ListBox,
+    refresh: &RefreshGeneration,
+    operations: &OperationQueue,
+) {
+    if !list_box.is_mapped() {
         return;
     }
     let generation = refresh.begin();
     let refresh = refresh.clone();
     let list_box = list_box.clone();
-    glib::spawn_future_local(async move {
+    let queue = operations.clone();
+    operations.submit(async move {
+        if !refresh.is_current(generation) || !list_box.is_mapped() {
+            return;
+        }
         let result = gio::spawn_blocking(|| {
             Ok(permissions_client()?
                 .list_app_permissions()
@@ -89,7 +99,7 @@ fn refresh_permissions(list_box: &ListBox, refresh: &RefreshGeneration) {
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not load permissions.")));
         if refresh.is_current(generation) && list_box.is_mapped() {
-            render_permissions(&list_box, result, &refresh);
+            render_permissions(&list_box, result, &refresh, &queue);
         }
     });
 }
@@ -98,6 +108,7 @@ fn render_permissions(
     list_box: &ListBox,
     result: anyhow::Result<Vec<AppPermission>>,
     refresh: &RefreshGeneration,
+    operations: &OperationQueue,
 ) {
     while let Some(child) = list_box.first_child() {
         list_box.remove(&child);
@@ -145,17 +156,18 @@ fn render_permissions(
                 let capability = perm.capability.clone();
                 let permissions_list = list_box.downgrade();
                 let refresh = refresh.clone();
+                let operations = operations.clone();
                 row.connect_active_notify(move |switch| {
                     let Some(list) = permissions_list.upgrade() else {
                         return;
                     };
                     refresh.begin();
-                    list.set_sensitive(false);
                     let allowed = switch.is_active();
                     let app_id = app_id.clone();
                     let capability = capability.clone();
                     let refresh = refresh.clone();
-                    glib::spawn_future_local(async move {
+                    let queue = operations.clone();
+                    operations.submit(async move {
                         let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
                             permissions_client()?
                                 .set_app_permission(app_id, capability, allowed, None)
@@ -164,9 +176,8 @@ fn render_permissions(
                         })
                         .await
                         .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not update permission.")));
-                        list.set_sensitive(true);
-                        refresh_permissions(&list, &refresh);
                         if let Err(reason) = result {
+                            refresh_permissions(&list, &refresh, &queue);
                             let dialog = AlertDialog::builder()
                                 .heading("Permission update failed")
                                 .body(reason.to_string())

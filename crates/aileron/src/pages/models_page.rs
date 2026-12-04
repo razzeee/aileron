@@ -1,3 +1,4 @@
+use super::OperationQueue;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -104,7 +105,7 @@ pub fn build_pages(
         library_type_filter: Rc::new(Cell::new(LibraryTypeFilter::All)),
         library_limit: Rc::new(Cell::new(LIBRARY_PAGE_SIZE)),
         library_refresh_generation: RefreshGeneration::default(),
-        assignments: AssignmentQueue::default(),
+        assignments: OperationQueue::default(),
         models_changed,
     };
 
@@ -175,7 +176,7 @@ struct ModelLists {
     library_type_filter: Rc<Cell<LibraryTypeFilter>>,
     library_limit: Rc<Cell<usize>>,
     library_refresh_generation: RefreshGeneration,
-    assignments: AssignmentQueue,
+    assignments: OperationQueue,
     models_changed: Rc<dyn Fn()>,
 }
 
@@ -2079,24 +2080,6 @@ fn asr_quality_rank(profile: &aileron_varlink::aileron_Models::CatalogProfileInf
     }
 }
 
-#[derive(Clone, Default)]
-struct AssignmentQueue {
-    last_batch: Rc<Cell<Option<glib::JoinHandle<()>>>>,
-}
-
-impl AssignmentQueue {
-    fn submit(&self, batch: impl Future<Output = ()> + 'static) {
-        let previous = self.last_batch.take();
-        let current = glib::spawn_future_local(async move {
-            if let Some(previous) = previous {
-                let _ = previous.await;
-            }
-            batch.await;
-        });
-        self.last_batch.set(Some(current));
-    }
-}
-
 fn assign_tasks(
     assignments: Vec<(String, String)>,
     lists: ModelLists,
@@ -2406,7 +2389,7 @@ mod tests {
         let context = glib::MainContext::new();
         context
             .with_thread_default(|| {
-                let queue = AssignmentQueue::default();
+                let queue = OperationQueue::default();
                 let (release, waiting) = relm4::channel();
                 let applied = Rc::new(RefCell::new(Vec::new()));
                 let first = applied.clone();
