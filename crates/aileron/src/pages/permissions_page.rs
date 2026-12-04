@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local, TimeZone};
-use gtk4::ListBox;
 use gtk4::prelude::*;
+use gtk4::{Button, ListBox};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -55,6 +55,17 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
+    let refresh = Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Refresh App Permissions")
+        .css_classes(["flat"])
+        .build();
+    refresh.connect_clicked(glib::clone!(
+        #[weak]
+        list_box,
+        move |_| refresh_permissions(&list_box)
+    ));
+    group.set_header_suffix(Some(&refresh));
 
     group.add(&list_box);
 
