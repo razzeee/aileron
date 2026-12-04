@@ -1,9 +1,29 @@
+use std::{cell::Cell, rc::Rc};
+
 pub mod activity_page;
 pub mod downloads_page;
 pub mod models_page;
 pub mod overview_page;
 pub mod permissions_page;
 pub mod runtimes_page;
+
+#[derive(Clone, Default)]
+pub(super) struct OperationQueue {
+    last_operation: Rc<Cell<Option<glib::JoinHandle<()>>>>,
+}
+
+impl OperationQueue {
+    pub(super) fn submit(&self, operation: impl Future<Output = ()> + 'static) {
+        let previous = self.last_operation.take();
+        let current = glib::spawn_future_local(async move {
+            if let Some(previous) = previous {
+                let _ = previous.await;
+            }
+            operation.await;
+        });
+        self.last_operation.set(Some(current));
+    }
+}
 
 #[derive(Clone, Default)]
 struct RefreshGeneration(std::rc::Rc<std::cell::Cell<u64>>);

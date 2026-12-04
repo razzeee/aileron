@@ -220,9 +220,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let target_language = target_language.clone();
         let language_error = language_error.clone();
         mode_dropdown.connect_selected_notify(move |dropdown| {
-            let mode = DemoMode::from_index(dropdown.selected()).unwrap_or(DemoMode::Summarize);
+            let mode = DemoMode::from_index(dropdown.selected(), &target_language.text())
+                .unwrap_or(DemoMode::Summarize);
             summarize_button.set_label(mode.ready_label());
-            target_language.set_visible(matches!(mode, DemoMode::Translate));
+            target_language.set_visible(matches!(mode, DemoMode::Translate(_)));
             language_error.set_visible(false);
             let can_speak = matches!(mode, DemoMode::Summarize);
             speak_response.set_visible(can_speak);
@@ -347,20 +348,14 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 status_detail.set_text("Enter a passage or import an article to run this task.");
                 return;
             }
-            let mode =
-                DemoMode::from_index(mode_dropdown.selected()).unwrap_or(DemoMode::Summarize);
-            let language = if matches!(mode, DemoMode::Translate) {
-                let language = target_language.text().trim().to_owned();
-                if language.is_empty() {
-                    status_row.set_visible(false);
-                    language_error.set_visible(true);
-                    target_language.grab_focus();
-                    return;
-                }
-                language
-            } else {
-                String::new()
-            };
+            let mode = DemoMode::from_index(mode_dropdown.selected(), &target_language.text())
+                .unwrap_or(DemoMode::Summarize);
+            if matches!(&mode, DemoMode::Translate(language) if language.is_empty()) {
+                status_row.set_visible(false);
+                language_error.set_visible(true);
+                target_language.grab_focus();
+                return;
+            }
             output_buffer.set_text("");
             status_row.set_visible(true);
             summarize_button_for_click.set_sensitive(false);
@@ -387,6 +382,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let active_cancel_for_poll = Rc::clone(&active_cancel);
             let cancel_button = cancel_button_for_click.clone();
             let mut saw_token = false;
+            let request = mode.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
                 loop {
                     match rx.try_recv() {
@@ -476,12 +472,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
             let error_tx = tx.clone();
             std::thread::spawn(move || {
-                let result = match mode {
+                let result = match request {
                     DemoMode::Summarize => summarize_streaming(&text, tx, speech_output, cancel),
                     DemoMode::Extract => extract_guided(&text, tx),
                     DemoMode::Classify => classify_text(&text, tx),
-                    DemoMode::Translate | DemoMode::Rephrase | DemoMode::Analyze => {
-                        respond_text_task(mode, &text, &language, tx)
+                    DemoMode::Translate(_) | DemoMode::Rephrase | DemoMode::Analyze => {
+                        respond_text_task(request, &text, tx)
                     }
                 };
                 if let Err(e) = result {

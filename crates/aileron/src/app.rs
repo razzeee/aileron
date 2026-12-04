@@ -137,18 +137,9 @@ impl SimpleComponent for AppModel {
             }
         }
         let runtimes_sender = runtimes.sender().clone();
-        let overview_sender = overview.sender().clone();
-        stack.connect_visible_child_name_notify(move |stack| {
-            match stack.visible_child_name().as_deref() {
-                Some("overview") => {
-                    let _ = overview_sender.send(overview_page::OverviewMsg::Refresh);
-                }
-                Some("runtimes") => {
-                    let _ = runtimes_sender.send(runtimes_page::RuntimesMsg::Refresh);
-                }
-                _ => {}
-            }
-        });
+        runtimes
+            .widget()
+            .connect_map(move |_| runtimes_sender.emit(runtimes_page::RuntimesMsg::Refresh));
         build_window(&window, &stack);
         let overview_sender = overview.sender().clone();
         let permissions_sender = permissions.sender().clone();
