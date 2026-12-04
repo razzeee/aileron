@@ -585,14 +585,14 @@ impl DemoMode {
         }
     }
 
-    fn prompt(&self, text: &str) -> String {
+    fn prompt(&self, text: &str, target_language: &str) -> String {
         let trimmed = &text[..text.floor_char_boundary(8192)];
         match self {
             DemoMode::Summarize => format!(
                 "Summarize the following article in 3-5 sentences. Return only the summary. Do not repeat or answer the instruction/question:\n\n{trimmed}"
             ),
             DemoMode::Translate => format!(
-                "Translate the following text into Spanish. Preserve names, numbers, formatting intent, and tone. Return only the translation:\n\n{trimmed}"
+                "Translate the following text into {target_language}. Preserve names, numbers, formatting intent, and tone. Return only the translation:\n\n{trimmed}"
             ),
             DemoMode::Rephrase => format!(
                 "Rephrase the following text to be clearer and more direct. Preserve the original meaning and important details. Return only the rewritten text:\n\n{trimmed}"
@@ -870,7 +870,7 @@ fn summarize_streaming(
         DemoMode::Summarize.instructions(),
     )?;
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
-    let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
+    let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text, ""));
 
     let speech_worker = speech_output.map(|output| {
         let speech_cancel = cancel.clone();
@@ -1006,7 +1006,7 @@ fn extract_guided(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow:
         DemoMode::Extract.instructions(),
     )?;
 
-    let prompt = DemoMode::Extract.prompt(text);
+    let prompt = DemoMode::Extract.prompt(text, "");
     let fields = vec![
         (
             "summary".to_string(),
@@ -1084,6 +1084,7 @@ fn classify_text(text: &str, tx: std::sync::mpsc::Sender<DemoEvent>) -> anyhow::
 fn respond_text_task(
     mode: DemoMode,
     text: &str,
+    target_language: &str,
     tx: std::sync::mpsc::Sender<DemoEvent>,
 ) -> anyhow::Result<()> {
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
@@ -1092,13 +1093,10 @@ fn respond_text_task(
 
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
     tx.send(DemoEvent::Phase(DemoPhase::RequestingResponse))?;
-    let options = match mode {
-        DemoMode::Translate => generation_options(512, "", "Spanish"),
-        _ => generation_options(512, "", ""),
-    };
+    let options = generation_options(512, "", target_language);
     let content = stream_language_text(
         &session_handle,
-        &mode.prompt(text),
+        &mode.prompt(text, target_language),
         options,
         Some(tx.clone()),
     )?;
@@ -1771,7 +1769,16 @@ mod tests {
     #[test]
     fn long_passage_stops_before_a_partial_character() {
         let prefix = "a".repeat(8191);
-        assert_eq!(DemoMode::Classify.prompt(&format!("{prefix}é")), prefix);
+        assert_eq!(DemoMode::Classify.prompt(&format!("{prefix}é"), ""), prefix);
+    }
+
+    #[test]
+    fn translates_into_the_requested_language() {
+        assert!(
+            DemoMode::Translate
+                .prompt("Hello", "German")
+                .contains("into German.")
+        );
     }
 
     #[test]
@@ -1873,6 +1880,6 @@ mod tests {
             "Aileron routes tasks by use-case".to_string(),
         ]));
 
-        assert!(mode.prompt(&text).contains(&text));
+        assert!(mode.prompt(&text, "Spanish").contains(&text));
     }
 }
