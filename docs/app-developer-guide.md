@@ -24,6 +24,17 @@ The `\x20` in the double-quoted YAML string is a space. Flatpak 1.18 writes poli
 
 Include grants for each portal your app uses, including non-model portals such as the file chooser. Sending images through `Language1` requires both the `Language1` and `Vision1` entitlements. With version-1 entitlements, a missing grant causes `org.freedesktop.portal.Error.NotAllowed` before inference. Aileron separately records the user's decision for each app and capability.
 
+### Can this app transcribe audio?
+
+<figure class="access-map">
+  <ol>
+    <li><div><strong>Does the Flatpak declare SpokenLanguage1?</strong><span>No: the portal rejects the request.</span></div></li>
+    <li><div><strong>Does the user allow this app to transcribe?</strong><span>No: the app cannot start transcription. If there is no saved decision, the portal can ask the user.</span></div></li>
+    <li><div><strong>Both checks pass.</strong> The app can use transcription if a compatible profile and runtime are ready.</div></li>
+  </ol>
+  <figcaption>For a Flatpak using version-1 entitlements, declaring the interface lets the app ask. It does not grant consent.</figcaption>
+</figure>
+
 ## Choose a use case
 
 Use cases are stable task tokens. Apps should request the narrowest token that matches the user-visible feature.
