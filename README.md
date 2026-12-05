@@ -12,14 +12,10 @@ this repository and is not ready for production use.
 
 ## Try it
 
-For Fedora Workstation 45 on x86_64, see the
-[binary preview testing instructions](docs/testing-preview.md) when a
-[prerelease](https://github.com/razzeee/aileron/releases) is available.
-
-Follow the [development setup](docs/development.md) to build Aileron and enable
-the portal. Open `aileron` to install a profile and assign it to
-`language.summarize`. [Install and open Aileron Demo](docs/development.md#run-the-demo),
-enter an article and select **Summarize**.
+- On Fedora Workstation 45 for x86_64, [test the Fedora preview](docs/testing-preview.md)
+  when a [prerelease](https://github.com/razzeee/aileron/releases) is available.
+- To [build Aileron from source](docs/build-from-source.md), use a disposable
+  graphical login. Then [run the demo](docs/development.md#run-the-demo) to summarize an article.
 
 To try the portal without downloading a model, run the
 [integration tests with the stub runtime](tests/portal/README.md).

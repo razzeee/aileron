@@ -9,8 +9,8 @@ hero:
         <figcaption>Apps request a task through the desktop portal.</figcaption>
       </figure>
   actions:
-    - text: Run Aileron
-      link: ./development/
+    - text: Build from source
+      link: ./build-from-source/
     - text: Build an app
       link: ./app-developer-guide/
       variant: minimal

@@ -29,7 +29,13 @@ export default defineConfig({
           label: 'Get started',
           items: [
             { label: 'Overview', slug: 'index' },
-            { label: 'Test the Fedora preview', slug: 'testing-preview' },
+            {
+              label: 'Set up Aileron',
+              items: [
+                { label: 'Test the Fedora preview', slug: 'testing-preview' },
+                { label: 'Build from source', slug: 'build-from-source' },
+              ],
+            },
             { label: 'Run the demo', slug: 'development' },
             { label: 'Example: a repair café', slug: 'field-notes' },
           ],
