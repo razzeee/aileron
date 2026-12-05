@@ -4,8 +4,8 @@
   ],
   "cuda": [
     "BUILDER_IMAGE=nvidia/cuda:13.3.0-devel-ubuntu24.04@sha256:ef2203909e80b8b976cfc672f7e2ae2b00bc0e25c404ee86d89e10a3802f1c52",
-    "FINAL_IMAGE=nvidia/cuda:13.3.0-runtime-ubuntu24.04@sha256:789e629e49401647e22b7054ae9c6c4f6427dba68010ba428deb4cc6b063676e",
-    "RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates",
+    "FINAL_IMAGE=nvidia/cuda:13.3.0-base-ubuntu24.04@sha256:bcf7d05f0b13b9bbb86d9a4cd039d331894b8f1145ad009d1af75023bcd1dc5c",
+    "RUNTIME_APT_PACKAGES=libgomp1 libstdc++6 libgcc-s1 ca-certificates libcublas-13-3=13.5.1.27-1",
     "APT_PACKAGES=build-essential cmake git ninja-build",
     "CMAKE_ARGS=-DGGML_CUDA=on",
     "CUDA_DOCKER_ARCH=all",
@@ -23,7 +23,7 @@
   ],
   "vulkan": [
     "BUILDER_IMAGE=fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
-    "FINAL_IMAGE=fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
+    "FINAL_IMAGE=quay.io/fedora/fedora-minimal:45@sha256:a2a2574f45870afd3022fdd9ca3ee57f3daa149c0e88155e1411e1ea4fbdff90",
     "APT_PACKAGES=vulkan-loader-devel glslc glslang spirv-headers-devel",
     "RUNTIME_APT_PACKAGES=libgomp libstdc++ libgcc ca-certificates vulkan-loader mesa-vulkan-drivers",
     "CMAKE_ARGS=-DGGML_VULKAN=on",

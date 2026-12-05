@@ -79,14 +79,14 @@ COPY runtimes/llm-vision-whisper/build-adapter.sh /build-adapter.sh
 FROM runtime-builder AS llama-adapter
 RUN --mount=type=cache,id=aileron-runtime-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aileron-runtime-registry-root,sharing=locked,target=/root/.cargo/registry \
-    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
+    --mount=type=cache,id=aileron-runtime-portable-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
     bash /build-adapter.sh aileron-runtime-llm-llama-server llama-server
 
 FROM runtime-builder AS whisper-adapter
 RUN --mount=type=cache,id=aileron-runtime-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=aileron-runtime-registry-root,sharing=locked,target=/root/.cargo/registry \
-    --mount=type=cache,id=aileron-runtime-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
-    bash /build-adapter.sh aileron-runtime-asr-whisper-cpp whisper
+    --mount=type=cache,id=aileron-runtime-portable-target-${RUNTIME_VARIANT},sharing=locked,target=/src/target \
+    GGML_NATIVE=OFF bash /build-adapter.sh aileron-runtime-asr-whisper-cpp whisper
 
 FROM ${FINAL_IMAGE} AS runtime-base
 
@@ -132,14 +132,16 @@ LABEL org.aileron.runtime="true" org.aileron.variant="${RUNTIME_VARIANT}" org.op
 ENTRYPOINT ["/entrypoint"]
 
 FROM engine-base AS whisper-cpp
-COPY --from=whisper-adapter /runtime-bins/aileron-runtime-asr-whisper-cpp /entrypoint
+COPY --link --from=whisper-adapter /runtime-bins/aileron-runtime-asr-whisper-cpp /usr/local/bin/
+RUN ln -s usr/local/bin/aileron-runtime-asr-whisper-cpp /entrypoint
 LABEL org.aileron.runtime_id="whisper-cpp"
 
 FROM engine-base AS systemone
 COPY --from=decision-server /runtime-bins/llama-server /usr/local/bin/
 COPY --from=decision-server /runtime-licenses/ /usr/share/licenses/aileron-runtime/
 COPY --from=decision-server /runtime-provenance.json /usr/share/aileron/runtime-provenance.json
-COPY --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /entrypoint
+COPY --link --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /usr/local/bin/
+RUN ln -s usr/local/bin/aileron-runtime-llm-llama-server /entrypoint
 LABEL org.aileron.runtime_id="systemone"
 
 FROM engine-base AS llama-engine
@@ -147,16 +149,16 @@ ARG LLAMA_SERVER_REVISION
 COPY --from=server /runtime-bins/llama-server /usr/local/bin/
 COPY --from=server /runtime-licenses/ /usr/share/licenses/aileron-runtime/
 COPY --from=server /runtime-provenance.json /usr/share/aileron/runtime-provenance.json
+COPY --link --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /usr/local/bin/
 LABEL org.aileron.llama-server.revision="${LLAMA_SERVER_REVISION}"
 
 FROM llama-engine AS llama-cpp
-COPY --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /entrypoint
+RUN ln -s usr/local/bin/aileron-runtime-llm-llama-server /entrypoint
 LABEL org.aileron.runtime_id="llama-cpp"
 
 FROM llama-engine AS llm-vision-whisper
 ARG RUNTIME_ID=llm-vision-whisper
 ARG RUNTIME_DESCRIPTION="Aileron combined LLM, vision, and Whisper runtime."
-COPY --from=llama-adapter /runtime-bins/aileron-runtime-llm-llama-server /usr/local/bin/
-COPY --from=whisper-adapter /runtime-bins/aileron-runtime-asr-whisper-cpp /usr/local/bin/
+COPY --link --from=whisper-adapter /runtime-bins/aileron-runtime-asr-whisper-cpp /usr/local/bin/
 COPY --chmod=755 runtimes/llm-vision-whisper/entrypoint.sh /entrypoint
 LABEL org.aileron.runtime_id="${RUNTIME_ID}" org.opencontainers.image.description="${RUNTIME_DESCRIPTION}"
