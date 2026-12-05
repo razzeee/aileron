@@ -184,19 +184,19 @@ fn build_window(
     let rail = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     rail.set_margin_start(4);
     rail.set_margin_end(4);
+    window.add_action(&gio::PropertyAction::new(
+        "page",
+        stack,
+        "visible-child-name",
+    ));
     for page in stack.pages().iter::<libadwaita::ViewStackPage>().flatten() {
         let name = page.name().unwrap();
         let button = gtk4::ToggleButton::builder()
             .icon_name(page.icon_name().unwrap())
             .tooltip_text(page.title().unwrap())
-            .action_name("win.visit")
+            .action_name("win.page")
             .action_target(&name.to_variant())
             .css_classes(["flat"])
-            .build();
-        stack
-            .bind_property("visible-child-name", &button, "active")
-            .transform_to(move |_, current: String| Some(current == name))
-            .sync_create()
             .build();
         rail.append(&button);
     }
