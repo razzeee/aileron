@@ -29,6 +29,7 @@ export default defineConfig({
           label: 'Get started',
           items: [
             { label: 'Overview', slug: 'index' },
+            { label: 'Test the Fedora preview', slug: 'testing-preview' },
             { label: 'Run the demo', slug: 'development' },
             { label: 'Example: a repair café', slug: 'field-notes' },
           ],

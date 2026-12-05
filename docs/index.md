@@ -17,7 +17,7 @@ hero:
 ---
 # Local models on the Linux desktop
 
-<p class="prototype-note">This prototype needs Aileron's patched desktop portal. To try it without downloading a model, <a href="../tests/portal/README.md">run the portal tests</a>.</p>
+<p class="prototype-note">This prototype needs Aileron's patched desktop portal. On Fedora Workstation 45, <a href="testing-preview.md">test the preview</a>. To try it without downloading a model, <a href="../tests/portal/README.md">run the portal tests</a>.</p>
 
 <div class="handbook">
   <section class="guide-index" aria-labelledby="guides">
