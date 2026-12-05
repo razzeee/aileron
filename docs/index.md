@@ -35,7 +35,6 @@ hero:
       <dd>Ship the service, runtimes and model catalog.</dd>
     </dl>
     <a class="demo-link" href="development.md#run-the-demo"><img src="images/aileron/demo.svg" alt="" width="34" height="34">Open Aileron Demo</a>
-    <p class="guide-related">See also: <a href="request-lifecycle.md">request cancellation</a>.</p>
   </section>
   <section class="field-feature" aria-labelledby="field-notes">
     <h2 id="field-notes">Field notes</h2>
