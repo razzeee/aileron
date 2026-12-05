@@ -119,4 +119,4 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 
 </details>
 
-The [app developer guide](app-developer-guide.md) explains how to open a session and receive results. The [runtime protocol](runtime-protocol.md) describes the messages an inference engine exchanges with the daemon.
+The [app developer guide](app-developer-guide.md) explains how to open a session and receive results. The [runtime protocol](runtime-protocol.md) describes the messages a runtime adapter exchanges with the daemon.

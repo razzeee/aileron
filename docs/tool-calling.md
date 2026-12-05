@@ -7,13 +7,13 @@ not authorize a calendar lookup, file change or other tool action.
 ## Who reads the calendar?
 
 <figure class="tool-branches">
-  <div class="tool-proposal"><strong>The model proposes a lookup.</strong> “Am I free on Friday?” The model returns a tool name and a date. It has not read the calendar.</div>
-  <div class="tool-decision">The app validates the call and asks to read Friday's events.</div>
+  <div class="tool-proposal"><strong>The user asks, "Am I free on Friday?"</strong> The model returns a calendar tool call with Friday's date.</div>
+  <div class="tool-decision">The app checks the tool name and date, then asks the user for permission to read Friday's events.</div>
   <div class="tool-outcomes">
-    <div><strong>User allows it</strong> The app reads the calendar and returns the lookup result.</div>
-    <div><strong>User declines</strong> The app reports the refusal. No calendar data leaves the app.</div>
+    <div><strong>Allow</strong> The app reads Friday's events and returns the lookup result.</div>
+    <div><strong>Decline</strong> The app reports that the user declined. It never reads the calendar.</div>
   </div>
-  <figcaption>Both paths return a result for the same tool call. Only one runs the lookup.</figcaption>
+  <figcaption>In either case, the app includes the original call ID in its reply.</figcaption>
 </figure>
 
 ## Handle a tool call

@@ -23,9 +23,10 @@ The user still decides whether your app can generate text.
 
 ## Stream a summary
 
-Put this in `src/main.rs`. It asks for a summary of one repair note and
-prints the answer. Loading messages and reasoning are separate events;
-neither belongs in the summary.
+Put this in `src/main.rs`. It prints a summary of one repair note. To run it
+outside Flatpak, install your app's desktop entry first. Pass its ID without
+the `.desktop` suffix, for example `cargo run -- org.example.RepairNotes`.
+Flatpak supplies the ID when you run the sandboxed app.
 
 ```rust
 use aileron_portal_client::{Client, ModelPortal, Options, TextEvent};
@@ -34,6 +35,11 @@ use anyhow::{Result, ensure};
 #[tokio::main]
 async fn main() -> Result<()> {
     let client = Client::connect().await?;
+    if !std::path::Path::new("/.flatpak-info").exists() {
+        let app_id = std::env::args().nth(1)
+            .ok_or_else(|| anyhow::anyhow!("Pass your installed desktop entry's app ID"))?;
+        client.register_host_app(&app_id).await?;
+    }
     let portal = ModelPortal::Language;
     let task = "language.summarize";
     let availability = client.get_use_case_availability(portal, task).await?;
@@ -55,10 +61,7 @@ async fn main() -> Result<()> {
 }
 ```
 
-For a native desktop app, register your installed desktop entry's app ID with
-`client.register_host_app(app_id).await` after connecting, before checking
-availability. Flatpak supplies the sandboxed app's identity. See how
-[Aileron Demo connects](../crates/aileron-demo/src/app.rs).
+For an example with a fixed app ID, see how [Aileron Demo connects](../crates/aileron-demo/src/app.rs).
 
 ## Cancel a request or handle an error
 
@@ -69,13 +72,12 @@ availability. Flatpak supplies the sandboxed app's identity. See how
       <li><strong>Next summary</strong><span>The user selects another article.</span><small>Call <code>respond</code> on the same session.</small></li>
     </ol>
   </div>
-  <figcaption>Close the session after the last request. Stopping the first summary does not require opening another session.</figcaption>
+  <figcaption>Both requests use the same session.</figcaption>
 </figure>
 
-Drop the in-flight request future to cancel that request. Keep the session if
-the user wants to try again. When the task is finished, `session.close().await`
-waits for the portal to acknowledge closure. Dropping the session without
-calling `close` schedules best-effort cleanup.
+After the last request, call `session.close().await` to wait for the portal
+to close the session. If you drop the session instead, the client tries to
+close it in the background.
 
 If the portal returns an unsuccessful request response, use
 `error.downcast_ref::<aileron_portal_client::PortalError>()` on the `anyhow`

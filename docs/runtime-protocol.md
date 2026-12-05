@@ -31,7 +31,7 @@ Apps use the [desktop portal](app-developer-guide.md) instead.
     <text class="traffic-label" x="132" y="57" text-anchor="end">Audio</text>
     <text class="traffic-label" x="318" y="57">Transcript</text>
   </svg>
-  <figcaption>The adapter speaks Aileron's protocol. The engine, whisper.cpp, recognizes the words.</figcaption>
+  <figcaption>The adapter reads the daemon's request. The engine, whisper.cpp, recognizes the words.</figcaption>
 </figure>
 
 1. The app requests `speech.transcribe` through the portal. The daemon looks
@@ -110,41 +110,12 @@ Treat `id` as an opaque string. Echo it in every reply to the request.
 
 ### Cancellation
 
-Cancellation is cooperative and has no termination deadline. Stopping a
-shared container can interrupt other sessions. Do not reopen a session ID
-while the daemon is closing it. For app-side cancellation, see
-[how to close a portal request](app-developer-guide.md#run-a-request).
-
-<details>
-<summary>How the daemon keeps a late cancellation from stopping a newer request</summary>
-
-The daemon tracks each session's requests with an epoch. Closing the session
-advances the epoch. Reopening the same session ID preserves it, so an old
-request token cannot become valid again. The daemon keeps one map entry per
-cancelled or closed session until it exits. At `u64::MAX`, it rejects new
-work for that session.
-
-The cancellation handler holds the epoch mutex while it advances the epoch,
-records the active handles and marks them for termination. It retires and
-waits for those handles without looking them up again. A second lookup could
-include a newer request. When both locks are needed, acquire the epoch lock
-before the closed-session lock.
-
-A request that registers after the snapshot relies on its guard or polling
-watcher to detect cancellation. Each registration gets a unique ID from an
-atomic counter. Dropping its guard removes only that ID, even if a newer
-registration uses the same handle. If the counter runs out of IDs, the
-allocator panics before insertion.
-
-The daemon tests cover guard cleanup across threads, snapshot ordering, late
-registration, reopening a session and counter exhaustion:
-
-```sh
-cargo test --locked -p aileron-daemon --all-targets
-cargo clippy --locked -p aileron-daemon --all-targets -- -D warnings
-```
-
-</details>
+When an app [closes a request](app-developer-guide.md#run-a-request), the
+daemon cancels that request by number. A late cancellation for the first
+request does not cancel the next one. Closing the session instead marks it
+closed and cancels outstanding work for that session. Cancellation is
+cooperative and has no termination deadline. If the daemon stops a shared
+container, it can interrupt work in other sessions.
 
 ## Classification
 
