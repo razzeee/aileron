@@ -8,4 +8,7 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     XDG_CACHE_HOME=/tmp
 
 RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch==2.7.1 \
-    && pip install --no-cache-dir numpy==2.3.1
+    && pip install --no-cache-dir numpy==2.3.1 \
+    && torch_dir="$(python -c 'import sysconfig; print(sysconfig.get_path("platlib") + "/torch")')" \
+    && rm -rf "$torch_dir/test" \
+    && rm -f "$torch_dir"/bin/test_* "$torch_dir"/bin/*StoreTest
