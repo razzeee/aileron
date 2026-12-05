@@ -799,17 +799,12 @@ fn show_catalog_profile_details(
         let profile_id = details.profile_id.clone();
         glib::spawn_future_local(async move {
             loop {
-                let status = gio::spawn_blocking(super::downloads_page::load_installs).await;
+                let status = gio::spawn_blocking(super::downloads_page::load_active_installs).await;
                 let Some(button) = button.upgrade().filter(|button| button.root().is_some()) else {
                     return;
                 };
                 match status {
-                    Ok(Ok(rows))
-                        if rows.iter().any(|row| {
-                            row.profile_id == profile_id
-                                && !super::install_is_terminal_status(&row.status)
-                        }) =>
-                    {
+                    Ok(Ok(rows)) if rows.iter().any(|row| row.profile_id == profile_id) => {
                         button.set_label("Installing…")
                     }
                     Ok(Ok(_)) => {
@@ -1240,13 +1235,6 @@ fn run_profile_install(
     window: Option<gtk4::Window>,
     install: impl FnOnce() -> InstallResult + Send + 'static,
 ) {
-    if let Some(window) = &window {
-        let _ = gtk4::prelude::WidgetExt::activate_action(
-            window,
-            "win.visit",
-            Some(&"downloads".to_variant()),
-        );
-    }
     lists
         .downloads
         .emit(DownloadsMsg::InstallStarted(profile.clone()));
