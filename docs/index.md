@@ -29,8 +29,8 @@ hero:
       <dd>Add <code>aileron-portal-client</code> to a Tokio app and stream a summary.</dd>
       <dt><a href="tool-calling.md">Tool calls and approval</a></dt>
       <dd>Decide which actions a model can request.</dd>
-      <dt><a href="runtime-protocol.md">Runtime protocol</a></dt>
-      <dd>Connect an inference engine to the daemon.</dd>
+      <dt><a href="runtime-protocol.md">Connect an inference engine</a></dt>
+      <dd>Write the program that runs inside a model's container and answers the daemon's requests.</dd>
       <dt><a href="distro-packaging.md">Distribution packaging</a></dt>
       <dd>Ship the service, runtimes and model catalog.</dd>
     </dl>

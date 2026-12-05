@@ -1,4 +1,26 @@
-# Runtime Varlink protocol
+# Connect an inference engine
+
+A runtime adapter is the program inside a model's container that answers
+requests from the Aileron daemon. The engine runs the model. The adapter
+turns a daemon request into an operation the engine understands and sends
+the result back. You write an adapter when adding support for a new engine.
+Apps use the [desktop portal](app-developer-guide.md) instead.
+
+For example, when a notes app asks to transcribe a recording:
+
+1. The app requests `speech.transcribe` through the portal. The daemon looks
+   up the profile assigned to that task. The [Whisper Medium profile](../manifests/models/whisper-medium-q5-0.json)
+   specifies the model weights and the `whisper-cpp` runtime.
+2. The daemon starts or reuses the profile's container and sends the audio
+   to its adapter in an [`aileron.Runtime.Transcribe` request](#audio-transcription-and-translation).
+3. The [Whisper adapter](../crates/aileron-runtime/src/bin/asr_whisper_cpp.rs)
+   runs whisper.cpp and returns transcript text. The app receives the text
+   through the portal without knowing which engine produced it.
+
+If you're adding model weights that an existing runtime already supports,
+you only need a [model manifest](distro-packaging.md), not another adapter.
+
+## Start an adapter
 
 Implement the private [aileron.Runtime Varlink interface](../crates/aileron-runtime-wire/aileron.Runtime.varlink) on file descriptor 0. The daemon passes a connected Unix stream socket through `crun`. Read requests and write replies on that socket. After loading the model, write `[runtime-name] ready` to stderr. Use stderr for logs and startup status.
 
