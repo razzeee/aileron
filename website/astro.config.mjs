@@ -45,7 +45,7 @@ export default defineConfig({
           label: 'Package and extend Aileron',
           items: [
             { label: 'Distribution packaging', slug: 'distro-packaging' },
-            { label: 'Runtime adapters', slug: 'runtime-protocol' },
+            { label: 'Connect an inference engine', slug: 'runtime-protocol' },
           ],
         },
       ],
