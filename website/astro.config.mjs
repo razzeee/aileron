@@ -46,7 +46,6 @@ export default defineConfig({
           items: [
             { label: 'Distribution packaging', slug: 'distro-packaging' },
             { label: 'Runtime adapters', slug: 'runtime-protocol' },
-            { label: 'Daemon cancellation', slug: 'request-lifecycle' },
           ],
         },
       ],
