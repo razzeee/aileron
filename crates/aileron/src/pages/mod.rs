@@ -1,4 +1,7 @@
-use std::{cell::Cell, rc::Rc};
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::rc::Rc;
 
 pub mod activity_page;
 pub mod downloads_page;
@@ -6,6 +9,49 @@ pub mod models_page;
 pub mod overview_page;
 pub mod permissions_page;
 pub mod runtimes_page;
+
+#[derive(Clone)]
+struct LiveList<V, K = String> {
+    list: gtk4::ListBox,
+    rows: Rc<RefCell<HashMap<K, (gtk4::ListBoxRow, V)>>>,
+}
+
+impl<V, K: Eq + Hash> LiveList<V, K> {
+    fn new(list: &gtk4::ListBox) -> Self {
+        Self {
+            list: list.clone(),
+            rows: Rc::default(),
+        }
+    }
+
+    fn refresh<T>(
+        &self,
+        items: Vec<(K, T)>,
+        mut create: impl FnMut(&T) -> (gtk4::ListBoxRow, V),
+        mut update: impl FnMut(&V, &T),
+    ) {
+        use gtk4::prelude::*;
+        let keys: HashSet<_> = items.iter().map(|(key, _)| key).collect();
+        let mut rows = self.rows.borrow_mut();
+        rows.retain(|key, (row, _)| {
+            if keys.contains(key) {
+                return true;
+            }
+            self.list.remove(row);
+            false
+        });
+        for (index, (key, item)) in items.into_iter().enumerate() {
+            let (row, view) = rows.entry(key).or_insert_with(|| create(&item));
+            if row.parent().is_none() {
+                self.list.insert(row, index as i32);
+            } else if row.index() != index as i32 {
+                self.list.remove(row);
+                self.list.insert(row, index as i32);
+            }
+            update(view, &item);
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct OperationQueue {

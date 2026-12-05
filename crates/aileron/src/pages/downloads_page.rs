@@ -6,10 +6,12 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{Box, Button, Label, ListBox, Orientation, ProgressBar, Spinner};
 use libadwaita::prelude::*;
-use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
+use libadwaita::{AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{RefreshGeneration, format_duration, format_speed, install_is_terminal_status};
+use super::{
+    LiveList, RefreshGeneration, format_duration, format_speed, install_is_terminal_status,
+};
 
 pub struct DownloadsPage {
     pending_installs: Vec<Option<String>>,
@@ -24,6 +26,7 @@ pub enum DownloadsMsg {
 
 pub struct DownloadsWidgets {
     list_box: ListBox,
+    rows: LiveList<DownloadRow>,
     group: PreferencesGroup,
     refresh: RefreshGeneration,
     retries: Rc<Cell<u8>>,
@@ -52,6 +55,7 @@ impl SimpleComponent for DownloadsPage {
         };
         let widgets = DownloadsWidgets {
             group,
+            rows: LiveList::new(&list_box),
             list_box,
             refresh: RefreshGeneration::default(),
             retries: Rc::default(),
@@ -75,6 +79,7 @@ impl SimpleComponent for DownloadsPage {
         let refresh = widgets.refresh.clone();
         let generation = refresh.begin();
         let list = widgets.list_box.clone();
+        let rows = widgets.rows.clone();
         let pending = self.pending_installs.clone();
         widgets
             .group
@@ -119,7 +124,7 @@ impl SimpleComponent for DownloadsPage {
                 if !active {
                     retries.set(retries.get().saturating_sub(1));
                 }
-                render_downloads(&list, installs, &runtime_ids, &pending);
+                render_downloads(&rows, installs, &runtime_ids, &pending);
                 if !keep_polling {
                     return;
                 }
@@ -157,12 +162,12 @@ pub(super) fn load_installs() -> Result<Vec<InstallStatus>, String> {
 }
 
 fn render_downloads(
-    list: &ListBox,
+    list: &LiveList<DownloadRow>,
     installs: Result<Vec<InstallStatus>, String>,
     profile_runtime_ids: &HashMap<String, String>,
     pending: &[Option<String>],
 ) {
-    clear_list(list);
+    let mut items = Vec::new();
     for profile in pending
         .iter()
         .flatten()
@@ -174,37 +179,32 @@ fn render_downloads(
         }) {
             continue;
         }
-        let row = ActionRow::new();
-        row.set_title("Preparing profile installation…");
-        row.set_subtitle(profile);
-        list.append(&row);
+        items.push((
+            format!("pending:{profile}"),
+            DownloadItem::message("Preparing profile installation…", profile),
+        ));
     }
-    let installs = match installs {
+    let mut installs = match installs {
         Ok(installs) => installs,
         Err(reason) => {
-            let row = ActionRow::new();
-            row.set_title("Downloads unavailable");
-            row.set_subtitle(&reason);
-            list.append(&row);
-            return;
+            items.push((
+                "error".into(),
+                DownloadItem::message("Downloads unavailable", &reason),
+            ));
+            Vec::new()
         }
     };
-
-    let installs = installs
-        .into_iter()
-        .filter(|install| install.status != "Completed")
-        .collect::<Vec<_>>();
-
-    if installs.is_empty() && pending.is_empty() {
-        let row = ActionRow::new();
-        row.set_title("No active downloads");
-        row.set_subtitle(
-            "Install and runtime image progress appears here while downloads are running.",
-        );
-        list.append(&row);
-        return;
+    installs.retain(|install| install.status != "Completed");
+    installs.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+    if installs.is_empty() && pending.is_empty() && items.is_empty() {
+        items.push((
+            "empty".into(),
+            DownloadItem::message(
+                "No active downloads",
+                "Install and runtime image progress appears here while downloads are running.",
+            ),
+        ));
     }
-
     let (profile_installs, runtime_installs): (Vec<_>, Vec<_>) = installs
         .into_iter()
         .partition(|install| !is_runtime_download(&install.profile_id));
@@ -212,152 +212,176 @@ fn render_downloads(
     let mut grouped_runtime_downloads = HashSet::new();
 
     for install in &profile_installs {
-        list.append(&profile_download_row(install, None, None));
+        items.push((
+            format!("profile:{}", install.profile_id),
+            DownloadItem::profile(install),
+        ));
         for runtime_install in
             matching_runtime_installs(install, &runtime_installs, profile_runtime_ids)
         {
             grouped_runtime_downloads.insert(runtime_install.profile_id.clone());
-            list.append(&runtime_setup_row(runtime_install, true));
+            items.push((
+                format!(
+                    "group:{}:{}",
+                    install.profile_id, runtime_install.profile_id
+                ),
+                DownloadItem::runtime(runtime_install, true),
+            ));
         }
     }
     for install in &runtime_installs {
         if !grouped_runtime_downloads.contains(&install.profile_id) {
-            list.append(&runtime_setup_row(install, false));
+            items.push((
+                install.profile_id.clone(),
+                DownloadItem::runtime(install, false),
+            ));
+        }
+    }
+    list.refresh(items, DownloadRow::create, DownloadRow::update);
+}
+
+#[derive(Default)]
+struct DownloadItem {
+    title: String,
+    subtitle: String,
+    progress_text: Option<String>,
+    fraction: Option<f64>,
+    spinning: bool,
+    grouped: bool,
+    profile: Option<String>,
+    terminal: bool,
+    cancelling: bool,
+    wrap_subtitle: bool,
+}
+
+impl DownloadItem {
+    fn message(title: &str, subtitle: &str) -> Self {
+        Self {
+            title: title.into(),
+            subtitle: subtitle.into(),
+            wrap_subtitle: true,
+            ..Self::default()
+        }
+    }
+
+    fn profile(install: &InstallStatus) -> Self {
+        let determinate = install.total_bytes > 0 && !is_runtime_setup_status(&install.status);
+        Self {
+            title: download_title(&install.profile_id),
+            subtitle: download_subtitle(
+                install.bytes_pulled,
+                install.total_bytes,
+                install.bytes_per_second,
+                install.eta_seconds,
+                &install.status,
+                install.cancel_requested,
+                None,
+            ),
+            fraction: determinate.then(|| {
+                (install.bytes_pulled as f64 / install.total_bytes as f64).clamp(0.0, 1.0)
+            }),
+            spinning: !determinate && !install_is_terminal(install),
+            profile: Some(install.profile_id.clone()),
+            terminal: install_is_terminal(install),
+            cancelling: install.cancel_requested,
+            ..Self::default()
+        }
+    }
+
+    fn runtime(install: &InstallStatus, grouped: bool) -> Self {
+        let fraction = runtime_progress_fraction(install);
+        Self {
+            title: runtime_setup_title(install),
+            subtitle: runtime_detail_line(install),
+            progress_text: runtime_progress_text(install),
+            fraction,
+            spinning: fraction.is_none() && !install_is_terminal(install),
+            grouped,
+            ..Self::default()
         }
     }
 }
 
-fn profile_download_row(
-    install: &InstallStatus,
-    runtime_install: Option<&InstallStatus>,
-    window: Option<gtk4::Window>,
-) -> Box {
-    let row = Box::new(Orientation::Horizontal, 12);
-    row.set_margin_top(10);
-    row.set_margin_bottom(10);
-    row.set_margin_start(12);
-    row.set_margin_end(12);
-
-    let details = Box::new(Orientation::Vertical, 6);
-    details.set_hexpand(true);
-    details.set_halign(gtk4::Align::Fill);
-
-    let title = Label::new(Some(&download_title(&install.profile_id)));
-    configure_download_label(&title, 48);
-    title.add_css_class("heading");
-
-    let subtitle = Label::new(Some(&download_subtitle(
-        install.bytes_pulled,
-        install.total_bytes,
-        install.bytes_per_second,
-        install.eta_seconds,
-        &install.status,
-        install.cancel_requested,
-        runtime_install,
-    )));
-    configure_download_label(&subtitle, 64);
-    subtitle.add_css_class("dim-label");
-
-    details.append(&title);
-    details.append(&subtitle);
-    if let Some(runtime_install) = runtime_install
-        && runtime_install.total_bytes > 0
-    {
-        let progress = ProgressBar::new();
-        progress.set_hexpand(true);
-        progress.set_fraction(
-            (runtime_install.bytes_pulled as f64 / runtime_install.total_bytes as f64)
-                .clamp(0.0, 1.0),
-        );
-        details.append(&progress);
-    } else if install.total_bytes > 0 && !is_runtime_setup_status(&install.status) {
-        let progress = ProgressBar::new();
-        progress.set_hexpand(true);
-        progress.set_fraction(
-            (install.bytes_pulled as f64 / install.total_bytes as f64).clamp(0.0, 1.0),
-        );
-        details.append(&progress);
-    }
-    row.append(&details);
-
-    let runtime_is_indeterminate = runtime_install
-        .map(|runtime_install| runtime_install.total_bytes <= 0)
-        .unwrap_or(false);
-    if ((install.total_bytes <= 0 || is_runtime_setup_status(&install.status))
-        || runtime_is_indeterminate)
-        && !install_is_terminal(install)
-    {
-        let spinner = Spinner::new();
-        spinner.set_valign(gtk4::Align::Center);
-        spinner.start();
-        row.append(&spinner);
-    }
-
-    if install_is_terminal(install) {
-        return row;
-    }
-
-    let cancel = Button::with_label("Cancel download");
-    cancel.set_valign(gtk4::Align::Center);
-    cancel.set_sensitive(!install.cancel_requested);
-    let profile_id = install.profile_id.clone();
-    cancel.connect_clicked(move |btn| {
-        let window = window
-            .clone()
-            .or_else(|| btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok()));
-        confirm_cancel_install(&profile_id, window);
-    });
-    row.append(&cancel);
-    row
+#[derive(Clone)]
+struct DownloadRow {
+    title: Label,
+    subtitle: Label,
+    progress_text: Label,
+    progress: ProgressBar,
+    spinner: Spinner,
+    cancel: Button,
 }
 
-fn runtime_setup_row(install: &InstallStatus, grouped: bool) -> Box {
-    let row = Box::new(Orientation::Horizontal, 12);
-    row.set_margin_top(if grouped { 6 } else { 8 });
-    row.set_margin_bottom(10);
-    row.set_margin_start(if grouped { 54 } else { 12 });
-    row.set_margin_end(12);
-
-    let fraction = runtime_progress_fraction(install);
-    if fraction.is_none() && !install_is_terminal(install) {
+impl DownloadRow {
+    fn create(item: &DownloadItem) -> (gtk4::ListBoxRow, Self) {
+        let content = Box::new(Orientation::Horizontal, 12);
+        content.set_margin_top(if item.grouped { 6 } else { 10 });
+        content.set_margin_bottom(10);
+        content.set_margin_start(if item.grouped { 54 } else { 12 });
+        content.set_margin_end(12);
+        let details = Box::new(Orientation::Vertical, 6);
+        details.set_hexpand(true);
+        let title = Label::new(None);
+        configure_download_label(&title, 48);
+        if !item.grouped {
+            title.add_css_class("heading");
+        }
+        details.append(&title);
+        let subtitle = Label::new(None);
+        let progress_text = Label::new(None);
+        for label in [&subtitle, &progress_text] {
+            configure_download_label(label, 64);
+            label.add_css_class("dim-label");
+            details.append(label);
+        }
+        if item.wrap_subtitle {
+            subtitle.set_ellipsize(pango::EllipsizeMode::None);
+            subtitle.set_wrap(true);
+            subtitle.set_wrap_mode(pango::WrapMode::WordChar);
+        }
+        let progress = ProgressBar::new();
+        details.append(&progress);
+        content.append(&details);
         let spinner = Spinner::new();
         spinner.set_valign(gtk4::Align::Center);
-        spinner.start();
-        row.append(&spinner);
+        content.append(&spinner);
+        let cancel = Button::with_label("Cancel download");
+        cancel.set_valign(gtk4::Align::Center);
+        if let Some(id) = item.profile.clone() {
+            cancel
+                .connect_clicked(move |btn| confirm_cancel_install(&id, btn.root().and_downcast()));
+        }
+        content.append(&cancel);
+        let row = gtk4::ListBoxRow::builder().child(&content).build();
+        (
+            row,
+            Self {
+                title,
+                subtitle,
+                progress_text,
+                progress,
+                spinner,
+                cancel,
+            },
+        )
     }
 
-    let details = Box::new(Orientation::Vertical, 5);
-    details.set_hexpand(true);
-    details.set_halign(gtk4::Align::Fill);
-
-    let title = Label::new(Some(&runtime_setup_title(install)));
-    configure_download_label(&title, 48);
-    if !grouped {
-        title.add_css_class("heading");
+    fn update(&self, item: &DownloadItem) {
+        self.title.set_label(&item.title);
+        self.subtitle.set_label(&item.subtitle);
+        self.progress_text
+            .set_label(item.progress_text.as_deref().unwrap_or_default());
+        self.progress_text.set_visible(item.progress_text.is_some());
+        if let Some(fraction) = item.fraction {
+            self.progress.set_fraction(fraction);
+        }
+        self.progress.set_visible(item.fraction.is_some());
+        self.spinner.set_spinning(item.spinning);
+        self.spinner.set_visible(item.spinning);
+        self.cancel
+            .set_visible(item.profile.is_some() && !item.terminal);
+        self.cancel.set_sensitive(!item.cancelling);
     }
-
-    let subtitle = Label::new(Some(&runtime_detail_line(install)));
-    configure_download_label(&subtitle, 64);
-    subtitle.add_css_class("dim-label");
-
-    details.append(&title);
-    details.append(&subtitle);
-
-    if let Some(text) = runtime_progress_text(install) {
-        let progress_label = Label::new(Some(&text));
-        configure_download_label(&progress_label, 64);
-        progress_label.add_css_class("dim-label");
-        details.append(&progress_label);
-    }
-    if let Some(fraction) = fraction {
-        let progress = ProgressBar::new();
-        progress.set_hexpand(true);
-        progress.set_fraction(fraction);
-        details.append(&progress);
-    }
-
-    row.append(&details);
-    row
 }
 
 fn configure_download_label(label: &Label, max_width_chars: i32) {
@@ -643,17 +667,42 @@ fn confirm_cancel_install(profile_id: &str, window: Option<gtk4::Window>) {
     dialog.present(window.as_ref());
 }
 
-fn clear_list(list: &ListBox) {
-    while let Some(child) = list.first_child() {
-        list.remove(&child);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn progress_refresh_keeps_download_row() {
+        gtk4::init().unwrap();
+        let list = ListBox::new();
+        let window = gtk4::Window::builder().child(&list).build();
+        window.present();
+        let rows = LiveList::new(&list);
+        let mut install = install_status("test-profile", "Downloading model");
+        install.total_bytes = 100;
+        render_downloads(&rows, Ok(vec![install.clone()]), &HashMap::new(), &[]);
+        let row = list.row_at_index(0).unwrap();
+        let cancel = rows.rows.borrow()["profile:test-profile"].1.cancel.clone();
+        assert!(cancel.grab_focus());
+        install.bytes_pulled = 64;
+        render_downloads(&rows, Ok(vec![install]), &HashMap::new(), &[]);
+        assert_eq!(list.row_at_index(0).unwrap(), row);
+        assert_eq!(
+            gtk4::prelude::GtkWindowExt::focus(&window),
+            Some(cancel.upcast())
+        );
+        assert_eq!(
+            rows.rows.borrow()["profile:test-profile"]
+                .1
+                .progress
+                .fraction(),
+            0.64
+        );
+        window.close();
+    }
 
     #[test]
     fn runtime_name_is_human_readable() {
