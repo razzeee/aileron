@@ -66,8 +66,15 @@ You can also run `./target/release/aileron` directly.
 
 ## Run the demo
 
-In the manager, install a profile that supports `language.summarize` and
-assign it to that task. Install the demo for the current user:
+In the manager, open **Task Assignments** and find **Summarize text**
+(`language.summarize`). Install a compatible profile and assign it to the task.
+
+<figure>
+  <img src="images/manager-task-assignments.webp" width="950" height="730" loading="lazy" alt="Aileron's Task Assignments page. The Summarize text row shows Missing, a recommended profile and an Install button.">
+  <figcaption>Start with the task you want to try. The recommended profile depends on your hardware.</figcaption>
+</figure>
+
+Install the demo for the current user:
 
 ```sh
 PREFIX="$HOME/.local" sh crates/aileron-demo/install.sh target/release/aileron-demo
@@ -79,6 +86,11 @@ with the desktop entry installed so the host portal can identify the app.
 Open **Text**, enter an article, and select **Summarize**. The first time,
 the portal asks whether the demo can generate text. You can change your
 answer in the manager's **App Permissions**.
+
+<figure>
+  <img src="images/demo-experiments.webp" width="890" height="770" loading="lazy" alt="Aileron Demo's start screen. The Text tile says Summarize or rewrite a passage, beside the Audio and Image tiles.">
+  <figcaption>Choose Text for the summary example. Conversation and Tool Calls are separate experiments below the input tiles.</figcaption>
+</figure>
 
 ### Build the sandboxed demo
 
