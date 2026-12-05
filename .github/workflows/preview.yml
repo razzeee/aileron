@@ -54,6 +54,7 @@ jobs:
           flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub org.flatpak.Builder
       - name: Bundle demo with sandbox entitlements
+        shell: dbus-run-session -- bash -e {0}
         run: |
           demo=crates/aileron-demo/flatpak
           id=io.github.razzeee.aileron.Demo
