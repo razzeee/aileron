@@ -62,6 +62,16 @@ availability. Flatpak supplies the sandboxed app's identity. See how
 
 ## Cancel a request or handle an error
 
+<figure class="session-timeline" id="one-session-two-requests">
+  <div class="session-span"><strong>One open session</strong>
+    <ol>
+      <li><strong>First summary</strong><span>Tokens arrive. The user presses Stop.</span><small>Drop the request future.</small></li>
+      <li><strong>Next summary</strong><span>The user selects another article.</span><small>Call <code>respond</code> on the same session.</small></li>
+    </ol>
+  </div>
+  <figcaption>Close the session after the last request. Stopping the first summary does not require opening another session.</figcaption>
+</figure>
+
 Drop the in-flight request future to cancel that request. Keep the session if
 the user wants to try again. When the task is finished, `session.close().await`
 waits for the portal to acknowledge closure. Dropping the session without
