@@ -224,15 +224,67 @@ jobs:
       - name: Run model portal integration tests
         run: meson test -C target/portal-ci integration/model_portals --timeout-multiplier 2 --print-errorlogs
 
+  llama-server-image-matrix:
+    name: Select llama-server image variants
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      variants: ${{ steps.variants.outputs.variants }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select variants from changed image inputs
+        id: variants
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # GitHub checks out the test merge commit for pull requests.
+          variants='["cpu","vulkan","cuda","rocm"]'
+          if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            status=0
+            git diff --quiet "$BASE_SHA" HEAD -- \
+              .github/workflows/ci.yml .github/actions/native-build-args \
+              .dockerignore Cargo.toml Cargo.lock ':(glob)crates/**/Cargo.toml' \
+              crates/aileron-runtime crates/aileron-runtime-wire \
+              ':(exclude)crates/aileron-runtime/src/bin/stub.rs' \
+              ':(exclude)crates/aileron-runtime/src/bin/tts_phonon.rs' \
+              ':(exclude)crates/aileron-runtime-wire/src/python.rs' \
+              runtimes/llm-vision-whisper \
+              ':(exclude)runtimes/llm-vision-whisper/README.md' \
+              ':(exclude)runtimes/llm-vision-whisper/runtime.json' \
+              ':(exclude)runtimes/llm-vision-whisper/bench' \
+              ':(exclude)runtimes/llm-vision-whisper/tests' || status=$?
+            if [[ "$status" == 0 ]]; then
+              # Cargo discovers workspace targets by filename, even in crates it does not build.
+              git diff --quiet --no-renames --diff-filter=ADT "$BASE_SHA" HEAD -- \
+                ':(glob)crates/*/src/lib.rs' ':(glob)crates/*/src/main.rs' \
+                ':(glob)crates/*/src/bin/*.rs' ':(glob)crates/*/src/bin/*/main.rs' \
+                ':(glob)crates/*/examples/*.rs' ':(glob)crates/*/examples/*/main.rs' \
+                ':(glob)crates/*/tests/*.rs' ':(glob)crates/*/tests/*/main.rs' \
+                ':(glob)crates/*/benches/*.rs' ':(glob)crates/*/benches/*/main.rs' || status=$?
+            fi
+            case "$status" in
+              0) variants='["cpu","vulkan"]' ;;
+              1) ;;
+              *) exit "$status" ;;
+            esac
+          fi
+          echo "variants=$variants" >> "$GITHUB_OUTPUT"
+
   llama-server-image:
     name: Private llama-server image (${{ matrix.variant }})
+    needs: llama-server-image-matrix
     runs-on: ubuntu-24.04
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
-        variant: [cpu, cuda, rocm, vulkan]
+        variant: ${{ fromJSON(needs.llama-server-image-matrix.outputs.variants) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
 
