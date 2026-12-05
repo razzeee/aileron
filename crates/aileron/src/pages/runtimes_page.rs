@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use aileron_varlink::aileron_Models::{InstallStatus, OciRuntimeImage};
 use gtk4::prelude::*;
@@ -7,7 +8,7 @@ use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{install_is_terminal_status, source_label};
+use super::{LiveList, RefreshGeneration, install_is_terminal_status, source_label};
 
 pub struct RuntimesPage;
 
@@ -17,7 +18,7 @@ pub enum RuntimesMsg {
 }
 
 pub struct RuntimesWidgets {
-    list_box: ListBox,
+    list_box: Rc<RuntimeView>,
 }
 
 struct RuntimeList {
@@ -60,7 +61,7 @@ impl SimpleComponent for RuntimesPage {
     }
 }
 
-fn build_page(page: &PreferencesPage) -> ListBox {
+fn build_page(page: &PreferencesPage) -> Rc<RuntimeView> {
     let group = PreferencesGroup::new();
     group.set_title("Runtime Images");
     group.set_description(Some("Profiles share these local engines to run models."));
@@ -81,6 +82,10 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     list_box.add_css_class("boxed-list");
 
     group.add(&list_box);
+    let list_box = Rc::new(RuntimeView {
+        rows: LiveList::new(&list_box),
+        generation: RefreshGeneration::default(),
+    });
 
     {
         let list_box = list_box.clone();
@@ -94,9 +99,11 @@ fn build_page(page: &PreferencesPage) -> ListBox {
     list_box
 }
 
-fn refresh_runtime_images(list_box: &ListBox) {
-    clear_list(list_box);
-    append_message(list_box, "Loading runtime images");
+fn refresh_runtime_images(list_box: &Rc<RuntimeView>) {
+    if list_box.rows.list.first_child().is_none() {
+        append_message(list_box, "Loading runtime images");
+    }
+    let generation = list_box.generation.begin();
 
     let list_box = list_box.clone();
     glib::spawn_future_local(async move {
@@ -127,12 +134,14 @@ fn refresh_runtime_images(list_box: &ListBox) {
         .map_err(|_| "Runtime image list task failed".to_string())
         .and_then(|result| result);
 
-        render_runtime_images(&list_box, result);
+        if list_box.generation.is_current(generation) {
+            render_runtime_images(&list_box, result);
+        }
     });
 }
 
-fn render_runtime_images(list_box: &ListBox, result: Result<RuntimeList, String>) {
-    clear_list(list_box);
+fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList, String>) {
+    let mut items = Vec::new();
     match result {
         Ok(RuntimeList {
             images,
@@ -140,14 +149,23 @@ fn render_runtime_images(list_box: &ListBox, result: Result<RuntimeList, String>
             cache_bytes,
         }) => {
             if let Some(bytes) = cache_bytes.filter(|bytes| *bytes > 0) {
-                append_message(
-                    list_box,
-                    &format!("Shared download cache: {}", format_bytes(bytes)),
-                );
+                items.push((
+                    RuntimeKey::Message("cache"),
+                    RuntimeItem::Message(
+                        format!("Shared download cache: {}", format_bytes(bytes)),
+                        String::new(),
+                    ),
+                ));
             }
             if images.is_empty() {
-                append_empty_state(list_box);
-                return;
+                items.push((
+                    RuntimeKey::Message("empty"),
+                    RuntimeItem::Message(
+                        "No runtime images installed".into(),
+                        "Runtime images appear here after Aileron pulls a labeled OCI image."
+                            .into(),
+                    ),
+                ));
             }
             let has_pending_update_check = images
                 .iter()
@@ -164,7 +182,15 @@ fn render_runtime_images(list_box: &ListBox, result: Result<RuntimeList, String>
                 .collect::<HashMap<_, _>>();
             for image in images {
                 let active_download = active_runtime_downloads.get(&image.image_ref);
-                append_runtime_image_row(list_box, image, active_download);
+                items.push((
+                    RuntimeKey::Image {
+                        runtime: image.runtime_id.clone(),
+                        variant: image.variant.clone(),
+                        id: image.image_id.clone(),
+                        reference: image.image_ref.clone(),
+                    },
+                    RuntimeItem::Image(image, active_download.map(|d| d.status.clone())),
+                ));
             }
             if runtime_list_should_refresh(
                 has_pending_update_check,
@@ -173,14 +199,21 @@ fn render_runtime_images(list_box: &ListBox, result: Result<RuntimeList, String>
                 refresh_runtime_images_after_pending_work(list_box);
             }
         }
-        Err(e) => append_message(list_box, &format!("Error: {e}")),
+        Err(e) => items.push((
+            RuntimeKey::Message("error"),
+            RuntimeItem::Message(format!("Error: {e}"), String::new()),
+        )),
     }
+    list_box.apply(items);
 }
 
-fn refresh_runtime_images_after_pending_work(list_box: &ListBox) {
+fn refresh_runtime_images_after_pending_work(list_box: &Rc<RuntimeView>) {
     let list_box = list_box.clone();
+    let generation = list_box.generation.begin();
     glib::timeout_add_seconds_local(2, move || {
-        refresh_runtime_images(&list_box);
+        if list_box.generation.is_current(generation) {
+            refresh_runtime_images(&list_box);
+        }
         glib::ControlFlow::Break
     });
 }
@@ -189,11 +222,85 @@ fn runtime_list_should_refresh(has_pending_update_check: bool, has_active_downlo
     has_pending_update_check || has_active_download
 }
 
-fn append_runtime_image_row(
-    list_box: &ListBox,
-    image: OciRuntimeImage,
-    active_download: Option<&InstallStatus>,
-) {
+struct RuntimeView {
+    rows: LiveList<RuntimeRow, RuntimeKey>,
+    generation: RefreshGeneration,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+enum RuntimeKey {
+    Message(&'static str),
+    Image {
+        runtime: String,
+        variant: String,
+        id: String,
+        reference: String,
+    },
+}
+
+enum RuntimeItem {
+    Message(String, String),
+    Image(OciRuntimeImage, Option<String>),
+}
+enum RuntimeRow {
+    Message(ActionRow),
+    Image {
+        metadata: Label,
+        update: Button,
+        remove: Button,
+        fallback: Rc<std::cell::Cell<bool>>,
+    },
+}
+impl RuntimeView {
+    fn apply(self: &Rc<Self>, items: Vec<(RuntimeKey, RuntimeItem)>) {
+        self.rows.refresh(
+            items,
+            |item| match item {
+                RuntimeItem::Message(_, _) => {
+                    let row = ActionRow::new();
+                    (row.clone().upcast(), RuntimeRow::Message(row))
+                }
+                RuntimeItem::Image(image, _) => create_image_row(self, image),
+            },
+            |row, item| match (row, item) {
+                (RuntimeRow::Message(row), RuntimeItem::Message(title, subtitle)) => {
+                    row.set_title(title);
+                    row.set_subtitle(subtitle);
+                }
+                (
+                    RuntimeRow::Image {
+                        metadata,
+                        update,
+                        remove,
+                        fallback,
+                    },
+                    RuntimeItem::Image(image, download),
+                ) => {
+                    fallback.set(image.removable_fallback == Some(true));
+                    metadata.set_label(&runtime_metadata(image, download.as_deref()));
+                    update.set_visible(runtime_update_action_visible(image, download.is_some()));
+                    let label = if download.is_some() {
+                        "Updating"
+                    } else {
+                        "Update"
+                    };
+                    if update.label().as_deref() != Some(label) {
+                        update.set_label(label);
+                    }
+                    update.set_sensitive(download.is_none());
+                    remove
+                        .set_visible((!image.in_use || fallback.get()) && image.source != "system");
+                    remove.set_sensitive(download.is_none());
+                }
+                _ => unreachable!("runtime row key changed kind"),
+            },
+        );
+    }
+}
+fn create_image_row(
+    list_box: &Rc<RuntimeView>,
+    image: &OciRuntimeImage,
+) -> (gtk4::ListBoxRow, RuntimeRow) {
     let row = Box::new(Orientation::Horizontal, 18);
     row.set_margin_top(12);
     row.set_margin_bottom(12);
@@ -221,29 +328,7 @@ fn append_runtime_image_row(
     image_ref.add_css_class("dim-label");
     details.append(&image_ref);
 
-    let removable_fallback = image.removable_fallback == Some(true);
-    let usage = if removable_fallback {
-        format!("fallback for {}", image.used_by_profiles.join(", "))
-    } else if !image.used_by_profiles.is_empty() {
-        format!("in use by {}", image.used_by_profiles.join(", "))
-    } else if image.in_use {
-        "in use".to_string()
-    } else {
-        "unused".to_string()
-    };
-    let status = if let Some(download) = active_download {
-        format!("updating · {}", download.status)
-    } else if image.update_status.is_empty() {
-        "status unknown".to_string()
-    } else {
-        runtime_status_label(&image.update_status).to_string()
-    };
-
-    let metadata = Label::new(Some(&format!(
-        "{} · {} · {usage} · {status}",
-        format_bytes(image.size_bytes),
-        source_label(&image.source),
-    )));
+    let metadata = Label::new(None);
     metadata.set_xalign(0.0);
     metadata.set_wrap(true);
     metadata.add_css_class("dim-label");
@@ -255,42 +340,70 @@ fn append_runtime_image_row(
     actions.set_valign(gtk4::Align::Center);
     actions.set_halign(gtk4::Align::End);
 
-    if runtime_update_action_visible(&image, active_download.is_some()) {
-        let update_button = Button::with_label(if active_download.is_some() {
-            "Updating"
-        } else {
-            "Update"
-        });
-        update_button.add_css_class("suggested-action");
-        update_button.set_sensitive(active_download.is_none());
-        let list_box = list_box.clone();
-        let image_ref = image.image_ref.clone();
-        update_button.connect_clicked(move |button| {
-            button.set_sensitive(false);
-            button.set_label("Updating");
-            update_runtime_image(&list_box, &image_ref);
-        });
-        actions.append(&update_button);
-    }
+    let update = Button::with_label("Update");
+    update.add_css_class("suggested-action");
+    let weak = Rc::downgrade(list_box);
+    let image_ref = image.image_ref.clone();
+    update.connect_clicked(move |btn| {
+        if let Some(view) = weak.upgrade() {
+            btn.set_sensitive(false);
+            update_runtime_image(&view, &image_ref);
+        }
+    });
+    let remove = Button::with_label("Remove");
+    remove.add_css_class("destructive-action");
+    let weak = Rc::downgrade(list_box);
+    let id = image.image_id.clone();
+    let fallback = Rc::new(std::cell::Cell::new(false));
+    let current_fallback = fallback.clone();
+    remove.connect_clicked(move |btn| {
+        if let Some(view) = weak.upgrade() {
+            confirm_remove_runtime_image(
+                &view,
+                &id,
+                current_fallback.get(),
+                btn.root().and_downcast::<gtk4::Window>().as_ref(),
+            );
+        }
+    });
+    actions.append(&update);
+    actions.append(&remove);
+    row.append(&actions);
+    (
+        gtk4::ListBoxRow::builder().child(&row).build(),
+        RuntimeRow::Image {
+            metadata,
+            update,
+            remove,
+            fallback,
+        },
+    )
+}
 
-    if (!image.in_use || removable_fallback) && image.source != "system" {
-        let remove_button = Button::with_label("Remove");
-        remove_button.add_css_class("destructive-action");
-        remove_button.set_sensitive(active_download.is_none());
-        let list_box = list_box.clone();
-        let image_id = image.image_id.clone();
-        remove_button.connect_clicked(move |btn| {
-            let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            confirm_remove_runtime_image(&list_box, &image_id, removable_fallback, window.as_ref());
-        });
-        actions.append(&remove_button);
-    }
+fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> String {
+    let removable_fallback = image.removable_fallback == Some(true);
+    let usage = if removable_fallback {
+        format!("fallback for {}", image.used_by_profiles.join(", "))
+    } else if !image.used_by_profiles.is_empty() {
+        format!("in use by {}", image.used_by_profiles.join(", "))
+    } else if image.in_use {
+        "in use".to_string()
+    } else {
+        "unused".to_string()
+    };
+    let status = if let Some(download) = active_download {
+        format!("updating · {download}")
+    } else if image.update_status.is_empty() {
+        "status unknown".to_string()
+    } else {
+        runtime_status_label(&image.update_status).to_string()
+    };
 
-    if actions.first_child().is_some() {
-        row.append(&actions);
-    }
-
-    list_box.append(&row);
+    format!(
+        "{} · {} · {usage} · {status}",
+        format_bytes(image.size_bytes),
+        source_label(&image.source),
+    )
 }
 
 fn is_active_runtime_download(install: &InstallStatus) -> bool {
@@ -317,8 +430,7 @@ fn runtime_download_image_ref(profile_id: &str) -> &str {
     profile_id.strip_prefix("runtime:").unwrap_or(profile_id)
 }
 
-fn update_runtime_image(list_box: &ListBox, image_ref: &str) {
-    clear_list(list_box);
+fn update_runtime_image(list_box: &Rc<RuntimeView>, image_ref: &str) {
     append_message(list_box, "Updating runtime image");
 
     let list_box = list_box.clone();
@@ -345,15 +457,13 @@ fn update_runtime_image(list_box: &ListBox, image_ref: &str) {
         match result {
             Ok(()) => refresh_runtime_images(&list_box),
             Err(e) => {
-                clear_list(&list_box);
                 append_message(&list_box, &format!("Update failed: {e}"));
             }
         }
     });
 }
 
-fn prune_unused_runtime_images(list_box: &ListBox) {
-    clear_list(list_box);
+fn prune_unused_runtime_images(list_box: &Rc<RuntimeView>) {
     append_message(list_box, "Removing unused runtime images");
 
     let list_box = list_box.clone();
@@ -391,18 +501,24 @@ fn prune_unused_runtime_images(list_box: &ListBox) {
                         .build();
                     dialog.add_response("close", "Close");
                     dialog.set_close_response("close");
-                    dialog.present(list_box.root().and_downcast::<gtk4::Window>().as_ref());
+                    dialog.present(
+                        list_box
+                            .rows
+                            .list
+                            .root()
+                            .and_downcast::<gtk4::Window>()
+                            .as_ref(),
+                    );
                 }
             }
             Err(e) => {
-                clear_list(&list_box);
                 append_message(&list_box, &format!("Cleanup failed: {e}"));
             }
         }
     });
 }
 
-fn confirm_prune_unused_runtime_images(list_box: &ListBox, window: Option<&gtk4::Window>) {
+fn confirm_prune_unused_runtime_images(list_box: &Rc<RuntimeView>, window: Option<&gtk4::Window>) {
     let dialog = AlertDialog::builder()
         .heading("Remove unused runtime images?")
         .body("This removes Aileron runtime images that are not used by any installed profile.")
@@ -421,8 +537,7 @@ fn confirm_prune_unused_runtime_images(list_box: &ListBox, window: Option<&gtk4:
     dialog.present(window);
 }
 
-fn remove_runtime_image(list_box: &ListBox, image_id: &str, fallback: bool) {
-    clear_list(list_box);
+fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, fallback: bool) {
     append_message(list_box, "Removing runtime image");
 
     let list_box = list_box.clone();
@@ -449,7 +564,6 @@ fn remove_runtime_image(list_box: &ListBox, image_id: &str, fallback: bool) {
         match result {
             Ok(()) => refresh_runtime_images(&list_box),
             Err(e) => {
-                clear_list(&list_box);
                 append_message(&list_box, &format!("Remove failed: {e}"));
             }
         }
@@ -457,7 +571,7 @@ fn remove_runtime_image(list_box: &ListBox, image_id: &str, fallback: bool) {
 }
 
 fn confirm_remove_runtime_image(
-    list_box: &ListBox,
+    list_box: &Rc<RuntimeView>,
     image_id: &str,
     fallback: bool,
     window: Option<&gtk4::Window>,
@@ -485,23 +599,12 @@ fn confirm_remove_runtime_image(
     dialog.present(window);
 }
 
-fn append_message(list_box: &ListBox, message: &str) {
-    let row = ActionRow::new();
-    row.set_title(message);
-    list_box.append(&row);
-}
-
-fn append_empty_state(list_box: &ListBox) {
-    let row = ActionRow::new();
-    row.set_title("No runtime images installed");
-    row.set_subtitle("Runtime images appear here after Aileron pulls a labeled OCI image.");
-    list_box.append(&row);
-}
-
-fn clear_list(list_box: &ListBox) {
-    while let Some(child) = list_box.first_child() {
-        list_box.remove(&child);
-    }
+fn append_message(list_box: &Rc<RuntimeView>, message: &str) {
+    list_box.generation.begin();
+    list_box.apply(vec![(
+        RuntimeKey::Message("message"),
+        RuntimeItem::Message(message.into(), String::new()),
+    )]);
 }
 
 fn format_bytes(bytes: i64) -> String {
@@ -559,9 +662,8 @@ mod tests {
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
     }
 
-    #[test]
-    fn hides_update_action_for_unchecked_runtime_status() {
-        let image = OciRuntimeImage {
+    fn unchecked_image() -> OciRuntimeImage {
+        OciRuntimeImage {
             image_id: "runtime".to_string(),
             removable_fallback: None,
             image_ref: "ghcr.io/example/runtime:cpu".to_string(),
@@ -573,7 +675,41 @@ mod tests {
             update_available: false,
             update_status: "installed: update not checked".to_string(),
             source: "user".to_string(),
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn shared_image_keeps_both_runtime_rows() {
+        libadwaita::init().unwrap();
+        let view = build_page(&PreferencesPage::new());
+        let first = unchecked_image();
+        let second = OciRuntimeImage {
+            runtime_id: "another-runtime".into(),
+            ..first.clone()
         };
+        let refresh = || {
+            render_runtime_images(
+                &view,
+                Ok(RuntimeList {
+                    images: vec![first.clone(), second.clone()],
+                    installs: Vec::new(),
+                    cache_bytes: None,
+                }),
+            );
+        };
+        refresh();
+        let rows = &view.rows.list;
+        let first_row = rows.row_at_index(0).unwrap();
+        let second_row = rows.row_at_index(1).unwrap();
+        refresh();
+        assert_eq!(rows.row_at_index(0).unwrap(), first_row);
+        assert_eq!(rows.row_at_index(1).unwrap(), second_row);
+    }
+
+    #[test]
+    fn hides_update_action_for_unchecked_runtime_status() {
+        let image = unchecked_image();
 
         assert!(!runtime_update_action_visible(&image, false));
         assert!(runtime_update_action_visible(&image, true));
