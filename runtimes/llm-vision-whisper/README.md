@@ -36,6 +36,8 @@ All variants use the [same build arguments as CI and publication](build-args.jso
 
 ## Build
 
+The published x86-64 Whisper adapters target Haswell-class instructions, including AVX2, BMI2, F16C and FMA. To build Whisper for an older CPU, build on that machine and pass `--build-arg WHISPER_NATIVE=ON`. Use that image only on compatible CPUs.
+
 Run from the repository root. Select `llama-cpp`, `systemone`, `whisper-cpp`, or the combined compatibility target. Podman needs `--format docker` to honor the Dockerfile's Bash `SHELL` directive.
 
 ```bash

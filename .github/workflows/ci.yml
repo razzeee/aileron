@@ -256,6 +256,25 @@ jobs:
           cache-from: type=gha,scope=aileron-llama-server-ci-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=aileron-llama-server-ci-${{ matrix.variant }}
 
+      - name: Check standalone entrypoints
+        if: matrix.variant == 'cpu'
+        env:
+          ARGS: ${{ steps.native.outputs.args }}
+        run: |
+          args=()
+          while IFS= read -r arg; do
+            args+=(--build-arg "$arg")
+          done <<< "$ARGS"
+          for engine in llama-cpp systemone whisper-cpp; do
+            image="aileron/$engine:ci"
+            docker buildx build --load --target "$engine" "${args[@]}" -t "$image" \
+              -f runtimes/llm-vision-whisper/Dockerfile .
+            adapter=aileron-runtime-llm-llama-server
+            if [[ "$engine" == whisper-cpp ]]; then adapter=aileron-runtime-asr-whisper-cpp; fi
+            docker run --rm --network none --read-only --cap-drop=ALL --entrypoint /bin/sh \
+              "$image" -ec 'test -L /entrypoint && test -x /entrypoint && test /entrypoint -ef "/usr/local/bin/$1"' sh "$adapter"
+          done
+
       - name: Check packaged server without network or writable rootfs
         if: matrix.variant == 'cpu' || matrix.variant == 'vulkan'
         run: >
