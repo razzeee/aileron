@@ -17,7 +17,7 @@ not authorize a calendar lookup, file change or other tool action.
    network or affecting another app, ask the user to approve the action. Show
    what the tool will read or change. The demo's dialog shows the tool name,
    the proposed arguments and the effect of running it.
-4. Execute the approved action in the app. Return a `ToolResult` with the
+4. Run the approved action in your app. Return a `ToolResult` with the
    matching call ID through `StreamSubmitToolResultsGuided`. If the user
    declines or the action fails, report that outcome in the result. Submit
    the same guided fields or response schema used for the initial request.

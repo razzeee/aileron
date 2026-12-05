@@ -51,7 +51,7 @@ Recommended runtime dependencies:
 - `xdg-desktop-portal` with the public `org.freedesktop.portal.experimental.Language1`, `org.freedesktop.portal.experimental.SpokenLanguage1`, and `org.freedesktop.portal.experimental.Vision1` interfaces for sandboxed apps
 - `systemd --user` support for service activation
 
-Until those public model interfaces are available in a released `xdg-desktop-portal`, distributions need to package or carry the patched frontend from the `xdg-desktop-portal` submodule used by this repository. The frontend connects directly to the daemon’s Varlink socket.
+Until `xdg-desktop-portal` releases those interfaces, package the patched frontend from this repository's `xdg-desktop-portal` submodule or carry its patches. The frontend connects to the daemon's Varlink socket.
 
 To enable the model interfaces on a systemd desktop, configure `xdg-desktop-portal.service` with a user-unit drop-in:
 
@@ -128,7 +128,7 @@ Recommended package split:
 | `aileron-runtimes-*` | optional runtime manifests or pre-rendered rootfs trees | Use this when the distro wants offline runtime availability or curated image refs |
 | `aileron-models-*` | optional model manifests and model weights when license/size policy allows | Keep large or restricted models opt-in |
 
-Runtime manifests are small JSON files that map runtime IDs to OCI image refs. A distro can ship upstream runtime manifests as-is, replace image refs with distro-hosted registry refs, or split hardware families into separate packages. For example, a conservative base package can include only CPU runtime manifests, while separate packages add CUDA, ROCm, or Vulkan runtime manifests.
+Each runtime manifest maps a runtime ID to OCI image references in JSON. Ship the upstream references or point them at your distribution's registry. You can package CPU manifests by default and offer CUDA, ROCm and Vulkan manifests in separate packages.
 
 Upstream release refs use `repository:variant@sha256:digest`. The tag identifies
 the hardware variant; the digest selects the published manifest or multi-platform
@@ -138,7 +138,7 @@ tree with `skopeo` installed. It resolves the workflow's `commit-variant` tags
 and reads each manifest back by digest before writing any files. Review the
 changes under `manifests/runtimes/` and ship them together.
 
-Model catalog manifests are also small JSON files. They describe downloadable artifacts, checksums, sizes, use-cases, runtime IDs, and llmfit metadata IDs. Shipping a model manifest does not install the model weights. It only makes the profile visible in the management UI and available to `InstallManifest`; the user still chooses to download it.
+Each model manifest lists the files to download, their checksums and sizes, the supported tasks, and the runtime and llmfit metadata IDs. Installing the JSON file adds the profile to the manager and makes it available to `InstallManifest`. The user chooses whether to download the weights.
 
 For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
 Use `artifact` for one file or `artifacts` for an explicit list. Give every
@@ -153,7 +153,7 @@ without `.json`. A single text GGUF defaults to the `llama-cpp` runtime, the
 requirements on the user's machine. See the [runtime manifests](../manifests/runtimes)
 for the image references that each runtime ID selects.
 
-Catalog package upgrades should replace `/usr/share/aileron/manifests/models/` with the packaged manifest set, including removing stale JSON files that were dropped upstream. Do not remove user-downloaded model artifacts during a manifest package upgrade; those live under per-user model storage and are managed separately.
+When upgrading the catalog, replace the manifests in `/usr/share/aileron/manifests/models/` with the packaged set. Remove JSON files that upstream no longer ships. Leave downloaded models in each user's store.
 
 If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each packaged filename must match the corresponding model manifest artifact `filename` field, and the manifest should be installed under `/usr/share/aileron/manifests/models/` or provided by a dependency.
 
@@ -258,7 +258,7 @@ The daemon renders OCI layouts to rootfs directories with the `ocirender` Rust c
 
 ## Hardware access
 
-Runtime manifests map each runtime ID to image variants such as `cpu`, `cuda`, `rocm`, and `vulkan`. The daemon chooses the best variant detected on the host, falls back from CUDA or ROCm to Vulkan when available, and uses CPU as the final fallback. Intel GPUs use the existing `vulkan` variant rather than a separate `intel` variant. The llama.cpp and combined compatibility runtimes also retry cold start with reduced `N_GPU_LAYERS` values before moving to the next image candidate, unless the profile explicitly sets `N_GPU_LAYERS`.
+Runtime manifests list hardware variants such as `cpu`, `cuda`, `rocm` and `vulkan`. The daemon selects a variant for the host. If CUDA or ROCm fails, it tries Vulkan when available, then CPU. Intel GPUs use `vulkan`. Before trying another image, the llama.cpp and combined compatibility runtimes retry startup with fewer GPU layers. They skip that retry when the profile sets `N_GPU_LAYERS`.
 
 The generated OCI bundle exposes only the hardware needed by the selected variant:
 

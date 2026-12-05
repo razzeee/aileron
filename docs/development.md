@@ -4,7 +4,7 @@ Run these commands from the repository root. You need Rust, `pkg-config`,
 D-Bus development headers, GTK 4 and libadwaita development headers. The
 daemon needs `skopeo` to fetch images and `crun` to run them. To test
 permission prompts, run in a graphical login with a portal backend that
-supports [AccessDialog choices](distro-packaging.md) (KDE backend 6.4.0 or newer).
+supports [AccessDialog choices](distro-packaging.md). For KDE, use version 6.4.0 or newer.
 
 ## Start the daemon
 
@@ -19,14 +19,15 @@ daemon, build it with `cargo build -p aileron-daemon --release`.
 For a persistent installation, see the [user service and install paths](distro-packaging.md#installed-files).
 
 To try classification, install `elephant-1-q4-k-m`, assign it to `language.classify`,
-and select **Classify** on the demo’s Text page.
+and select **Classify** on the demo's Text page.
 
-Run `./target/release/aileronctl doctor` in the same login as the app, or select
-**Overview → Copy Diagnostics** in the manager. Both check the active portal,
-whether it selected an Access backend, and local OCI tools. This check does
-not open a dialog or verify choice support. They ask the daemon how many runtime images are installed and which
-tasks have a profile and runtime available to the manager. Neither downloads
-a model, starts a session, or sends the report anywhere. The report omits
+Run `./target/release/aileronctl doctor` in the same login as the app. In the
+manager, open **Overview** and select **Copy Diagnostics** for the same report.
+The report identifies the active portal, its selected Access backend and the
+local OCI tools. It includes the daemon's installed image count and the tasks
+with a profile and runtime available to the manager. Neither command opens a
+dialog, so a successful check cannot confirm support for choices. Neither
+downloads a model, starts a session or sends the report anywhere. The report omits
 paths, model and app IDs, and raw service errors. The CLI exits with status 1
 for a failed check. Unassigned optional tasks and OCI tools missing from the
 client's `PATH` alone do not cause failure: the daemon uses its own `PATH`.
@@ -135,7 +136,7 @@ D-Bus methods and signals for apps. The management UI talks directly to the
 daemon through its [Varlink interfaces](../crates/aileron-varlink/varlink).
 The daemon starts one container per active profile and speaks the
 [runtime protocol](runtime-protocol.md) inside it. Closing a session releases
-the session. Other sessions can reuse the container until its idle timeout,
+its resources. Other sessions can reuse the container until its idle timeout,
 which defaults to five minutes.
 
 The [portal integration tests](../tests/portal/README.md) run a private

@@ -21,8 +21,10 @@ relies on its guard or polling watcher to detect cancellation. There is no
 deadline for termination. Stopping a shared container can interrupt other
 sessions. Callers must not reopen a session ID while closing it.
 
-Regression coverage exercises the real mutexes, RAII cleanup across threads,
-snapshot ordering, late registration watchers, close/reopen and exhaustion:
+The daemon tests use the same mutexes as the daemon. They check cleanup when
+another thread drops a guard, the order of cancellation snapshots, and how
+late registrations detect cancellation. They also cover reopening a closed
+session and running out of epochs or registration IDs. Run the tests and Clippy:
 
 ```sh
 cargo test --locked -p aileron-daemon --all-targets

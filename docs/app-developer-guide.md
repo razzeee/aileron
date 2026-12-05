@@ -220,7 +220,7 @@ See [Tool calls and approval](tool-calling.md) for argument checks and the demo'
 
 ## Conversation history
 
-Aileron sessions do not retain conversation transcripts. Apps own chat history, trim it according to their UI and privacy policy, and include relevant context explicitly in prompts or tool results.
+Aileron sessions do not keep a transcript. Your app decides how much chat history to keep and what to show the user. Apply your privacy policy when trimming history. Include any earlier messages the model needs in the next prompt or tool result.
 
 ## Embeddings
 
@@ -230,7 +230,7 @@ Use `language.embed` with `StreamEmbed` to turn text into a fixed-length vector 
 
 Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken language. Use the same method with `speech.translate` for an English translation. Pass a readable, sealable memfd containing 16 kHz mono `f32le` PCM. Set `source_language_hint` to the spoken language if known. An empty string lets the runtime choose.
 
-Live microphone chunking is app behavior in the current API. Apps that want interim text can keep recording locally, periodically send sufficiently large aligned PCM chunks through `StreamTranscribe`, and run one final `StreamTranscribe` pass over the complete recording when capture stops.
+Your app controls when to send microphone audio. For an interim transcript, keep recording locally and send aligned PCM chunks large enough for transcription through `StreamTranscribe`. When recording stops, call `StreamTranscribe` once more with the whole recording.
 
 For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
@@ -242,7 +242,7 @@ Keep playback and phrase queues bounded. Closing the active request cancels that
 
 Use `vision.describe` with `StreamDescribe`, `vision.ocr` with `StreamOcr`, `vision.detect` with `StreamDetect`, mask-capable `vision.segment` with `StreamSegment`, and `vision.depth` with `StreamDepth`. Description and OCR stream text; detection emits normalized rectangular boxes; segmentation emits masks selected by point/box prompts; depth emits dense nonnegative estimated distances with `unit: "meter"`. Depth values are not normalized: smaller values are nearer, and `minimum`/`maximum` describe the emitted row-major array. Images are passed to the portal as readable, sealable memfds containing PNG or JPEG bytes. Each Vision stream method also accepts an `instructions` string for per-image guidance; pass an empty string when unspecified.
 
-Large media inputs can be expensive even when transported by fd. Prefer user-initiated actions, visible progress, resized images, app-side audio chunking, and cancellation-friendly UI.
+Passing a file descriptor avoids copying media into a message, but the runtime still has to process the file. Resize large images or split long recordings before submitting them. Let the user start the request, see its progress and cancel it.
 
 ## Privacy and permissions
 
@@ -263,7 +263,15 @@ Recommended behavior:
 - Offer a non-AI fallback when possible.
 - Avoid model-specific instructions in the app UI.
 
-Handle specific inference errors when useful. In the current prototype, portal/backend cancellations are returned through the request `Response` signal with response code `1`; stream failures use response code `2`, an `error` string, and when available an `error_name` string. `ContextWindowExceeded` can prompt the user to shorten input, `UnsupportedLanguage` can ask for another language, `SafetyRefusal` should be shown as a refusal rather than a crash, `RequestCancelled` should leave UI state clean, and `InvalidInput` means the app should fix or reject the submitted payload.
+When the portal or backend cancels a request, the request's `Response` signal carries code `1`. A stream failure returns code `2`, an `error` string and, when available, an `error_name` string.
+
+| Error | What your app should do |
+| --- | --- |
+| `ContextWindowExceeded` | Ask the user to shorten the input. |
+| `UnsupportedLanguage` | Ask the user to choose another language. |
+| `SafetyRefusal` | Tell the user the model declined the request. |
+| `RequestCancelled` | Clear the progress indicator and let the user start another request. |
+| `InvalidInput` | Fix or reject the submitted input. |
 
 ## Test with the stub runtime
 
