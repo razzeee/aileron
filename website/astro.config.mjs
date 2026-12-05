@@ -30,6 +30,7 @@ export default defineConfig({
           items: [
             { label: 'Overview', slug: 'index' },
             { label: 'Run the demo', slug: 'development' },
+            { label: 'Example: a repair café', slug: 'field-notes' },
           ],
         },
         {
@@ -46,10 +47,6 @@ export default defineConfig({
             { label: 'Distribution packaging', slug: 'distro-packaging' },
             { label: 'Connect an inference engine', slug: 'runtime-protocol' },
           ],
-        },
-        {
-          label: 'Blog',
-          items: [{ label: 'The laptop on the folding table', slug: 'field-notes' }],
         },
       ],
     }),
