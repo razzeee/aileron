@@ -31,6 +31,7 @@ website`. Use `npm run preview --prefix website` to serve the build at
 `/aileron/`, or `npm run dev --prefix website` while editing the guides.
 
 - [App developer guide](docs/app-developer-guide.md): request a task, handle permissions and read results.
+- [Rust client](docs/rust-client.md): add `aileron-portal-client` to a Tokio app and stream a summary.
 - [Runtime protocol](docs/runtime-protocol.md): implement the container interface.
 - [Distribution packaging guide](docs/distro-packaging.md): package the service, runtimes and model catalog.
 
