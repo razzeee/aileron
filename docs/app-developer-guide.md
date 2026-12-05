@@ -29,7 +29,7 @@ Include grants for each portal your app uses, including non-model portals such a
 <figure class="access-map">
   <ol>
     <li><div><strong>Does the Flatpak declare SpokenLanguage1?</strong><span>No: the portal rejects the request.</span></div></li>
-    <li><div><strong>Does the user allow this app to transcribe?</strong><span>No: the app cannot start transcription. If there is no saved decision, the portal can ask the user.</span></div></li>
+    <li><div><strong>Does the user allow this app to transcribe?</strong> If there is no saved decision, the portal can ask the user.<span>If the user declines, the app cannot start transcription.</span></div></li>
     <li><div><strong>Both checks pass.</strong> The app can use transcription if a compatible profile and runtime are ready.</div></li>
   </ol>
   <figcaption>For a Flatpak using version-1 entitlements, declaring the interface lets the app ask. It does not grant consent.</figcaption>

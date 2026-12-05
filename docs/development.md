@@ -1,6 +1,8 @@
 # Run Aileron from source
 
-Run these commands from the repository root. You need Rust, `pkg-config`,
+Use a disposable graphical login if you plan to run the demo. You will
+replace that login's desktop portal while testing. Run these commands
+from the repository root. You need Rust, `pkg-config`,
 D-Bus development headers, GTK 4 and libadwaita development headers. The
 daemon needs `skopeo` to fetch images and `crun` to run them. To test
 permission prompts, run in a graphical login with a portal backend that
@@ -34,7 +36,7 @@ client's `PATH` alone do not cause failure: the daemon uses its own `PATH`.
 
 ## Enable the experimental portal
 
-In another terminal, build the patched frontend. Its build requires Meson
+In another terminal in the disposable login, build the patched frontend. Its build requires Meson
 and the [portal's build dependencies](../xdg-desktop-portal/README.md).
 The frontend disables the model interfaces by default.
 
