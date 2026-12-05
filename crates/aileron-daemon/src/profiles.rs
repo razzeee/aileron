@@ -138,12 +138,11 @@ impl ProfileStore {
         {
             bail!("system-backed profile cannot be deleted: {profile_id}");
         }
-        let removed = self.profiles.remove(profile_id);
         let path = profile_path(profile_id);
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         }
-        Ok(removed)
+        Ok(self.profiles.remove(profile_id))
     }
 }
 

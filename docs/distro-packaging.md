@@ -184,8 +184,10 @@ rootfs. To fetch it with `skopeo`, pass `docker://repository@sha256:digest`.
 Profiles installed before digest pinning can still run their existing
 tag-keyed rootfs offline. New installs record the resolved refs for all hardware
 variants in the user profile, including tags in distro catalogs. Changing the
-catalog or its registry does not change those refs. Reinstall the profile to
-adopt a refreshed release.
+catalog or its registry does not change those refs automatically. When the
+runtime catalog supplies a different pin for a user-installed runtime and
+variant, choose **Update** in **Runtimes** to install it and switch the user profiles
+that referenced the old pin. Other variants keep their recorded refs.
 
 Runtime packages for offline use should install pre-rendered rootfs trees and optional metadata:
 
@@ -203,6 +205,10 @@ Model packages should install artifacts under:
 The daemon verifies packaged model artifacts against manifest SHA-256 values before exposing the system-backed profile. Incomplete or corrupted system model directories are ignored.
 
 System artifacts are read-only. Users can shadow a system profile or runtime by installing a user-managed copy with the same profile ID, model ID, or runtime store key. Deleting the user-managed copy reveals the packaged system copy again if it is still installed. The management UI labels artifacts as `System` or `User`; system-backed profiles and runtime images cannot be removed through Aileron.
+
+Deleting a user profile removes its model directory from the user model store
+once no other profile or ongoing install uses it. Under **Installed Profiles**,
+choose **Remove unused…** under **Unused Models** to clean up earlier deletions.
 
 Offline images can provide `/usr/lib/aileron` without creating home directories or running a setup script for each user.
 

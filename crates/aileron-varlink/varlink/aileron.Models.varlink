@@ -112,6 +112,9 @@ method PruneUnusedRuntimeImages() -> (
     errors: []RuntimeImageCleanupError
 )
 
+# Remove model directories in the user store that no profile or install uses.
+method PruneUnusedModels() -> (removed: []string)
+
 method ListCatalog() -> (profiles: []CatalogProfileInfo)
 
 type InstallProgress (
@@ -169,7 +172,7 @@ method InstallUrlProfile(
 # Register an existing local artifact directory as a profile. runtime_images is
 # only needed for ad-hoc imports; packaged manifests resolve images from the
 # runtime manifest by runtime_id.
-method DeleteProfile(profile_id: string, force: bool) -> ()
+method DeleteProfile(profile_id: string, force: bool) -> (cleanup_error: ?string)
 
 # Assign a use-case token to an installed profile.
 # The profile must list the token in ProfileInfo.use_cases.
