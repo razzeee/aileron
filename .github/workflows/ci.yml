@@ -262,6 +262,30 @@ jobs:
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop=ALL
           --entrypoint /usr/local/bin/llama-server aileron/llama-server:ci --version
 
+      - name: Resolve CUDA engine libraries without a host GPU
+        if: matrix.variant == 'cuda'
+        run: >
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop=ALL
+          -e LD_LIBRARY_PATH=/usr/local/cuda/compat --entrypoint /bin/sh
+          aileron/llama-server:ci -ec '
+          ld.so --list /usr/local/bin/aileron-runtime-asr-whisper-cpp;
+          /usr/local/bin/llama-server --version'
+
+      - name: Exercise Whisper initialization on an AVX2 CPU
+        if: matrix.variant == 'vulkan'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+          docker run --rm --network none --read-only --cap-drop=ALL --ulimit core=0 \
+            -v /usr/bin/qemu-x86_64-static:/qemu:ro --entrypoint /bin/sh \
+            -e MODEL_PATH=/dev/zero -e VK_DRIVER_FILES=/no-hardware-icd.json \
+            aileron/llama-server:ci -ec '
+            status=0
+            log=$(timeout 30 /qemu -cpu Haswell-noTSX /usr/local/bin/aileron-runtime-asr-whisper-cpp 2>&1) || status=$?
+            echo "$log"
+            test "$status" = 1
+            echo "$log" | grep -F "invalid model data (bad magic)"'
+
       - name: Check native llama executables are absent and Whisper remains
         run: >
           docker run --rm --network none --read-only --entrypoint /bin/sh
