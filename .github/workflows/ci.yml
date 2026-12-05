@@ -270,7 +270,10 @@ jobs:
             if [[ "$status" == 0 ]]; then
               workflow=.github/workflows/ci.yml
               image_settings='explode(.) | {"env": .env, "defaults": .defaults,
-                "jobs": (.jobs | with_entries(select(.key == "llama-server-image-matrix" or .key == "llama-server-image")))} | sort_keys(..)'
+                "jobs": (.jobs | with_entries(select(.key == "llama-server-image-matrix" or .key == "llama-server-image")))}
+                | del(.jobs[].name, .jobs[].steps[].name)
+                | (.jobs[].steps[] | select(has("uses") and has("with")) | .with[]) |= to_string
+                | sort_keys(..)'
               if previous_workflow=$(git show "$BASE_SHA:$workflow" 2>/dev/null) &&
                 previous_config=$(yq -o=json "$image_settings" - <<< "$previous_workflow") &&
                 current_config=$(yq -o=json "$image_settings" "$workflow"); then
