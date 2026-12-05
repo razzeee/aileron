@@ -61,6 +61,8 @@ service, use a disposable login and follow the [development setup](docs/developm
 
 ## Before opening a pull request
 
+Write `docs/*.md` for readers of the public documentation site.
+
 For Rust changes, run `cargo fmt --all -- --check` and
 `cargo test --locked -p <crate>` for the affected crate. Use the feature flags
 and Clippy command from the matching [CI job](.github/workflows/ci.yml).

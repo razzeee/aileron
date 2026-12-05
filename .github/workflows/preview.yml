@@ -1,0 +1,98 @@
+name: Fedora testing preview
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    container: fedora:45
+    steps:
+      - name: Install build dependencies
+        run: >
+          dnf install -y cargo gcc git tar rpm-build gtk4-devel libadwaita-devel
+          openssl-devel dbus-devel meson libdex-devel python3-libdex json-glib-devel fuse3-devel
+          gdk-pixbuf2-devel gstreamer1-plugins-base-devel pipewire-devel
+          wireplumber-devel geoclue2-devel libgudev-devel systemd-devel
+          gettext bubblewrap glib2-devel flatpak-devel
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build host package
+        run: |
+          cargo build --locked --release -p aileron -p aileronctl -p aileron-daemon
+          sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER"
+          dnf install -y ./target/preview/rpmbuild/RPMS/x86_64/*.rpm
+          rpm -V aileron
+      - name: Build pinned portal using Fedora's helper and data paths
+        run: |
+          meson setup target/xdp xdg-desktop-portal --prefix=/usr --buildtype=release \
+            -Dtests=disabled -Dman-pages=disabled -Ddocumentation=disabled
+          meson compile -C target/xdp desktop-portal/xdg-desktop-portal:executable
+          mkdir -p dist
+          install -s target/xdp/desktop-portal/xdg-desktop-portal dist/
+          dist/xdg-desktop-portal --version
+          cp target/preview/rpmbuild/RPMS/x86_64/*.rpm dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-45-x86_64
+          overwrite: true
+          path: dist/
+
+  demo:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Flatpak Builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak
+          flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.flatpak.Builder
+      - name: Bundle demo with sandbox entitlements
+        run: |
+          demo=crates/aileron-demo/flatpak
+          id=io.github.razzeee.aileron.Demo
+          flatpak run --command=flatpak-cargo-generator org.flatpak.Builder \
+            Cargo.lock -o "$demo/cargo-sources.json"
+          flatpak run org.flatpak.Builder --user --install-deps-from=flathub \
+            --repo=repo build "$demo/$id.yml"
+          flatpak build-bundle --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
+            repo aileron-demo.flatpak "$id"
+          flatpak install --user --noninteractive ./aileron-demo.flatpak
+          flatpak run --command=sh "$id" -c 'test -x /app/bin/aileron-demo'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sandboxed-demo-x86_64
+          overwrite: true
+          path: aileron-demo.flatpak
+
+  prerelease:
+    needs: [host, demo]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fedora-45-x86_64
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: sandboxed-demo-x86_64
+          path: dist
+      - name: Create draft prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="preview-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/testing-preview.md"
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --draft --prerelease --latest=false --title "Fedora 45 x86_64 preview ${tag#preview-}" \
+            --notes "Download all three files and follow the [Fedora tester guide]($guide)." \
+            dist/aileron-*.x86_64.rpm dist/xdg-desktop-portal dist/aileron-demo.flatpak
+          echo "Test the three draft attachments in a clean login using the [tester guide]($guide). After the summary succeeds and you restore the stock portal, select **Publish release** on the draft." >> "$GITHUB_STEP_SUMMARY"

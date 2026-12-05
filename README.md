@@ -12,6 +12,10 @@ this repository and is not ready for production use.
 
 ## Try it
 
+For Fedora Workstation 45 on x86_64, see the
+[binary preview testing instructions](docs/testing-preview.md) when a
+[prerelease](https://github.com/razzeee/aileron/releases) is available.
+
 Follow the [development setup](docs/development.md) to build Aileron and enable
 the portal. Open `aileron` to install a profile and assign it to
 `language.summarize`. [Install and open Aileron Demo](docs/development.md#run-the-demo),
