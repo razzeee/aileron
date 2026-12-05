@@ -57,7 +57,10 @@ impl SimpleComponent for AppModel {
         let runtimes = runtimes_page::RuntimesPage::builder().launch(()).detach();
         let runtimes_sender = runtimes.sender().clone();
         let overview_sender = overview.sender().clone();
-        let downloads = downloads_page::DownloadsPage::builder().launch(()).detach();
+        let breakpoint = Breakpoint::new(BreakpointCondition::parse("max-width: 680sp").unwrap());
+        let downloads = downloads_page::DownloadsPage::builder()
+            .launch((window.clone(), breakpoint.clone()))
+            .detach();
         let [tasks, library, installed] = models_page::build_pages(
             downloads.sender().clone(),
             std::rc::Rc::new(move || {
@@ -115,13 +118,6 @@ impl SimpleComponent for AppModel {
                 Some("Usage"),
             ),
             (
-                downloads.widget(),
-                "downloads",
-                "Downloads",
-                "folder-download-symbolic",
-                None,
-            ),
-            (
                 activity.widget(),
                 "activity",
                 "Active Sessions",
@@ -140,10 +136,9 @@ impl SimpleComponent for AppModel {
         runtimes
             .widget()
             .connect_map(move |_| runtimes_sender.emit(runtimes_page::RuntimesMsg::Refresh));
-        build_window(&window, &stack);
+        build_window(&window, &stack, &downloads, &breakpoint);
         let overview_sender = overview.sender().clone();
         let permissions_sender = permissions.sender().clone();
-        let downloads_sender = downloads.sender().clone();
         window.connect_is_active_notify(move |window| {
             if !window.is_active() || !stack.is_mapped() {
                 return;
@@ -153,7 +148,6 @@ impl SimpleComponent for AppModel {
                 Some("permissions") => {
                     permissions_sender.emit(permissions_page::PermissionsMsg::Refresh)
                 }
-                Some("downloads") => downloads_sender.emit(downloads_page::DownloadsMsg::Refresh),
                 _ => {}
             }
         });
@@ -174,11 +168,45 @@ impl SimpleComponent for AppModel {
     }
 }
 
-fn build_window(window: &ApplicationWindow, stack: &ViewStack) {
+fn build_window(
+    window: &ApplicationWindow,
+    stack: &ViewStack,
+    downloads: &Controller<downloads_page::DownloadsPage>,
+    breakpoint: &Breakpoint,
+) {
     let sidebar = ViewSwitcherSidebar::builder().stack(stack).build();
     let sidebar_view = ToolbarView::new();
-    sidebar_view.add_top_bar(&HeaderBar::new());
-    sidebar_view.set_content(Some(&sidebar));
+    let sidebar_header = HeaderBar::new();
+    sidebar_view.add_top_bar(&sidebar_header);
+    let navigation = gtk4::Stack::new();
+    navigation.add_named(&sidebar, Some("full"));
+    navigation.set_hhomogeneous(false);
+    let rail = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    rail.set_margin_start(4);
+    rail.set_margin_end(4);
+    for page in stack.pages().iter::<libadwaita::ViewStackPage>().flatten() {
+        let name = page.name().unwrap();
+        let button = gtk4::ToggleButton::builder()
+            .icon_name(page.icon_name().unwrap())
+            .tooltip_text(page.title().unwrap())
+            .action_name("win.visit")
+            .action_target(&name.to_variant())
+            .css_classes(["flat"])
+            .build();
+        stack
+            .bind_property("visible-child-name", &button, "active")
+            .transform_to(move |_, current: String| Some(current == name))
+            .sync_create()
+            .build();
+        rail.append(&button);
+    }
+    let scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(&rail)
+        .build();
+    navigation.add_named(&scroll, Some("compact"));
+    sidebar_view.set_content(Some(&navigation));
+    sidebar_view.add_bottom_bar(downloads.widget());
 
     let toolbar_view = ToolbarView::new();
     toolbar_view.add_top_bar(&HeaderBar::new());
@@ -191,9 +219,15 @@ fn build_window(window: &ApplicationWindow, stack: &ViewStack) {
         .content(&content)
         .show_content(true)
         .build();
-    let breakpoint = Breakpoint::new(BreakpointCondition::parse("max-width: 680sp").unwrap());
-    breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
-    window.add_breakpoint(breakpoint);
+    breakpoint.add_setter(
+        &navigation,
+        "visible-child-name",
+        Some(&"compact".to_value()),
+    );
+    breakpoint.add_setter(&sidebar_header, "visible", Some(&false.to_value()));
+    breakpoint.add_setter(&split, "min-sidebar-width", Some(&52.0.to_value()));
+    breakpoint.add_setter(&split, "max-sidebar-width", Some(&52.0.to_value()));
+    window.add_breakpoint(breakpoint.clone());
     let overlay = libadwaita::ToastOverlay::new();
     overlay.set_child(Some(&split));
     window.set_content(Some(&overlay));
@@ -216,6 +250,7 @@ fn build_window(window: &ApplicationWindow, stack: &ViewStack) {
         move |_| split.set_show_content(true)
     ));
     let visit = gio::SimpleAction::new("visit", Some(glib::VariantTy::STRING));
+    let downloads_sender = downloads.sender().clone();
     visit.connect_activate(glib::clone!(
         #[weak]
         split,
@@ -223,6 +258,10 @@ fn build_window(window: &ApplicationWindow, stack: &ViewStack) {
         stack,
         move |_, target| {
             if let Some(name) = target.and_then(|v| v.str()) {
+                if name == "downloads" {
+                    downloads_sender.emit(downloads_page::DownloadsMsg::Open);
+                    return;
+                }
                 stack.set_visible_child_name(name);
                 split.set_show_content(true);
             }
