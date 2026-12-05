@@ -73,7 +73,7 @@ The visitor draws a box around the label with a desktop shortcut. The desktop gi
 <details><summary>Let another café reuse the note layout</summary>
 <p>Luz shares a blank template with a nearby café. Under the space for a picture, it asks, "What should the owner remember when putting this back together?" A volunteer dictates an answer. The café's own model drafts one sentence for the volunteer to check before printing. The template contains no visitor photos or recordings.</p></details>
 
-## API field guide {#index}
+## How the café apps use the API {#index}
 
 A sandboxed app with version-1 entitlements declares which experimental portal interfaces it needs. The user still decides whether the app can use them. The app opens a session for each task. The user can assign one profile to several tasks it supports.
 

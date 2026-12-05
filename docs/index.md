@@ -37,7 +37,7 @@ hero:
     <a class="demo-link" href="development.md#run-the-demo"><img src="images/aileron/demo.svg" alt="" width="34" height="34">Open Aileron Demo</a>
   </section>
   <section class="field-feature" aria-labelledby="field-notes">
-    <h2 id="field-notes">Field notes</h2>
+    <h2 id="field-notes">Blog</h2>
     <img class="feature-photo" src="images/walkman-open.webp" alt="A circuit board lifted out of a cassette player" width="1400" height="1050">
     <p class="feature-credit">Walkman teardown by <a href="https://commons.wikimedia.org/wiki/File:Original_1979_Sony_TPS-L2_Walkman_Teardown_(18639086286).jpg">Dave Jones</a>, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>. Cropped.</p>
     <h3><a href="field-notes.md">The laptop on the folding table</a></h3>
