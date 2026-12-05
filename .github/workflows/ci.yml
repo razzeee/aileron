@@ -247,7 +247,7 @@ jobs:
           if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             status=0
             git diff --quiet "$BASE_SHA" HEAD -- \
-              .github/workflows/ci.yml .github/actions/native-build-args \
+              .github/actions/native-build-args \
               .dockerignore Cargo.toml Cargo.lock ':(glob)crates/**/Cargo.toml' \
               crates/aileron-runtime crates/aileron-runtime-wire \
               ':(exclude)crates/aileron-runtime/src/bin/stub.rs' \
@@ -266,6 +266,17 @@ jobs:
                 ':(glob)crates/*/examples/*.rs' ':(glob)crates/*/examples/*/main.rs' \
                 ':(glob)crates/*/tests/*.rs' ':(glob)crates/*/tests/*/main.rs' \
                 ':(glob)crates/*/benches/*.rs' ':(glob)crates/*/benches/*/main.rs' || status=$?
+            fi
+            if [[ "$status" == 0 ]]; then
+              workflow=.github/workflows/ci.yml
+              image_jobs='.jobs |= with_entries(select(.key == "llama-server-image-matrix" or .key == "llama-server-image")) | sort_keys(..) | ... comments=""'
+              if previous_workflow=$(git show "$BASE_SHA:$workflow" 2>/dev/null); then
+                previous_config=$(yq "$image_jobs" - <<< "$previous_workflow")
+                current_config=$(yq "$image_jobs" "$workflow")
+                [[ "$previous_config" == "$current_config" ]] || status=1
+              else
+                status=1
+              fi
             fi
             case "$status" in
               0) variants='["cpu","vulkan"]' ;;
