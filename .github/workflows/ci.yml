@@ -273,8 +273,11 @@ jobs:
                 | {"env": .env, "defaults": .defaults,
                 "jobs": (.jobs | with_entries(select(.key == "llama-server-image-matrix" or .key == "llama-server-image")))}
                 | del(.jobs[].name, .jobs[].steps[].name)
-                | ((.env[], .jobs[].env[], .jobs[].steps[].env[]) | select(tag != "!!null")) |= to_string
-                | ((.jobs[].steps[] | select(has("uses") and has("with")) | .with[]) | select(tag != "!!null")) |= to_string
+                | with((.env[], .jobs[].env[], .jobs[].steps[].env[],
+                    (.jobs[].steps[] | select(has("uses") and has("with")) | .with[]));
+                    (select(tag == "!!bool")) |= (to_string | downcase)
+                    | (select((tag == "!!int" or tag == "!!float") and (to_string | test("^-?(0|[1-9][0-9]{0,14})$")))) |= to_string
+                    | (select(tag == "!!int" or tag == "!!float")) |= [tag, to_string])
                 | sort_keys(..)'
               if previous_workflow=$(git show "$BASE_SHA:$workflow" 2>/dev/null) &&
                 previous_config=$(yq -e -o=json "$image_settings" - <<< "$previous_workflow") &&
@@ -284,11 +287,9 @@ jobs:
                 status=1
               fi
             fi
-            case "$status" in
-              0) variants='["cpu","vulkan"]' ;;
-              1) ;;
-              *) exit "$status" ;;
-            esac
+            if [[ "$status" == 0 ]]; then
+              variants='["cpu","vulkan"]'
+            fi
           fi
           echo "variants=$variants" >> "$GITHUB_OUTPUT"
 
