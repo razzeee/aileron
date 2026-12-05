@@ -117,7 +117,18 @@ h1[data-page-title], h1#_top { letter-spacing: -.045em; text-wrap: balance }
 .access-map li::before { content: counter(gate); flex: 0 0 1.65rem; line-height: 1.65rem; text-align: center; border-radius: 50%; color: var(--sl-color-bg); background: var(--sl-color-text-accent) }
 .access-map li:not(:last-child)::after { content: ""; position: absolute; inset-inline-start: .8rem; inset-block: 1.7rem 0; border-inline-start: 1px solid var(--sl-color-text-accent) }
 .access-map li span { display: block; border-inline-start: .2rem solid var(--wing-gold); padding-inline-start: .6rem; margin-block-start: .3rem }
+.tool-branches strong, .session-timeline li :is(strong, span, small) { display: block }
+.tool-proposal, .session-span { padding: 1rem; background: var(--sl-color-bg-nav) }
+.tool-decision { border-inline-start: 2px solid var(--sl-color-text-accent); margin-inline-start: 1rem; padding: .75rem 1rem }
+.tool-outcomes, .session-span ol { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem }
+.tool-outcomes > div { margin: 0; border-top: 3px solid var(--sl-color-text-accent); padding-block-start: .45rem }
+.tool-outcomes > div:last-child { border-color: var(--wing-gold) }
+.session-span { border: 1px dashed var(--sl-color-text-accent); border-radius: .4rem }
+.session-span ol { margin: .65rem 0 0; padding: 0; list-style: none }
+.session-span li { margin: 0; padding-inline-start: .75rem; border-inline-start: 3px solid var(--sl-color-text-accent) }
+.session-span small { margin-block-start: .35rem }
 @media (max-width: 38rem) {
+  .session-span ol { grid-template-columns: 1fr }
   .assignment-map { flex-direction: column; align-items: start }
   .assignment-map .assignment-join { height: 1rem; width: 0; margin: .4rem 0 .4rem .8rem; border: 0; border-inline-start: 2px solid var(--sl-color-text-accent) }
 }
