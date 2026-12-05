@@ -69,9 +69,14 @@ You can also run `./target/release/aileron` directly.
 In the manager, open **Task Assignments** and find **Summarize text**
 (`language.summarize`). Install a compatible profile and assign it to the task.
 
-<figure>
+<figure id="task-to-profile">
   <img src="images/manager-task-assignments.webp" width="950" height="730" loading="lazy" alt="Aileron's Task Assignments page. The Summarize text row shows Missing, a recommended profile and an Install button.">
-  <figcaption>Start with the task you want to try. The recommended profile depends on your hardware.</figcaption>
+  <div class="assignment-map">
+    <div><small>The app requests</small><strong>Summarize text</strong><code>language.summarize</code></div>
+    <span class="assignment-join" aria-hidden="true"></span>
+    <div><small>You assign a profile</small><strong>Model files + runtime</strong><span>For example, Llama 3.2 weights with llama.cpp.</span></div>
+  </div>
+  <figcaption>You can change the assigned profile in the manager. The app keeps asking for the same task.</figcaption>
 </figure>
 
 Install the demo for the current user:

@@ -6,7 +6,33 @@ turns a daemon request into an operation the engine understands and sends
 the result back. You write an adapter when adding support for a new engine.
 Apps use the [desktop portal](app-developer-guide.md) instead.
 
-For example, when a notes app asks to transcribe a recording:
+## Who handles a recording?
+
+<figure class="request-map">
+  <svg viewBox="0 0 450 344" role="img" aria-labelledby="recording-title recording-desc">
+    <title id="recording-title">A recording goes in, a transcript comes back</title>
+    <desc id="recording-desc">The notes app sends audio through the desktop portal to the daemon. Inside the model container, the Whisper adapter calls whisper.cpp. Transcript text returns by the same route.</desc>
+    <defs>
+      <marker id="recording-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto-start-reverse"><path d="M1 1L7 4L1 7" fill="none" stroke="currentColor" stroke-width="1.5"/></marker>
+    </defs>
+    <rect class="container-boundary" x="30" y="185" width="390" height="149" rx="8"/>
+    <text class="container-name" x="225" y="211" text-anchor="middle">Model container</text>
+    <g class="map-lines" marker-end="url(#recording-arrow)">
+      <path d="M142 27v45"/><path d="M142 96v45"/><path d="M142 165v65"/><path d="M142 254v44"/>
+      <path d="M308 298v-44"/><path d="M308 230v-65"/><path d="M308 141V96"/><path d="M308 72V27"/>
+    </g>
+    <g class="map-stations" text-anchor="middle">
+      <text x="225" y="26">Notes app</text>
+      <text x="225" y="95">Desktop portal</text>
+      <text x="225" y="164">Aileron daemon</text>
+      <text x="225" y="253">Whisper adapter</text>
+      <text x="225" y="322">whisper.cpp</text>
+    </g>
+    <text class="traffic-label" x="132" y="57" text-anchor="end">Audio</text>
+    <text class="traffic-label" x="318" y="57">Transcript</text>
+  </svg>
+  <figcaption>The adapter speaks Aileron's protocol. The engine, whisper.cpp, recognizes the words.</figcaption>
+</figure>
 
 1. The app requests `speech.transcribe` through the portal. The daemon looks
    up the profile assigned to that task. The [Whisper Medium profile](../manifests/models/whisper-medium-q5-0.json)
