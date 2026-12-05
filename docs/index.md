@@ -25,6 +25,8 @@ hero:
     <dl>
       <dt><a href="app-developer-guide.md">App developer guide</a></dt>
       <dd>Request a task and stream the result into your app.</dd>
+      <dt><a href="rust-client.md">Rust client</a></dt>
+      <dd>Add <code>aileron-portal-client</code> to a Tokio app and stream a summary.</dd>
       <dt><a href="tool-calling.md">Tool calls and approval</a></dt>
       <dd>Decide which actions a model can request.</dd>
       <dt><a href="runtime-protocol.md">Runtime protocol</a></dt>

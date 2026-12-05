@@ -25,14 +25,30 @@ export default defineConfig({
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/razzeee/aileron' }],
       customCss: ['../docs/styles.css'],
       sidebar: [
-        { label: 'Overview', slug: 'index' },
-        { label: 'Try Aileron', slug: 'development' },
-        { label: 'Build an app', items: ['app-developer-guide', 'tool-calling'] },
         {
-          label: 'System reference',
-          items: ['runtime-protocol', 'distro-packaging', 'request-lifecycle'],
+          label: 'Get started',
+          items: [
+            { label: 'Overview', slug: 'index' },
+            { label: 'Run the demo', slug: 'development' },
+            { label: 'Example: a repair café', slug: 'field-notes' },
+          ],
         },
-        { label: 'Field notes', slug: 'field-notes' },
+        {
+          label: 'Build an app',
+          items: [
+            { label: 'Tasks and permissions', slug: 'app-developer-guide' },
+            { label: 'Rust client', slug: 'rust-client' },
+            { label: 'Tool calls and approval', slug: 'tool-calling' },
+          ],
+        },
+        {
+          label: 'Package and extend Aileron',
+          items: [
+            { label: 'Distribution packaging', slug: 'distro-packaging' },
+            { label: 'Runtime adapters', slug: 'runtime-protocol' },
+            { label: 'Daemon cancellation', slug: 'request-lifecycle' },
+          ],
+        },
       ],
     }),
   ],
