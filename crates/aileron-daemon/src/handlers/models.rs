@@ -34,6 +34,7 @@ mod activation;
 use activation::replace_runtime_rootfs;
 pub(crate) use activation::{activation_journal, recover_runtime_activations};
 mod blob_cache;
+mod model_cleanup;
 mod runtime_cleanup;
 use runtime_cleanup::remove_runtime_tree;
 
@@ -220,6 +221,18 @@ impl VarlinkInterface for ModelsHandler {
             Ok(()) => call.reply(),
             Err(e) => Err(io_err(e)),
         }
+    }
+
+    fn prune_unused_models(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Models::Call_PruneUnusedModels,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            let removed = model_cleanup::prune(&self.state, None)
+                .await
+                .map_err(io_err)?;
+            call.reply(removed)
+        })
     }
 
     fn prune_unused_runtime_images(
@@ -737,7 +750,7 @@ impl VarlinkInterface for ModelsHandler {
         force: bool,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            let cancelled_sessions = {
+            let (cancelled_sessions, removed) = {
                 let mut guard = self.state.0.lock().await;
                 if guard.profiles.get(&profile_id).is_none() {
                     return call.reply_profile_not_found(profile_id);
@@ -759,18 +772,16 @@ impl VarlinkInterface for ModelsHandler {
                     return call.reply_profile_in_use(profile_id);
                 }
 
+                let removed = guard.profiles.remove(&profile_id).map_err(io_err)?;
                 let mut cancelled_sessions = Vec::new();
                 for session_id in &active_sessions {
                     if let Some(session) = guard.remove_session(session_id.as_str()) {
                         cancelled_sessions.push(session);
                     }
                 }
-                let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
-                *epoch = epoch.saturating_add(1);
-                self.state.set_profile_epoch(&profile_id, *epoch);
+                self.state.advance_profile_epoch(&mut guard, &profile_id);
                 let _ = guard.assignments.remove_profile(&profile_id);
-                guard.profiles.remove(&profile_id).map_err(io_err)?;
-                cancelled_sessions
+                (cancelled_sessions, removed)
             };
             for session in &cancelled_sessions {
                 observability::log_session_ended(observability::SessionFields {
@@ -802,7 +813,15 @@ impl VarlinkInterface for ModelsHandler {
             if let Some(handle) = killed {
                 handle.wait_terminated().await;
             }
-            call.reply()
+            let cleanup_error = if let Some(profile) = removed {
+                model_cleanup::prune(&self.state, Some(profile.artifact_path))
+                    .await
+                    .err()
+                    .map(|error| error.to_string())
+            } else {
+                None
+            };
+            call.reply(cleanup_error)
         })
     }
 
@@ -1322,14 +1341,12 @@ async fn list_runtime_images_for_state(
 ) -> anyhow::Result<(Vec<OciRuntimeImage>, i64)> {
     let (usage, store) = runtime_image_snapshot(state).await;
     let stored = stored_aileron_runtime_images(&store)?;
+    let catalog = runtime_update_catalog();
     schedule_runtime_update_checks(state, &stored).await;
-    let update_checks = {
-        let guard = state.0.lock().await;
-        guard.runtime_update_checks.clone()
-    };
     let cache_bytes = directory_size_bytes(&store.join("cache")).unwrap_or(0);
+    let guard = state.0.lock().await;
     Ok((
-        build_aileron_runtime_images(stored, &usage, &update_checks),
+        build_aileron_runtime_images(stored, &usage, &guard, &catalog),
         cache_bytes.min(i64::MAX as u64) as i64,
     ))
 }
@@ -1364,13 +1381,29 @@ fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result
 fn build_aileron_runtime_images(
     images: Vec<StoredRuntimeImage>,
     usage: &RuntimeImageUsage,
-    update_checks: &HashMap<String, CachedRuntimeUpdateCheck>,
+    state: &crate::state::Inner,
+    catalog: &manifests::RuntimeManifestStore,
 ) -> Vec<OciRuntimeImage> {
     let mut images = images
         .into_iter()
         .map(|image| {
             let usage = usage.classify(&image);
-            let update = runtime_image_local_status(&image, update_checks);
+            let update = if let Some(target) = catalog_update_target(state, catalog, &image) {
+                let active = state
+                    .runtime_downloads
+                    .contains_key(&runtime_download_key(&target));
+                RuntimeImageUpdateCheck {
+                    available: !active,
+                    status: if active {
+                        "updating"
+                    } else {
+                        "catalog update available"
+                    }
+                    .into(),
+                }
+            } else {
+                runtime_image_local_status(&image, &state.runtime_update_checks)
+            };
             OciRuntimeImage {
                 image_id: image.image_id,
                 image_ref: image.image_ref,
@@ -1816,31 +1849,142 @@ async fn remove_aileron_runtime_image(
     Ok(())
 }
 
+fn runtime_update_catalog() -> manifests::RuntimeManifestStore {
+    manifests::RuntimeManifestStore::load().unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not check catalog runtime updates");
+        Default::default()
+    })
+}
+
+fn catalog_replacement(
+    profile: &Profile,
+    installed_catalog: &manifests::RuntimeManifestStore,
+    catalog: &manifests::RuntimeManifestStore,
+    image: &StoredRuntimeImage,
+) -> Option<crate::profiles::RuntimeImage> {
+    if image.source != "user" || profile.source != "user" {
+        return None;
+    }
+    catalog
+        .images_for(&profile.runtime_id)
+        .into_iter()
+        .filter(|pin| {
+            let Some(variant) = crate::hardware::Variant::from_tag(&pin.variant) else {
+                return false;
+            };
+            pin.image_ref != image.image_ref
+                && pin
+                    .image_ref
+                    .rsplit_once("@sha256:")
+                    .is_some_and(|(_, digest)| manifests::validate_sha256(digest).is_ok())
+                && installed_catalog
+                    .local_candidates_for_profile(profile, variant)
+                    .iter()
+                    .any(|old| old.variant == variant && old.image_ref == image.image_ref)
+        })
+        .min_by_key(|pin| pin.variant != image.variant)
+}
+
+fn catalog_update_target(
+    state: &crate::state::Inner,
+    catalog: &manifests::RuntimeManifestStore,
+    image: &StoredRuntimeImage,
+) -> Option<String> {
+    state
+        .profiles
+        .all()
+        .filter_map(|p| catalog_replacement(p, &state.runtimes, catalog, image))
+        .map(|pin| pin.image_ref)
+        .min()
+}
+
 async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> anyhow::Result<()> {
     let _removal = RUNTIME_REMOVAL.lock().await;
-    if !remote_tag_is_checkable(image_ref) {
-        anyhow::bail!("runtime image is not a remote tag: {image_ref}");
-    }
-    let usage = RuntimeImageUsage::default();
     let store = oci_store_for_state(state).await;
-    let known = build_aileron_runtime_images(
-        stored_aileron_runtime_images(&store)?,
-        &usage,
-        &HashMap::new(),
-    )
-    .into_iter()
-    .any(|image| image.image_ref == image_ref || image.image_id == image_ref);
-    if !known {
-        anyhow::bail!("Aileron runtime image not found: {image_ref}");
-    }
-    begin_runtime_download(state, image_ref, None).await?;
+    let image = stored_aileron_runtime_images(&store)?
+        .into_iter()
+        .find(|i| i.source == "user" && i.image_ref == image_ref)
+        .context("user runtime image not found")?;
+    let catalog = runtime_update_catalog();
+    let target = {
+        let guard = state.0.lock().await;
+        catalog_update_target(&guard, &catalog, &image)
+            .or_else(|| remote_tag_is_checkable(image_ref).then(|| image_ref.to_owned()))
+            .context("no catalog update for this runtime image")?
+    };
+    begin_runtime_download(state, &target, None).await?;
 
     let state = state.clone();
-    let image_ref = image_ref.to_string();
     tokio::spawn(async move {
-        let result =
-            pull_runtime_image_unconditional(&store, &image_ref, Some(state.clone()), None).await;
-        finish_runtime_download(&state, &image_ref, result.err().map(|e| e.to_string())).await;
+        let result: anyhow::Result<()> = async {
+            let pinned = target != image.image_ref;
+            if !pinned
+                || !crate::container::runtime_image_installed(
+                    &store,
+                    &crate::container::default_system_oci_store(),
+                    &target,
+                )
+            {
+                pull_runtime_image_unconditional(&store, &target, Some(state.clone()), None)
+                    .await?;
+            }
+            if pinned {
+                let mut guard = state.0.lock().await;
+                anyhow::ensure!(
+                    !guard.runtime_downloads[&runtime_download_key(&target)].cancel_requested,
+                    "update cancelled"
+                );
+                let profiles: Vec<_> = guard
+                    .profiles
+                    .all()
+                    .filter_map(|p| {
+                        let pin = catalog_replacement(p, &guard.runtimes, &catalog, &image)?;
+                        (pin.image_ref == target).then(|| (p.clone(), pin))
+                    })
+                    .collect();
+                anyhow::ensure!(
+                    !profiles
+                        .iter()
+                        .any(|(p, _)| guard.installing_profiles.contains_key(&p.profile_id)),
+                    "profile installation in progress; retry the runtime update after it finishes"
+                );
+                for (mut profile, replacement) in profiles {
+                    if !profile.runtime_images_resolved {
+                        let legacy = profile.clone();
+                        guard.runtimes.record_runtime_images(&mut profile);
+                        for pin in &mut profile.runtime_images {
+                            let Some(variant) = crate::hardware::Variant::from_tag(&pin.variant)
+                            else {
+                                continue;
+                            };
+                            let candidates = guard
+                                .runtimes
+                                .local_candidates_for_profile(&legacy, variant);
+                            if let Some(old) = candidates.iter().find(|old| {
+                                old.variant == variant
+                                    && crate::container::runtime_image_installed(
+                                        &store,
+                                        &crate::container::default_system_oci_store(),
+                                        &old.image_ref,
+                                    )
+                            }) {
+                                pin.image_ref.clone_from(&old.image_ref);
+                            }
+                        }
+                    }
+                    profile
+                        .runtime_images
+                        .retain(|p| p.variant != replacement.variant);
+                    profile.runtime_images.push(replacement);
+                    let id = profile.profile_id.clone();
+                    guard.profiles.insert(profile)?;
+                    state.advance_profile_epoch(&mut guard, &id);
+                }
+            }
+            Ok(())
+        }
+        .await;
+        finish_runtime_download(&state, &target, result.err().map(|e| e.to_string())).await;
     });
     Ok(())
 }
@@ -2317,7 +2461,7 @@ async fn install_manifest_data(
         .iter()
         .map(|artifact| artifact.size_bytes)
         .sum();
-    begin_install(state, &profile_id, total_bytes).await?;
+    begin_model_install(state, &profile_id, &manifest.model_id, total_bytes).await?;
     let result = install_manifest_data_inner(state, manifest).await;
     finish_install(
         state,
@@ -2339,9 +2483,9 @@ async fn install_manifest_data_inner(
 
     let runtime_images = {
         let _removal = RUNTIME_REMOVAL.lock().await;
+        let catalog = manifests::RuntimeManifestStore::load()?;
         let mut guard = state.0.lock().await;
-        let runtime_images = guard
-            .runtimes
+        let runtime_images = catalog
             .candidates_for_profile(&profile, guard.variant)
             .into_iter()
             .map(|candidate| candidate.image_ref)
@@ -2349,7 +2493,7 @@ async fn install_manifest_data_inner(
         if runtime_images.is_empty() {
             anyhow::bail!(runtime_support_error_string(&guard, &profile.runtime_id));
         }
-        guard.runtimes.record_runtime_images(&mut profile);
+        catalog.record_runtime_images(&mut profile);
         guard
             .installing_profiles
             .get_mut(&profile.profile_id)
@@ -2370,11 +2514,22 @@ async fn install_manifest_data_inner(
     register_profile(state, profile).await
 }
 
+#[cfg(test)]
 async fn begin_install(
     state: &SharedState,
     profile_id: &str,
     total_bytes: u64,
 ) -> anyhow::Result<()> {
+    begin_model_install(state, profile_id, profile_id, total_bytes).await
+}
+
+async fn begin_model_install(
+    state: &SharedState,
+    profile_id: &str,
+    model_id: &str,
+    total_bytes: u64,
+) -> anyhow::Result<()> {
+    let _cleanup = model_cleanup::MODEL_CLEANUP.lock().await;
     let mut guard = state.0.lock().await;
     if guard.installing_profiles.contains_key(profile_id) {
         anyhow::bail!("install already running for {profile_id}");
@@ -2385,6 +2540,7 @@ async fn begin_install(
     guard.installing_profiles.insert(
         profile_id.to_string(),
         InstallRecord {
+            model_id: Some(model_id.to_owned()),
             runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes,
@@ -2473,6 +2629,7 @@ async fn begin_runtime_download(
     guard.runtime_downloads.insert(
         key.clone(),
         InstallRecord {
+            model_id: None,
             runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,
@@ -3325,10 +3482,8 @@ async fn register_profile(
     let mut guard = state.0.lock().await;
     let profile_id = profile.profile_id.clone();
     let suggested = profile.use_cases.clone();
-    let epoch = guard.profile_epochs.entry(profile_id.clone()).or_default();
-    *epoch = epoch.saturating_add(1);
-    state.set_profile_epoch(&profile_id, *epoch);
     guard.profiles.insert(profile)?;
+    state.advance_profile_epoch(&mut guard, &profile_id);
 
     let mut auto_assigned = Vec::new();
     let mut conflicts = Vec::new();
@@ -6208,6 +6363,7 @@ mod tests {
 
     fn install_record() -> InstallRecord {
         InstallRecord {
+            model_id: None,
             runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes: 0,

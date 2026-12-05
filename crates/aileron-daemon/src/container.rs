@@ -1780,10 +1780,18 @@ pub(crate) fn first_installed_candidate<'a>(
     user_store: &Path,
     system_store: &Path,
 ) -> Option<&'a RuntimeCandidate> {
-    candidates.iter().find(|candidate| {
-        let key = store_key(&candidate.image_ref);
-        system_store.join("rootfs").join(&key).is_dir() || committed_user_rootfs(user_store, &key)
-    })
+    candidates
+        .iter()
+        .find(|candidate| runtime_image_installed(user_store, system_store, &candidate.image_ref))
+}
+
+pub(crate) fn runtime_image_installed(
+    user_store: &Path,
+    system_store: &Path,
+    image_ref: &str,
+) -> bool {
+    let key = store_key(image_ref);
+    system_store.join("rootfs").join(&key).is_dir() || committed_user_rootfs(user_store, &key)
 }
 
 pub(crate) fn committed_user_rootfs(store: &Path, key: &str) -> bool {

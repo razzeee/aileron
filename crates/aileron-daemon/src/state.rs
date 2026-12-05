@@ -35,6 +35,7 @@ pub type SharedProfileExecutionStates = Arc<StdMutex<ProfileExecutionStates>>;
 
 #[derive(Debug, Clone)]
 pub struct InstallRecord {
+    pub model_id: Option<String>,
     pub runtime_refs: Vec<String>,
     pub bytes_pulled: u64,
     pub total_bytes: u64,
@@ -270,11 +271,16 @@ impl SharedState {
         handles
     }
 
-    pub fn set_profile_epoch(&self, profile_id: &str, epoch: u64) {
+    pub fn advance_profile_epoch(&self, state: &mut Inner, profile_id: &str) {
+        let epoch = state
+            .profile_epochs
+            .entry(profile_id.to_owned())
+            .or_default();
+        *epoch = epoch.saturating_add(1);
         self.4
             .lock()
             .expect("profile epoch mutex poisoned")
-            .insert(profile_id.to_string(), epoch);
+            .insert(profile_id.to_string(), *epoch);
     }
 
     pub fn current_profile_epoch(&self, profile_id: &str) -> u64 {

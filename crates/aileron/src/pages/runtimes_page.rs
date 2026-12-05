@@ -167,9 +167,12 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                     ),
                 ));
             }
-            let has_pending_update_check = images
-                .iter()
-                .any(|image| image.update_status == "checking for updates");
+            let has_pending_update_check = images.iter().any(|image| {
+                matches!(
+                    image.update_status.as_str(),
+                    "checking for updates" | "updating"
+                )
+            });
             let active_runtime_downloads = installs
                 .into_iter()
                 .filter(is_active_runtime_download)
@@ -278,19 +281,19 @@ impl RuntimeView {
                 ) => {
                     fallback.set(image.removable_fallback == Some(true));
                     metadata.set_label(&runtime_metadata(image, download.as_deref()));
-                    update.set_visible(runtime_update_action_visible(image, download.is_some()));
-                    let label = if download.is_some() {
-                        "Updating"
-                    } else {
-                        "Update"
-                    };
+                    let profiles = (!image.used_by_profiles.is_empty())
+                        .then(|| image.used_by_profiles.join("\n"));
+                    metadata.set_tooltip_text(profiles.as_deref());
+                    let updating = download.is_some() || image.update_status == "updating";
+                    update.set_visible(runtime_update_action_visible(image, updating));
+                    let label = if updating { "Updating" } else { "Update" };
                     if update.label().as_deref() != Some(label) {
                         update.set_label(label);
                     }
-                    update.set_sensitive(download.is_none());
+                    update.set_sensitive(!updating);
                     remove
                         .set_visible((!image.in_use || fallback.get()) && image.source != "system");
-                    remove.set_sensitive(download.is_none());
+                    remove.set_sensitive(!updating);
                 }
                 _ => unreachable!("runtime row key changed kind"),
             },
@@ -321,7 +324,8 @@ fn create_image_row(
     title.add_css_class("heading");
     details.append(&title);
 
-    let image_ref = Label::new(Some(&image.image_ref));
+    let image_ref = Label::new(Some(runtime_ref_label(&image.image_ref)));
+    image_ref.set_tooltip_text(Some(&image.image_ref));
     image_ref.set_xalign(0.0);
     image_ref.set_wrap(true);
     image_ref.set_wrap_mode(gtk4::pango::WrapMode::Char);
@@ -382,10 +386,15 @@ fn create_image_row(
 
 fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> String {
     let removable_fallback = image.removable_fallback == Some(true);
-    let usage = if removable_fallback {
-        format!("fallback for {}", image.used_by_profiles.join(", "))
-    } else if !image.used_by_profiles.is_empty() {
-        format!("in use by {}", image.used_by_profiles.join(", "))
+    let count = image.used_by_profiles.len();
+    let usage = if count > 0 {
+        let purpose = if removable_fallback {
+            "fallback for"
+        } else {
+            "in use by"
+        };
+        let noun = if count == 1 { "profile" } else { "profiles" };
+        format!("{purpose} {count} {noun}")
     } else if image.in_use {
         "in use".to_string()
     } else {
@@ -396,7 +405,7 @@ fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> S
     } else if image.update_status.is_empty() {
         "status unknown".to_string()
     } else {
-        runtime_status_label(&image.update_status).to_string()
+        runtime_status_label(&image.update_status, &image.image_ref).to_string()
     };
 
     format!(
@@ -414,11 +423,21 @@ fn runtime_update_action_visible(image: &OciRuntimeImage, has_active_download: b
     image.source != "system" && (has_active_download || image.update_available)
 }
 
-fn runtime_status_label(status: &str) -> &str {
-    if status == "installed: update not checked" {
-        "installed"
-    } else {
-        status
+fn runtime_ref_label(image_ref: &str) -> &str {
+    if let Some((_, digest)) = image_ref.rsplit_once("@sha256:")
+        && digest.len() == 64
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return &digest[..12];
+    }
+    image_ref
+}
+
+fn runtime_status_label<'a>(status: &'a str, image_ref: &str) -> &'a str {
+    match status {
+        "installed: update not checked" => "installed",
+        "not checkable" if image_ref.contains("@sha256:") => "digest pinned",
+        _ => status,
     }
 }
 
@@ -744,9 +763,31 @@ mod tests {
     #[test]
     fn runtime_status_label_hides_unchecked_update_wording() {
         assert_eq!(
-            runtime_status_label("installed: update not checked"),
+            runtime_status_label(
+                "installed: update not checked",
+                "registry.example/runtime:cpu"
+            ),
             "installed"
         );
-        assert_eq!(runtime_status_label("not checkable"), "not checkable");
+        assert_eq!(
+            runtime_status_label("not checkable", "localhost/runtime:cpu"),
+            "not checkable"
+        );
+    }
+
+    #[test]
+    fn presents_digest_pinned_runtime() {
+        let tagged = "ghcr.io/example/runtime:vulkan";
+        let pinned = format!("{tagged}@sha256:{}", "0123456789abcdef".repeat(4));
+        assert_eq!(runtime_ref_label(&pinned), "0123456789ab");
+        assert_eq!(
+            runtime_status_label("not checkable", &pinned),
+            "digest pinned"
+        );
+        assert_eq!(
+            runtime_status_label("system package", &pinned),
+            "system package"
+        );
+        assert_eq!(runtime_ref_label(tagged), tagged);
     }
 }

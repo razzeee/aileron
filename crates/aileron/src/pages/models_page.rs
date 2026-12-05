@@ -155,6 +155,47 @@ pub fn build_pages(
     library_page.add(&library_group);
     models_group.add(&list_box);
     installed_page.add(&models_group);
+    let cleanup_group = PreferencesGroup::new();
+    let cleanup = ActionRow::new();
+    cleanup.set_title("Unused Models");
+    cleanup.set_subtitle("Reclaim space from model files no installed profile uses.");
+    let remove = Button::with_label("Remove unused…");
+    remove.set_valign(gtk4::Align::Center);
+    cleanup.add_suffix(&remove);
+    cleanup.set_activatable_widget(Some(&remove));
+    remove.connect_clicked(|button| {
+        let window = button.root().and_downcast::<gtk4::Window>();
+        let dialog = AlertDialog::builder()
+            .heading("Remove unused models?")
+            .body("This deletes unused model files from your user store. Aileron keeps files used by installed profiles or active downloads.")
+            .build();
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("remove", "Remove");
+        dialog.set_response_appearance("remove", libadwaita::ResponseAppearance::Destructive);
+        dialog.set_close_response("cancel");
+        let parent = window.clone();
+        dialog.connect_response(Some("remove"), move |_, _| {
+            let parent = parent.clone();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(|| {
+                    use aileron_varlink::aileron_Models::{VarlinkClient, VarlinkClientInterface};
+                    let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+                    VarlinkClient::new(conn).prune_unused_models().call()
+                        .map(|reply| reply.removed).map_err(|e| e.to_string())
+                }).await;
+                let message = match result {
+                    Ok(Ok(removed)) if removed.is_empty() => "No unused models found.".to_owned(),
+                    Ok(Ok(removed)) => format!("Removed:\n{}", removed.join("\n")),
+                    Ok(Err(reason)) => format!("Cleanup failed: {reason}"),
+                    Err(_) => "Cleanup task failed.".to_owned(),
+                };
+                show_message(parent.as_ref(), "Model Cleanup", &message);
+            });
+        });
+        dialog.present(window.as_ref());
+    });
+    cleanup_group.add(&cleanup);
+    installed_page.add(&cleanup_group);
 
     tasks_page.connect_map({
         let lists = lists.clone();
@@ -1280,7 +1321,18 @@ fn delete_profile(
         });
 
     match result {
-        Ok(_) => refresh_model_page(&lists),
+        Ok(reply) => {
+            refresh_model_page(&lists);
+            if let Some(error) = reply.cleanup_error {
+                show_message(
+                    window.as_ref(),
+                    "Profile deleted",
+                    &format!(
+                        "Could not remove the model files: {error}\n\nChoose \"Remove unused…\" to retry."
+                    ),
+                );
+            }
+        }
         Err(reason) if !force && reason.contains("ProfileInUse") => {
             let dialog = AlertDialog::builder()
                 .heading("Profile is in use")
@@ -2290,7 +2342,7 @@ fn refresh_model_list(lists: &ModelLists) {
 fn confirm_delete_profile(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
     let dialog = AlertDialog::builder()
         .heading("Delete profile?")
-        .body("This removes the installed profile from Aileron.")
+        .body("This removes the installed profile and any model files in your user store that are no longer in use.")
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("delete", "Delete");

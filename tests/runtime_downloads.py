@@ -134,7 +134,7 @@ def check(root, registry, daemon):
     data = root / "aileron"
     base = ("lib/base", b"base")
     speech = publish("whisper-cpp", [base, ("entrypoint", b"whisper")])
-    whisper_pin = f"{registry}/whisper-cpp:cpu@" + digest(
+    whisper_pin = f"{registry}/whisper-cpp:stable@" + digest(
         Registry.manifests["whisper-cpp:cpu"]
     )
     runtimes = {
@@ -148,7 +148,8 @@ def check(root, registry, daemon):
         (root / "runtimes" / f"{repo}.json").write_text(
             json.dumps({"runtime_id": repo, "images": images})
         )
-        weights = data / "models" / repo
+        model_id = f"publisher/{repo}"
+        weights = data / "models" / model_id
         weights.mkdir(parents=True)
         filename = "model.bin" if repo == "whisper-cpp" else "model.gguf"
         contents = b"previously installed model"
@@ -164,7 +165,7 @@ def check(root, registry, daemon):
             json.dumps(
                 {
                     "profile_id": repo,
-                    "model_id": repo,
+                    "model_id": model_id,
                     "runtime_id": repo,
                     "use_cases": [use],
                     "artifacts": [artifact],
@@ -176,7 +177,7 @@ def check(root, registry, daemon):
             json.dumps(
                 {
                     "profile_id": repo,
-                    "model_id": repo,
+                    "model_id": model_id,
                     "runtime_id": "llm-vision-whisper",
                     "artifact_path": str(weights),
                     "use_cases": [use],
@@ -277,19 +278,30 @@ exec "$REAL_SKOPEO" "$@"
             )
             Registry.transfers.clear()
 
+        held_digest = hashlib.sha256(b"held weight").hexdigest()
+        held_dir = data / "models" / ("llama-cpp-held-" + held_digest[:12])
+        held_dir.mkdir()
         with ThreadPoolExecutor(max_workers=1) as pool:
             install = pool.submit(
                 call,
                 "InstallUrlProfile",
                 runtime_id="llama-cpp",
                 url=f"http://{registry}/held.gguf",
-                sha256=hashlib.sha256(b"held weight").hexdigest(),
+                sha256=held_digest,
                 mmproj_url="",
                 mmproj_sha256="",
                 use_cases=["language.summarize"],
             )
             try:
                 assert Registry.weight_requested.wait(15)
+                orphan = data / "models/publisher/old-orphan"
+                orphan.mkdir()
+                (orphan / "weights").write_bytes(b"old")
+                external = root / "external"
+                external.mkdir()
+                (data / "models/external").symlink_to(external, target_is_directory=True)
+                assert call("PruneUnusedModels")["removed"] == ["publisher/old-orphan"]
+                assert external.is_dir() and held_dir.is_dir() and not orphan.exists()
                 assert not call("PruneUnusedRuntimeImages")["removed"]
             finally:
                 Registry.release_weight.set()
@@ -297,6 +309,7 @@ exec "$REAL_SKOPEO" "$@"
         transferred(initial)
         call("InstallManifest", profile_id="llama-cpp")
         call("DeleteProfile", profile_id=held_id, force=True)
+        assert not (data / "models" / held_id).exists()
         legacy_key = whisper_pin.partition("@")[0].translate(str.maketrans(":/", "__"))
         legacy = root / "system/oci/rootfs" / legacy_key
         legacy.mkdir(parents=True)
@@ -374,9 +387,14 @@ exec "$REAL_SKOPEO" "$@"
                 )
             )
             transferred(set(initial) - before)
-        call("UpdateRuntimeImage", image_ref=image_ref)
-        wait_for(lambda: not call("ListInstalls")["installs"])
-        transferred([])
+        malformed = root / "runtimes/broken.json"
+        malformed.write_text("{")
+        try:
+            call("UpdateRuntimeImage", image_ref=image_ref)
+            wait_for(lambda: not call("ListInstalls")["installs"])
+            transferred([])
+        finally:
+            malformed.unlink()
 
         cached_engine = (
             store / "cache/blobs/sha256" / initial[1].removeprefix("sha256:")
@@ -417,6 +435,26 @@ exec "$REAL_SKOPEO" "$@"
                 "images": {"cpu": whisper_pin.replace(registry, "mirror.invalid")},
             }
             (root / "runtimes/whisper-cpp.json").write_text(json.dumps(mirror_catalog))
+            shared = dict(saved, profile_id="second-speech-profile")
+            (data / "profiles/second-speech-profile.json").write_text(json.dumps(shared))
+            publisher = data / "models/publisher"
+            parent = dict(saved, profile_id="publisher", model_id="publisher", artifact_path=str(publisher))
+            (data / "profiles/publisher.json").write_text(json.dumps(parent))
+            (publisher / "parent.bin").write_bytes(b"parent")
+            legacy_profile_path = data / "profiles" / f"{legacy_id}.json"
+            legacy_profile = json.loads(legacy_profile_path.read_text())
+            legacy_profile.pop("runtime_images_resolved")
+            legacy_profile.pop("runtime_images")
+            legacy_profile_path.write_text(json.dumps(legacy_profile))
+            label_path = store / "metadata" / (metadata["image_id"] + ".json")
+            unlabelled = json.loads(label_path.read_text())
+            unlabelled.pop("runtime_id")
+            label_path.write_text(json.dumps(unlabelled))
+            label_path = store / "metadata" / (whisper["image_id"] + ".json")
+            unlabelled = json.loads(label_path.read_text())
+            unlabelled.pop("runtime_id")
+            unlabelled.pop("variant")
+            label_path.write_text(json.dumps(unlabelled))
             process = subprocess.Popen([daemon], env=env, cwd=root)
 
             def serving_profiles():
@@ -432,13 +470,95 @@ exec "$REAL_SKOPEO" "$@"
         finally:
             pause.unlink(missing_ok=True)
         wait_for(lambda: not abandoned.exists() and endpoint.exists())
+        call("DeleteProfile", profile_id="publisher", force=True)
+        assert not (publisher / "parent.bin").exists()
+        assert (publisher / "whisper-cpp/model.bin").is_file()
         assert not call("PruneUnusedRuntimeImages")["removed"]
         assert whisper_entry.is_file()
+        manifest_path = root / "runtimes/whisper-cpp.json"
+        layers = publish("whisper-cpp", [base, ("entrypoint", b"new speech engine")])
+        target = whisper_pin.partition("@")[0] + "@" + digest(Registry.manifests["whisper-cpp:cpu"])
+        manifest_path.write_text(json.dumps({"runtime_id": "whisper-cpp", "images": {"cpu": target}}))
+
+        def speech_row():
+            return next(i for i in call("ListRuntimeImages")["images"] if i["image_ref"] == whisper_pin)
+
+        assert speech_row()["update_available"]
+        missing = Registry.blobs.pop(layers[-1])
+        call("UpdateRuntimeImage", image_ref=whisper_pin)
+        wait_for(lambda: any("Failed" in i["status"] for i in call("ListInstalls")["installs"]))
+        assert speech_row()["update_available"] and whisper_entry.is_file()
+        Registry.blobs[layers[-1]] = missing
+        fresh_catalog = manifest_path.read_text()
+        manifest_path.write_text(json.dumps({"runtime_id": "whisper-cpp", "images": saved_images}))
+        reinstall_manifest = json.loads((root / "models/whisper-cpp.json").read_text())
+        reinstall_manifest.update(profile_id=shared["profile_id"], model_id="second-speech")
+        reinstall_manifest["artifacts"][0].update(url=f"http://{registry}/held.gguf", sha256=held_digest, size_bytes=len(b"held weight"))
+        (root / "models/second-speech-profile.json").write_text(json.dumps(reinstall_manifest))
+        Registry.weight_requested.clear()
+        Registry.release_weight.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            reinstall = pool.submit(call, "InstallManifest", profile_id=shared["profile_id"])
+            try:
+                assert Registry.weight_requested.wait(15)
+                manifest_path.write_text(fresh_catalog)
+                call("UpdateRuntimeImage", image_ref=whisper_pin)
+                wait_for(lambda: any("profile installation in progress" in row["status"] for row in call("ListInstalls")["installs"]))
+            finally:
+                Registry.release_weight.set()
+            reinstall.result()
+        assert speech_row()["update_available"]
+        call("UpdateRuntimeImage", image_ref=whisper_pin)
+        wait_for(lambda: not speech_row()["in_use"])
+        for profile in [saved, shared]:
+            disk = json.loads((data / "profiles" / (profile["profile_id"] + ".json")).read_text())
+            expected = dict(saved_images, cpu=target)
+            assert {i["variant"]: i["image_ref"] for i in disk["runtime_images"]} == expected
+        assert call("PruneUnusedRuntimeImages")["removed"] == [whisper_pin]
+        call("InstallManifest", profile_id="whisper-cpp")
+        installed = json.loads((data / "profiles/whisper-cpp.json").read_text())
+        assert {i["variant"]: i["image_ref"] for i in installed["runtime_images"]} == {"cpu": target}
+        publish("llama-cpp", [base, engine, ("entrypoint", b"catalog release")])
+        llama_pin = image_ref + "@" + digest(Registry.manifests["llama-cpp:cpu"])
+        (root / "runtimes/llama-cpp.json").write_text(json.dumps({
+            "runtime_id": "llama-cpp", "images": {"cpu": llama_pin},
+        }))
+        call("UpdateRuntimeImage", image_ref=image_ref)
+        wait_for(lambda: not call("ListInstalls")["installs"])
+        assert call("PruneUnusedRuntimeImages")["removed"] == [image_ref]
+        migrated = json.loads(legacy_profile_path.read_text())
+        assert migrated["runtime_images_resolved"] and migrated["runtime_images"] == [{"variant": "cpu", "image_ref": llama_pin}]
+        assert (data / "models/publisher/whisper-cpp/model.bin").is_file()
+        assert not call("PruneUnusedModels")["removed"]
+        speech_dir = data / "models/publisher/whisper-cpp"
+        alias = data / "models/weight-links"
+        alias.mkdir()
+        (alias / "shared.gguf").symlink_to(legacy_dir / legacy_filename)
+        link = data / "models/second-speech/shared.gguf"
+        traversal = data / "models/traversal"
+        traversal.mkdir()
+        link.symlink_to(traversal / ".." / alias.name / "shared.gguf")
         call("DeleteProfile", profile_id=legacy_id, force=True)
-        for repo, (_, images) in runtimes.items():
+        assert not call("PruneUnusedModels")["removed"]
+        assert link.read_bytes() == contents
+        call("DeleteProfile", profile_id=shared["profile_id"], force=True)
+        assert not (legacy_dir / legacy_filename).exists()
+        assert sorted(call("PruneUnusedModels")["removed"]) == sorted([legacy_id, "traversal", "weight-links"])
+        if os.geteuid() != 0:
+            speech_dir.chmod(0o555)
+            try:
+                reply = call("DeleteProfile", profile_id="whisper-cpp", force=True)
+                assert reply["cleanup_error"] and speech_dir.exists()
+                assert all(p["profile_id"] != "whisper-cpp" for p in call("List")["profiles"])
+            finally:
+                speech_dir.chmod(0o755)
+            assert call("PruneUnusedModels")["removed"] == ["publisher/whisper-cpp"]
+        for repo in runtimes:
+            if repo == "whisper-cpp" and not speech_dir.exists():
+                continue
             call("DeleteProfile", profile_id=repo, force=True)
-            result = call("PruneUnusedRuntimeImages")
-            assert result["removed"] == [images["cpu"]], result
+            assert not (data / "models/publisher" / repo).exists()
+        assert sorted(call("PruneUnusedRuntimeImages")["removed"]) == sorted([target, llama_pin])
         assert call("ListRuntimeImages")["cache_bytes"] == 0
         assert not any(p.is_file() and p.stat().st_size for p in store.rglob("*"))
     finally:
