@@ -248,7 +248,7 @@ jobs:
             status=0
             git diff --quiet "$BASE_SHA" HEAD -- \
               .github/actions/native-build-args \
-              .dockerignore Cargo.toml Cargo.lock ':(glob)crates/**/Cargo.toml' \
+              .dockerignore ':(glob)**/.gitattributes' Cargo.toml Cargo.lock ':(glob)crates/**/Cargo.toml' \
               crates/aileron-runtime crates/aileron-runtime-wire \
               ':(exclude)crates/aileron-runtime/src/bin/stub.rs' \
               ':(exclude)crates/aileron-runtime/src/bin/tts_phonon.rs' \
@@ -269,14 +269,16 @@ jobs:
             fi
             if [[ "$status" == 0 ]]; then
               workflow=.github/workflows/ci.yml
-              image_settings='explode(.) | {"env": .env, "defaults": .defaults,
+              image_settings='explode(.) | select(.jobs | (has("llama-server-image-matrix") and has("llama-server-image")))
+                | {"env": .env, "defaults": .defaults,
                 "jobs": (.jobs | with_entries(select(.key == "llama-server-image-matrix" or .key == "llama-server-image")))}
                 | del(.jobs[].name, .jobs[].steps[].name)
-                | (.jobs[].steps[] | select(has("uses") and has("with")) | .with[]) |= to_string
+                | ((.env[], .jobs[].env[], .jobs[].steps[].env[]) | select(tag != "!!null")) |= to_string
+                | ((.jobs[].steps[] | select(has("uses") and has("with")) | .with[]) | select(tag != "!!null")) |= to_string
                 | sort_keys(..)'
               if previous_workflow=$(git show "$BASE_SHA:$workflow" 2>/dev/null) &&
-                previous_config=$(yq -o=json "$image_settings" - <<< "$previous_workflow") &&
-                current_config=$(yq -o=json "$image_settings" "$workflow"); then
+                previous_config=$(yq -e -o=json "$image_settings" - <<< "$previous_workflow") &&
+                current_config=$(yq -e -o=json "$image_settings" "$workflow"); then
                 [[ "$previous_config" == "$current_config" ]] || status=1
               else
                 status=1
