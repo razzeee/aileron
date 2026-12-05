@@ -2649,13 +2649,18 @@ async fn begin_runtime_download(
     Ok(())
 }
 
-async fn finish_runtime_download(state: &SharedState, image_ref: &str, error: Option<String>) {
+async fn finish_runtime_download(
+    state: &SharedState,
+    image_ref: &str,
+    error: Option<String>,
+) -> bool {
     let mut guard = state.0.lock().await;
     let key = runtime_download_key(image_ref);
     let Some(mut download) = guard.runtime_downloads.remove(&key) else {
-        return;
+        return false;
     };
     guard.runtime_download_owners.remove(&key);
+    let cancelled = download.cancel_requested;
     if let Some(error) = error {
         download.status = format!("Failed: {error}");
         guard.recent_runtime_downloads.push_front((key, download));
@@ -2663,6 +2668,7 @@ async fn finish_runtime_download(state: &SharedState, image_ref: &str, error: Op
             guard.recent_runtime_downloads.pop_back();
         }
     }
+    cancelled
 }
 
 async fn update_install_status(state: &SharedState, profile_id: &str, status: &str) {
@@ -2767,6 +2773,10 @@ async fn ensure_install_not_cancelled(state: &SharedState, profile_id: &str) -> 
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("runtime image pull cancelled for {0}")]
+struct RuntimePullCancelled(String);
+
 async fn pull_runtime_image(
     state: &SharedState,
     image_ref: &str,
@@ -2789,13 +2799,17 @@ async fn pull_runtime_image(
         owner_profile_id.map(str::to_string),
     )
     .await;
-    finish_runtime_download(
+    let cancelled = finish_runtime_download(
         state,
         image_ref,
         result.as_ref().err().map(|e| e.to_string()),
     )
     .await;
-    result
+    if cancelled {
+        result.context(RuntimePullCancelled(image_ref.to_owned()))
+    } else {
+        result
+    }
 }
 
 async fn pull_runtime_image_candidates(
@@ -2807,6 +2821,7 @@ async fn pull_runtime_image_candidates(
     for image_ref in image_refs {
         match pull_runtime_image(state, image_ref, owner_profile_id).await {
             Ok(()) => return Ok(()),
+            Err(error) if error.is::<RuntimePullCancelled>() => return Err(error),
             Err(error) => errors.push(format!("{image_ref}: {error:#}")),
         }
     }
@@ -4223,6 +4238,59 @@ mod tests {
             Default::default(),
             Default::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_runtime_pull_does_not_try_the_next_candidate() {
+        let state = install_test_state();
+        let store = tempfile::tempdir().unwrap();
+        state.2.lock().await.oci_store = store.path().to_owned();
+        let primary = "registry.invalid/runtime:cuda";
+        let fallback = "localhost/runtime:cpu";
+        let fallback_path = store
+            .path()
+            .join("rootfs")
+            .join(crate::container::store_key(fallback));
+        std::fs::create_dir_all(fallback_path).unwrap();
+        begin_install(&state, "model", 1).await.unwrap();
+
+        let lock = activation::pull_lock(store.path()).unwrap();
+        lock.lock().unwrap();
+        let task_state = state.clone();
+        let pull = tokio::spawn(async move {
+            pull_runtime_image_candidates(
+                &task_state,
+                &[primary.into(), fallback.into()],
+                Some("model"),
+            )
+            .await
+        });
+        let key = runtime_download_key(primary);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut guard = state.0.lock().await;
+                if guard.runtime_downloads.contains_key(&key) {
+                    request_cancel_install(&mut guard, &key);
+                    break;
+                }
+                drop(guard);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(lock);
+        let error = pull.await.unwrap().unwrap_err();
+        assert!(error.is::<RuntimePullCancelled>());
+        ensure_install_not_cancelled(&state, "model").await.unwrap();
+
+        pull_runtime_image_candidates(
+            &state,
+            &["localhost/missing:cuda".into(), fallback.into()],
+            Some("model"),
+        )
+        .await
+        .unwrap();
     }
 
     async fn serve_weight_response(
