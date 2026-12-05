@@ -1,9 +1,10 @@
 # Test Aileron on Fedora Workstation 45 (x86_64)
 
-Use a disposable GNOME login or VM. Download the host RPM, `xdg-desktop-portal`
-and `aileron-demo.flatpak` from **the same prerelease** into an empty directory.
-Run the commands below from that directory. The RPM installs system-wide; the
-patched portal runs only in the test login.
+Use a disposable GNOME login or a virtual machine. Download the host RPM,
+`xdg-desktop-portal` and `aileron-demo.flatpak` from the
+[same prerelease](https://github.com/razzeee/aileron/releases) into an empty
+directory. Run the commands from that directory. The RPM installs system-wide.
+The patched portal runs only in the test login.
 
 ## Install and start
 
@@ -15,7 +16,8 @@ systemctl --user daemon-reload
 systemctl --user start aileron-daemon
 ```
 
-Copy the preview portal to your home directory. Leave this terminal running:
+Copy the preview portal to your home directory and start it in place of the
+system portal. Leave the preview portal running in this terminal.
 
 ```sh
 install -Dm755 ./xdg-desktop-portal ~/.local/libexec/aileron-preview/xdg-desktop-portal

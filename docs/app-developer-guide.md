@@ -4,7 +4,7 @@ Ask the portal for the task your app needs, such as summarizing an article. The 
 
 ## Connect to the portal
 
-Call `org.freedesktop.portal.Desktop` at `/org/freedesktop/portal/desktop` on the session bus. The [patched frontend must enable the model interfaces](development.md#enable-the-experimental-portal). Each interface's full D-Bus name is also its version-1 sandbox entitlement:
+Call `org.freedesktop.portal.Desktop` at `/org/freedesktop/portal/desktop` on the session bus. The [patched frontend must enable the model interfaces](build-from-source.md#enable-the-experimental-portal). Each interface's full D-Bus name is also its version-1 sandbox entitlement:
 
 | Use cases | D-Bus interface and entitlement grant |
 |---|---|

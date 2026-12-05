@@ -16,7 +16,7 @@ cargo add tokio --features macros,rt-multi-thread
 cargo add anyhow serde_json
 ```
 
-Before running the example, [start the daemon and patched portal](development.md)
+Before running the example, [start the daemon and patched portal](build-from-source.md)
 and assign a profile to `language.summarize` in the manager. For a Flatpak,
 declare the [Language1 entitlement](app-developer-guide.md#connect-to-the-portal).
 The user still decides whether your app can generate text.

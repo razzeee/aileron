@@ -44,7 +44,7 @@ container described in the test guide.
 The stub cannot test a graphical permission prompt or identify a real Flatpak
 caller. Use the [desktop acceptance test](tests/portal/user-acceptance.md)
 with the sandboxed demo for those changes. If you need to stop a desktop
-service, use a disposable login and follow the [development setup](docs/development.md).
+service, use a disposable login and follow the [source build guide](docs/build-from-source.md).
 
 ## Check what happens after the first request
 
