@@ -62,6 +62,7 @@ service, use a disposable login and follow the [development setup](docs/developm
 ## Before opening a pull request
 
 Write `docs/*.md` for readers of the public documentation site.
+When adding a guide, link it from the site navigation so readers can find it.
 
 For Rust changes, run `cargo fmt --all -- --check` and
 `cargo test --locked -p <crate>` for the affected crate. Use the feature flags
