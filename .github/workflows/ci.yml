@@ -246,7 +246,6 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           # GitHub checks out the test merge commit for pull requests.
-          variants='["cpu","vulkan","cuda","rocm"]'
           if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             status=0
             git diff --quiet "$BASE_SHA" HEAD -- \
@@ -291,10 +290,9 @@ jobs:
               fi
             fi
             if [[ "$status" == 0 ]]; then
-              variants='["cpu","vulkan"]'
+              echo 'variants=["cpu","vulkan"]' >> "$GITHUB_OUTPUT"
             fi
           fi
-          echo "variants=$variants" >> "$GITHUB_OUTPUT"
 
   llama-server-image:
     name: Private llama-server image (${{ matrix.variant }})
