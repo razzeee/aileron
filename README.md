@@ -22,6 +22,14 @@ To try the portal without downloading a model, run the
 
 ## Documentation
 
+The [documentation website](https://razzeee.github.io/aileron/) includes
+setup, API and packaging guides and the illustrated repair café example.
+You can also [read the guides in this repository](docs/index.md). To build the
+Astro Starlight site locally, initialize the portal submodule, install Node.js
+24 and run `npm ci --prefix website` followed by `npm run build --prefix
+website`. Use `npm run preview --prefix website` to serve the build at
+`/aileron/`, or `npm run dev --prefix website` while editing the guides.
+
 - [App developer guide](docs/app-developer-guide.md): request a task, handle permissions and read results.
 - [Runtime protocol](docs/runtime-protocol.md): implement the container interface.
 - [Distribution packaging guide](docs/distro-packaging.md): package the service, runtimes and model catalog.

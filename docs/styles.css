@@ -1,0 +1,108 @@
+@font-face {
+  font-family: "Adwaita Sans";
+  src: local("Adwaita Sans"), url("fonts/AdwaitaSans-Regular.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Adwaita Sans";
+  src: local("Adwaita Sans Italic"), url("fonts/AdwaitaSans-Italic.ttf") format("truetype");
+  font-style: italic;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --sl-font: "Adwaita Sans", system-ui, sans-serif;
+  --wing-shadow: #16565c;
+  --wing-mint: #55cbb8;
+  --wing-gold: #ffc65b;
+}
+
+:root[data-theme="light"] {
+  --sl-color-text-accent: var(--wing-shadow);
+  --sl-color-bg: #fcfdfb;
+  --sl-color-bg-nav: #f3f6f2;
+  --sl-color-bg-sidebar: #f3f6f2;
+  --sl-color-bg-accent: var(--wing-shadow);
+}
+:root[data-theme="dark"] {
+  --sl-color-text-accent: #b6f3dd;
+  --sl-color-bg: #172424;
+  --sl-color-bg-nav: #192b2a;
+  --sl-color-bg-sidebar: #192b2a;
+  --sl-color-bg-accent: var(--wing-mint);
+}
+.site-title { font-weight: 720; letter-spacing: -.035em }
+h1[data-page-title], h1#_top { letter-spacing: -.045em; text-wrap: balance }
+.hero { gap: clamp(2rem,5vw,5rem); padding-block: clamp(2rem,6vw,5.5rem) 2rem }
+.hero .stack { text-align: start }
+.hero .copy { align-items: flex-start }
+.hero h1 { font-size: clamp(2.8rem,5.4vw,5.1rem); line-height: 1.02; max-width: 13ch }
+.hero .tagline { max-width: 43ch; font-size: 1.125rem; line-height: 1.55 }
+.hero .actions { justify-content: flex-start }
+.hero .hero-html { width: 100%; max-width: 32rem; order: 2 }
+.flight-plate {
+  width: 100%; margin: 0; overflow: hidden; color: #b6f3dd; background-color: #163f41;
+  background-image: radial-gradient(circle, #42706c 1px, transparent 1.3px);
+  background-size: 1.15rem 1.15rem;
+  border-radius: .3rem 3.5rem .3rem .3rem;
+}
+.flight-plate img { display: block; width: 100%; height: auto; padding: 1.25rem 1.25rem .5rem }
+.flight-plate figcaption {
+  background: #103638; padding: .8rem 1rem; text-align: center;
+  font-size: .9rem; font-weight: 600;
+}
+.flight-plate figcaption span { color: var(--wing-gold); margin-inline: .35em }
+.prototype-note { border-inline-start: .22rem solid var(--wing-gold); padding-inline-start: 1rem; max-width: 68ch }
+.prototype-note strong { margin-inline-end: .45rem }
+.handbook { display: grid; grid-template-columns: 1fr 1.15fr; gap: clamp(2rem,6vw,5rem); padding-block: 2.5rem }
+.handbook > section { margin: 0; min-width: 0 }
+.handbook h2 { margin: 0 0 1.25rem; font-size: 1.65rem; letter-spacing: -.035em }
+.guide-index dl { margin: 0 }
+.guide-index dt { border-top: 1px solid var(--sl-color-hairline); padding-block-start: .85rem }
+.guide-index dt a { font-weight: 650 }
+.guide-index dd { margin: .2rem 0 1rem; font-size: .98rem; line-height: 1.45 }
+.demo-link { display: inline-flex; gap: .4rem; align-items: center }
+.guide-related, .feature-credit { font-size: .85rem }
+.field-feature .feature-photo { width: 100%; height: auto; aspect-ratio: 2.15; object-fit: cover; border-radius: .35rem }
+.field-feature .feature-credit { margin-top: .35rem }
+.field-feature h3 { margin-top: 1.2rem; font-size: 1.6rem; letter-spacing: -.035em }
+.field-feature h3 a { color: var(--sl-color-white); text-decoration-thickness: .07em; text-underline-offset: .15em }
+.study-links { display: flex; flex-wrap: wrap; gap: .8rem 1.25rem }
+.study-links a { margin: 0; font-size: .9rem }
+.study-links img { display: block; width: 3.2rem; height: auto }
+@media (min-width: 50rem) {
+  .hero { grid-template-columns: 1.12fr 1fr }
+}
+@media (max-width: 49.99rem) {
+  .hero { grid-template-columns: 1fr }
+  .hero .hero-html { max-width: 26rem; margin-inline: 0 }
+  .handbook { grid-template-columns: 1fr }
+}
+
+.cover {
+  background: var(--wing-shadow);
+  color: white;
+  display: grid;
+  grid-template-columns: 1fr 1.15fr;
+  align-items: stretch;
+  border-radius: .35rem;
+  overflow: hidden;
+}
+.cover-copy { align-self: center; padding: 1.3rem; font-size: 1.3rem; line-height: 1.35 }
+.cover img { display: block; width: 100%; height: 100%; object-fit: cover }
+.credit { font-size: .72rem }
+.deck { font-size: 1.15rem; line-height: 1.45 }
+.note { border-inline-start: 3px solid var(--wing-gold); padding-inline-start: .8rem }
+.sl-markdown-content figure { display: block; width: 100%; margin: 1.5rem 0; text-align: start }
+.sl-markdown-content figure img { display: block; width: 100%; height: auto }
+.pulley-photo { position: relative }
+.pulley-photo > svg { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0 }
+.sl-markdown-content .label-detail img { max-width: 327px }
+.sl-markdown-content figure figcaption { max-width: none; margin: .4rem 0 0; font-size: .85rem; font-style: normal }
+@media (max-width: 38rem) {
+  .cover { grid-template-columns: 1fr }
+  .cover img { height: auto }
+}

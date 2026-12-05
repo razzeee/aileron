@@ -407,7 +407,7 @@ Response (single event):
 {"id":"request-id","embedding":[0.012,-0.044,0.031],"done":true}
 ```
 
-`embedding` is a flat array of floats. The daemon supplies `embedding_pipeline_id` to applications as the compatibility boundary for vector search; apps that persist vectors should store it and only compare vectors whose pipeline ids match. The pipeline id is derived from the assigned profile's model, runtime, artifact, runtime image, and runtime option metadata.
+`embedding` is a flat array of floats. Store the daemon's `embedding_pipeline_id` with each vector. Compare two vectors only when their IDs match. The ID depends on the assigned profile's model, runtime, artifact, runtime image and runtime options.
 
 ## Audio transcription and translation
 
@@ -608,7 +608,7 @@ Request:
 }
 ```
 
-Response parameters contain row-major, nonnegative estimated distances. `unit` is currently always `"meter"`; `minimum` and `maximum` are the extrema of the emitted values, including after any runtime downsampling. Smaller values are nearer and larger values are farther.
+The response lists estimated distances in row-major order. All values are nonnegative, and `unit` is `"meter"`. Smaller values mean the object is closer to the camera. `minimum` and `maximum` describe the values the runtime sends after any downsampling.
 
 ```json
 {"id":"request-id","done":true,"depth":{"width":2,"height":2,"values":[0.5,1.5,3.0,7.0],"unit":"meter","minimum":0.5,"maximum":7.0}}
@@ -627,7 +627,7 @@ Runtimes should use stable, machine-readable `error` codes and put details in `r
 }
 ```
 
-The daemon maps these runtime error codes to specific app-facing inference errors when possible: `context_window_exceeded`, `unsupported_language`, `safety_refusal`, `request_cancelled`, and `invalid_input`. Unknown runtime codes are surfaced as generic inference failures. A runtime should prefer a clear error over malformed JSON, a closed socket, or hanging forever.
+The daemon recognizes these runtime errors: `context_window_exceeded`, `unsupported_language`, `safety_refusal`, `request_cancelled`, and `invalid_input`. When possible, it reports the specific error to the app. For an unknown code, it reports a generic inference failure. If the runtime cannot complete a request, return an error message. Do not send malformed JSON, close the socket without a reply or leave the request waiting.
 
 For `context_window_exceeded`, runtimes should include count-only context telemetry when available:
 

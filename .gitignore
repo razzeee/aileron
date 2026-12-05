@@ -1,3 +1,6 @@
 /target
+/site/
+/website/node_modules/
+/website/.astro/
 .superpowers
 __pycache__
