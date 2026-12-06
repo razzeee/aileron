@@ -17,6 +17,10 @@ hero:
 ---
 # Local models on the Linux desktop
 
+Aileron proposes a [platform API for on-device inference](platform-api.md).
+An app asks the desktop portal for a task such as `language.summarize`.
+The user can change the model for summaries without reconfiguring the app.
+
 <p class="prototype-note">This prototype needs Aileron's patched desktop portal. On Fedora Workstation 45 for x86_64, <a href="testing-preview.md">try the packaged demo</a> when a prerelease is available. To test without a model or a change to your desktop portal, <a href="../tests/portal/README.md">run the portal tests</a>.</p>
 
 <div class="handbook">
