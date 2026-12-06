@@ -27,6 +27,7 @@ pub(super) struct Server {
     signal_thread: Option<JoinHandle<()>>,
     logs: Vec<JoinHandle<()>>,
     _directory: TempDir,
+    pub snapshot_directory: Option<TempDir>,
     pub transport: Transport,
     pub has_vision: bool,
     pub model_name: String,
@@ -154,6 +155,10 @@ impl Server {
             .tempdir_in("/tmp")?;
         let socket = directory.path().join("server.sock");
         let mut command = Command::new("/usr/local/bin/llama-server");
+        let snapshot_directory = super::session_cache::snapshot_directory();
+        if let Some(directory) = &snapshot_directory {
+            command.arg("--slot-save-path").arg(directory.path());
+        }
         command
             .args(["--model"])
             .arg(&model)
@@ -225,6 +230,7 @@ impl Server {
             let identity = scope.spawn(|| super::gguf::model_name(&model).unwrap_or_default());
             let mut server = Self::spawn(command, directory, &socket, Duration::from_secs(300))?;
             server.has_vision = has_vision;
+            server.snapshot_directory = snapshot_directory;
             server.model_name = identity
                 .join()
                 .map_err(|_| anyhow::anyhow!("model identity reader panicked"))?;
@@ -265,6 +271,7 @@ impl Server {
             signal_thread: Some(signal_thread),
             logs,
             _directory: directory,
+            snapshot_directory: None,
             transport,
             has_vision: false,
             model_name: String::new(),
