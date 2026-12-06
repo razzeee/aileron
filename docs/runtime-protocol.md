@@ -88,7 +88,9 @@ Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference
 - `generation_pass` reports llama-server's prompt evaluation and token decoding times and token counts. `first_reasoning_ms`, `last_reasoning_ms`, and `first_content_ms` are offsets from the start of that server call. A tool request can have separate selection and answer passes. Missing fields mean the runtime didn't report the measurement or that kind of output wasn't produced.
 - `generation_finished` reports execution time. For streaming calls, `first_visible_ms` measures time until the daemon first sends answer text, requested reasoning text, a validated snapshot, or tool calls. For non-streaming calls, it measures time until the daemon sends the aggregate reply containing that output. It does not measure UI rendering. Timings contain no prompt, reply, or reasoning text.
 
-The daemon can include `prompt_cache_session` on a generation request. The llama-server adapter may reuse an already evaluated text prefix from the last successful generation in the same session. It uses the existing single model slot without a separate prompt archive. Applications still submit the full input each time. Missing session IDs, a switch of session, image inputs, and intervening embedding requests do not reuse the prefix.
+The daemon can include `prompt_cache_session` on a generation request. Applications submit the full input each time. The llama-server adapter can reuse a text prefix it evaluated earlier in the same session. A new session evaluates its full prompt even if another session submitted identical text.
+
+For an [interleaved follow-up](../GLOSSARY.md), the adapter can restore a saved text session to its one live model slot. It keeps the most recently displaced session in the container's private tmpfs at `/tmp/aileron-slot-cache`. The 64 MiB limit covers both snapshots during a swap. If a session has no valid snapshot, the adapter evaluates its full prompt. Without a size-limited tmpfs, only the live session can reuse a prefix. Generation without a session ID, multimodal generation, classification, and embedding clear both sessions' cached prefixes.
 
 ## Request IDs
 
@@ -714,6 +716,6 @@ The daemon applies these restrictions to each runtime:
 - PID and memory limits
 - model artifacts mounted read-only at `/model`
 
-`/tmp` is not a host bind mount and is not shared between separate containers. Warm runtime containers are reused for multiple requests to the same profile, so runtimes must create per-request temporary paths and remove request-specific data before replying.
+Each container has its own `/tmp`. The daemon can send multiple requests to the same warm container. Runtimes must use per-request temporary paths and remove request data before replying. The llama-server adapter can retain one session's evaluated text prefix between requests in `/tmp/aileron-slot-cache`, subject to the 64 MiB limit and eviction rules above. The container discards the snapshot when it stops.
 
 Runtime images should not require mutable state outside `/tmp`, package downloads at startup, background daemons, or external services.
