@@ -1,3 +1,4 @@
+mod chat_compaction;
 mod frontends;
 pub(crate) mod tool_demo;
 mod tts;
@@ -430,10 +431,30 @@ impl Drop for CancelOnDrop {
 
 enum ChatEvent {
     SessionReady(Arc<Session>),
+    ContextFull(ChatRecovery),
+    SummaryReady(chat_compaction::Summary),
     Draft(String),
     Response(GuidedChatResponse),
     Error(String),
     Done,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChatRecovery {
+    ShortenDraft,
+    MessageOnly,
+    CanSummarize,
+    EditSummary,
+}
+
+#[derive(Clone, Default)]
+enum ChatAction {
+    #[default]
+    Send,
+    MessageOnly,
+    Summarize,
+    Review(chat_compaction::Summary),
+    WithSummary(chat_compaction::Summary),
 }
 
 #[derive(Clone)]
@@ -1120,7 +1141,9 @@ fn guided_chat_turn(
     existing_session: Option<Arc<Session>>,
     memory: &[String],
     messages: Vec<ChatMessage>,
-    image: Option<Vec<u8>>,
+    image: Option<Arc<[u8]>>,
+    action: ChatAction,
+    summary: chat_compaction::Summary,
     tx: std::sync::mpsc::Sender<ChatEvent>,
 ) -> anyhow::Result<()> {
     let used_existing_session = existing_session.is_some();
@@ -1161,53 +1184,144 @@ fn guided_chat_turn(
             true,
         ),
     ];
-    let text_prompt = guided_chat_prompt(memory, &messages);
-    let image_bytes = image;
-    let image_mime_type = image_bytes
-        .as_deref()
-        .map(image_mime_type)
-        .unwrap_or("image/png");
-    let prompt = if image_bytes.is_some() {
-        serde_json::json!([
-            { "type": "input_text", "text": text_prompt },
-            { "type": "input_image", "fd_index": 0, "mime_type": image_mime_type }
-        ])
-        .to_string()
-    } else {
-        text_prompt
+    let image_mime_type = image.as_deref().map(image_mime_type).unwrap_or("image/png");
+    let make_prompt = |memory: &[String], messages: &[ChatMessage], summary: &str| {
+        let text_prompt = guided_chat_prompt(memory, messages, summary);
+        if image.is_some() {
+            serde_json::json!([
+                { "type": "input_text", "text": text_prompt },
+                { "type": "input_image", "fd_index": 0, "mime_type": image_mime_type }
+            ])
+            .to_string()
+        } else {
+            text_prompt
+        }
     };
-    let send_turn = |session: &Session| {
-        let media = chat_media_files(image_bytes.as_deref())?;
-        let input = GuidedInput {
-            prompt: &prompt,
-            media: &media,
-            fields: &fields,
-            ..Default::default()
+    let media = chat_media_files(image.as_deref())?;
+    let options = generation_options(512, "", "");
+    let base = GuidedInput {
+        fields: &fields,
+        media: &media,
+        ..Default::default()
+    };
+    let fits = |session: &Session, prompt: &str| {
+        block_on(session.guided_request_fits(&GuidedInput { prompt, ..base }, options.clone()))
+    };
+    let send_turn = |session: &Session| -> anyhow::Result<()> {
+        let draft = &messages[messages.len() - 1..];
+        let draft_prompt = || make_prompt(&[], draft, "");
+        let history = &messages[..messages.len() - 1];
+        let recent_start = history
+            .iter()
+            .rposition(|message| message.role == "user")
+            .unwrap_or(0);
+        let recovery = || -> anyhow::Result<ChatRecovery> {
+            if matches!(action, ChatAction::MessageOnly) || !fits(session, &draft_prompt())? {
+                return Ok(ChatRecovery::ShortenDraft);
+            }
+            if let ChatAction::WithSummary(reviewed) | ChatAction::Review(reviewed) = &action
+                && fits(
+                    session,
+                    &make_prompt(
+                        &memory[reviewed.covered_memories..],
+                        &messages[reviewed.covered_messages..],
+                        ".",
+                    ),
+                )?
+            {
+                return Ok(ChatRecovery::EditSummary);
+            }
+            let has_older_records = recent_start > summary.covered_messages
+                || memory.len() > summary.covered_memories
+                || !summary.text.is_empty()
+                || matches!(action, ChatAction::WithSummary(_) | ChatAction::Review(_));
+            if has_older_records
+                && fits(session, &make_prompt(&[], &messages[recent_start..], "."))?
+            {
+                Ok(ChatRecovery::CanSummarize)
+            } else {
+                Ok(ChatRecovery::MessageOnly)
+            }
         };
-        stream_guided(
+        let summary_prompt = |summary: &chat_compaction::Summary| {
+            make_prompt(
+                &memory[summary.covered_memories..],
+                &messages[summary.covered_messages..],
+                &summary.text,
+            )
+        };
+        if let ChatAction::Review(proposal) = &action {
+            let available = recovery()?;
+            tx.send(if available == ChatRecovery::EditSummary {
+                ChatEvent::SummaryReady(proposal.clone())
+            } else {
+                ChatEvent::ContextFull(available)
+            })?;
+            return Ok(());
+        }
+        if matches!(action, ChatAction::Summarize) {
+            let available = recovery()?;
+            if available != ChatRecovery::CanSummarize {
+                tx.send(ChatEvent::ContextFull(available))?;
+                return Ok(());
+            }
+            let proposed = chat_compaction::summarize(
+                &summary,
+                &history[..recent_start],
+                memory,
+                |candidate| fits(session, &summary_prompt(candidate)),
+            )?;
+            tx.send(match proposed {
+                Some(summary) => ChatEvent::SummaryReady(summary),
+                None => ChatEvent::ContextFull(ChatRecovery::MessageOnly),
+            })?;
+            return Ok(());
+        }
+        let prompt = match &action {
+            ChatAction::MessageOnly => draft_prompt(),
+            ChatAction::WithSummary(reviewed) => summary_prompt(reviewed),
+            _ => summary_prompt(&summary),
+        };
+        if !matches!(action, ChatAction::Send) && !fits(session, &prompt)? {
+            tx.send(ChatEvent::ContextFull(recovery()?))?;
+            return Ok(());
+        }
+        let generated = stream_guided(
             session,
-            input,
-            generation_options(512, "", ""),
+            GuidedInput {
+                prompt: &prompt,
+                ..base
+            },
+            options.clone(),
             |snapshot| {
                 if let Some(answer) = guided_chat_answer_draft(snapshot) {
                     tx.send(ChatEvent::Draft(answer))?;
                 }
                 Ok(())
             },
-        )
+        );
+        let (content, _) = match generated {
+            Err(error)
+                if error
+                    .downcast_ref::<aileron_portal_client::PortalError>()
+                    .is_some_and(|error| error.context_window_exceeded()) =>
+            {
+                tx.send(ChatEvent::ContextFull(recovery()?))?;
+                return Ok(());
+            }
+            other => other?,
+        };
+        tx.send(ChatEvent::Response(serde_json::from_str(&content)?))?;
+        tx.send(ChatEvent::Done)?;
+        Ok(())
     };
-    let (content, _) = match send_turn(&session_handle) {
+    match send_turn(&session_handle) {
         Err(e) if used_existing_session && is_session_not_found_message(&e.to_string()) => {
             session_handle = create_chat_session()?;
-            send_turn(&session_handle)?
+            send_turn(&session_handle)
         }
-        result => result?,
-    };
-    let response: GuidedChatResponse = serde_json::from_str(&content)?;
-    tx.send(ChatEvent::Response(response))?;
-
-    tx.send(ChatEvent::Done)?;
-    Ok(())
+        result => result,
+    }
 }
 
 fn chat_media_files(image: Option<&[u8]>) -> anyhow::Result<Vec<std::fs::File>> {
@@ -1227,7 +1341,7 @@ fn image_mime_type(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn guided_chat_prompt(memory: &[String], messages: &[ChatMessage]) -> String {
+fn guided_chat_prompt(memory: &[String], messages: &[ChatMessage], summary: &str) -> String {
     let mut prompt = String::from(
         "Answer the latest user message using the conversation and memory below. Return only the guided JSON fields. Add memory only for durable user facts, preferences, goals, or constraints that would be useful in later turns; otherwise return an empty memory string.\n\nMemory:\n",
     );
@@ -1242,8 +1356,15 @@ fn guided_chat_prompt(memory: &[String], messages: &[ChatMessage]) -> String {
         }
     }
 
+    let messages = if summary.is_empty() {
+        &messages[messages.len().saturating_sub(12)..]
+    } else {
+        prompt.push_str("\nSummary of earlier messages:\n");
+        prompt.push_str(summary);
+        messages
+    };
     prompt.push_str("\nConversation:\n");
-    for message in messages.iter().rev().take(12).rev() {
+    for message in messages {
         prompt.push_str(&message.role);
         prompt.push_str(": ");
         prompt.push_str(&message.content);
