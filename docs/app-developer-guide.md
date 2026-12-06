@@ -1,6 +1,6 @@
 # App developer guide
 
-Ask the portal for the task your app needs, such as summarizing an article. The user or system policy selects the installed model profile for that task. Your app does not need a model name or file path.
+To summarize an article, ask the portal for `language.summarize`. The user or system policy chooses the installed profile for that task. Your app sends neither a model name nor a file path for the model.
 
 ## Connect to the portal
 

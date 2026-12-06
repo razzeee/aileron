@@ -1,9 +1,9 @@
 # Use the Rust portal client
 
 [`aileron-portal-client`](../crates/aileron-portal-client) lets a Tokio app ask
-the desktop portal to run a task. It subscribes to signals before sending the
-request and checks that each response belongs to your request and session.
-Use it in the app that needs a model. You don't need to connect to the daemon.
+the desktop portal to run a task without connecting to the daemon directly.
+The client subscribes to signals before sending the request and checks that
+each response belongs to your request and session.
 
 ## Add the crate
 

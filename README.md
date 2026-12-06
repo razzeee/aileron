@@ -1,39 +1,47 @@
 # Aileron
 
 Aileron lets Linux apps use local models through the desktop portal. A sandboxed
-app can ask to summarize text, transcribe speech or describe an image. The user
-chooses which model handles each task and which apps can use it.
+app asks for a task, such as `language.summarize`. You choose which model
+handles that task and which apps may use it.
 
-Inference runs in a container without network access. The daemon downloads model
-files and runtime images when the user installs a profile.
+Inference runs in a container without network access. When you install or
+update an online profile, the daemon downloads any missing model files and
+runtime images.
 
 Aileron is an early prototype. It requires the patched `xdg-desktop-portal` in
 this repository and is not ready for production use.
 
 ## Try it
 
-- On Fedora Workstation 45 for x86_64, [test the Fedora preview](docs/testing-preview.md)
+- On Fedora Workstation 45 for x86_64, [try the packaged demo](docs/testing-preview.md)
   when a [prerelease](https://github.com/razzeee/aileron/releases) is available.
-- To [build Aileron from source](docs/build-from-source.md), use a disposable
-  graphical login. Then [run the demo](docs/development.md#run-the-demo) to summarize an article.
-
-To try the portal without downloading a model, run the
-[integration tests with the stub runtime](tests/portal/README.md).
+- To summarize an article from a source build, [build Aileron](docs/build-from-source.md)
+  in a disposable graphical login, then [run the demo](docs/development.md#run-the-demo).
+- To test the portal without downloading a model or replacing your desktop
+  portal, run the [integration tests with the stub runtime](tests/portal/README.md).
 
 ## Documentation
 
-The [documentation website](https://razzeee.github.io/aileron/) includes
-setup, API and packaging guides and the illustrated repair café example.
-You can also [read the guides in this repository](docs/index.md). To build the
-Astro Starlight site locally, initialize the portal submodule, install Node.js
-24 and run `npm ci --prefix website` followed by `npm run build --prefix
-website`. Use `npm run preview --prefix website` to serve the build at
-`/aileron/`, or `npm run dev --prefix website` while editing the guides.
+Read the [guides online](https://razzeee.github.io/aileron/) or start with the
+[repair café example](docs/field-notes.md) to see how several apps could use the portal.
 
 - [App developer guide](docs/app-developer-guide.md): request a task, handle permissions and read results.
 - [Rust client](docs/rust-client.md): add `aileron-portal-client` to a Tokio app and stream a summary.
 - [Runtime protocol](docs/runtime-protocol.md): implement the container interface.
 - [Distribution packaging guide](docs/distro-packaging.md): package the service, runtimes and model catalog.
+
+### Build the documentation locally
+
+With Node.js 24 installed, run these commands from the repository root:
+
+```sh
+git submodule update --init xdg-desktop-portal
+npm ci --prefix website
+npm run build --prefix website
+```
+
+Run `npm run preview --prefix website` to serve the build at `/aileron/`.
+Use `npm run dev --prefix website` while editing the guides.
 
 ## License
 

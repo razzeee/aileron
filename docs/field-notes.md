@@ -9,7 +9,7 @@
 
 <p class="deck">At Saturday's repair café, a visitor brings Luz a cassette player that won't play at a steady speed. Inside, the belt runs over a wobbly wheel called a pulley. A thin metal washer has slipped out from underneath it. The visitor asks, "Can I take a picture so I remember where it goes?"</p>
 
-They decide to print a diagram with one sentence about the washer. On the café's Linux laptop, several apps can share an installed model. Luz gives the notes app permission to transcribe her voice. The photo editor needs its own permission to select a part in the picture. The recording and photo stay on the laptop.
+They decide to print a diagram with one sentence about the washer. The notes app and photo editor can share models on the café's Linux laptop, but each needs permission for its task. Luz lets the notes app transcribe her voice and the editor select a part in the picture. The recording and photo stay on the laptop.
 
 <p class="note">The café apps in this example are imaginary. Aileron is a prototype. To try it, enable the experimental interfaces in the patched desktop portal and install a suitable profile for each task.</p>
 <figure>

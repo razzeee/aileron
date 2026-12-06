@@ -10,10 +10,11 @@ Package these binaries from the Rust workspace:
 |---|---|
 | `aileron-daemon` | User service, Varlink API, model/runtime manager, OCI bundle launcher |
 | `aileron` | GTK/libadwaita management UI |
-| `aileronctl` | Local diagnostics CLI (no GTK or display required) |
+| `aileronctl` | Command-line diagnostics for the daemon and portal |
 | `aileron-demo` | Optional demo app |
 
-The daemon and portal are useful without the management UI on headless or minimal installs.
+On headless or minimal systems, you can ship the daemon and portal without
+the management UI. `aileronctl` needs neither GTK nor a display.
 
 ## Build dependencies
 
