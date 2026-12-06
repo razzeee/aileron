@@ -38,9 +38,6 @@ gives sandboxed apps D-Bus interfaces for desktop operations such as choosing
 a file or printing. Aileron extends this mechanism. Its model interfaces are
 experimental and require [Aileron's patched portal](build-from-source.md#enable-the-experimental-portal).
 
-Aileron's [original README](https://github.com/razzeee/aileron/blob/66d2595/README.md)
-credits two points of reference:
-
 - In [AI portal and ramalama](https://github.com/flatpak/xdg-desktop-portal/discussions/1743),
   swick proposed that apps request tasks over D-Bus while users control access
   and model selection. The discussion evaluated RamaLama for managing shared
