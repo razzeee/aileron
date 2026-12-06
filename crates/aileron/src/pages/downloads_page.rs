@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc};
 use aileron_varlink::aileron_Models::InstallStatus;
 use gtk4::pango;
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar, Spinner};
+use gtk4::{Box, Button, Label, ListBox, Orientation, ProgressBar, Spinner};
 use libadwaita::prelude::*;
 use libadwaita::{AlertDialog, ApplicationWindow, Breakpoint};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -15,7 +15,7 @@ use super::{
 
 pub struct DownloadsPage {
     pending_installs: Vec<Option<String>>,
-    button: MenuButton,
+    dialog: libadwaita::Dialog,
     window: glib::WeakRef<ApplicationWindow>,
 }
 
@@ -29,6 +29,7 @@ pub enum DownloadsMsg {
 
 pub struct DownloadsWidgets {
     rows: LiveList<DownloadRow>,
+    pages: gtk4::Stack,
     last_active: Rc<RefCell<Vec<InstallStatus>>>,
     refresh: RefreshGeneration,
     indicator: DownloadIndicator,
@@ -36,7 +37,7 @@ pub struct DownloadsWidgets {
 
 #[derive(Clone)]
 struct DownloadIndicator {
-    button: MenuButton,
+    button: Button,
     icon: gtk4::Image,
     spinner: Spinner,
     name: Label,
@@ -50,12 +51,11 @@ impl SimpleComponent for DownloadsPage {
     type Input = DownloadsMsg;
     type Output = ();
     type Widgets = DownloadsWidgets;
-    type Root = MenuButton;
+    type Root = Button;
 
     fn init_root() -> Self::Root {
-        MenuButton::builder()
+        Button::builder()
             .css_classes(["flat"])
-            .always_show_arrow(false)
             .margin_start(4)
             .margin_end(4)
             .margin_bottom(4)
@@ -69,25 +69,34 @@ impl SimpleComponent for DownloadsPage {
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
         let list_box = build_list();
+        let empty = libadwaita::StatusPage::builder()
+            .icon_name("folder-download-symbolic")
+            .title("No Active Downloads")
+            .description("Model and runtime downloads appear here.")
+            .css_classes(["compact"])
+            .build();
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
-            .max_content_height(270)
             .propagate_natural_height(true)
-            .width_request(360)
+            .max_content_height(320)
             .child(&list_box)
             .build();
-        let popover = Popover::builder().child(&scroll).build();
-        button.set_popover(Some(&popover));
-        button.set_direction(
-            if WidgetExt::direction(&button) == gtk4::TextDirection::Rtl {
-                gtk4::ArrowType::Left
-            } else {
-                gtk4::ArrowType::Right
-            },
-        );
-        breakpoint.add_setter(&scroll, "width-request", Some(&244_i32.to_value()));
-        let refresh = sender.clone();
-        popover.connect_closed(move |_| refresh.input(DownloadsMsg::Refresh));
+        let pages = gtk4::Stack::new();
+        pages.set_vhomogeneous(false);
+        pages.add_named(&empty, Some("empty"));
+        pages.add_named(&scroll, Some("transfers"));
+        let toolbar = libadwaita::ToolbarView::new();
+        toolbar.set_width_request(460);
+        breakpoint.add_setter(&toolbar, "width-request", Some(&300_i32.to_value()));
+        toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+        toolbar.set_content(Some(&pages));
+        let dialog = libadwaita::Dialog::builder()
+            .title("Downloads")
+            .follows_content_size(true)
+            .child(&toolbar)
+            .build();
+        let open = sender.clone();
+        button.connect_clicked(move |_| open.input(DownloadsMsg::Open));
         let layout = Box::new(Orientation::Vertical, 4);
         let line = Box::new(Orientation::Horizontal, 6);
         let icon = gtk4::Image::from_icon_name("folder-download-symbolic");
@@ -124,11 +133,12 @@ impl SimpleComponent for DownloadsPage {
         window.connect_map(move |_| sender.input(DownloadsMsg::Refresh));
         let model = DownloadsPage {
             pending_installs: Vec::new(),
-            button: button.clone(),
+            dialog,
             window: window.downgrade(),
         };
         let widgets = DownloadsWidgets {
             rows: LiveList::new(&list_box),
+            pages,
             last_active: Rc::default(),
             refresh: RefreshGeneration::default(),
             indicator: DownloadIndicator {
@@ -154,8 +164,9 @@ impl SimpleComponent for DownloadsPage {
             }
             DownloadsMsg::Refresh => {}
             DownloadsMsg::Open => {
-                self.button.set_visible(true);
-                self.button.popup();
+                if let Some(window) = self.window.upgrade() {
+                    self.dialog.present(Some(&window));
+                }
             }
         }
     }
@@ -165,6 +176,7 @@ impl SimpleComponent for DownloadsPage {
         let generation = refresh.begin();
         let window = self.window.clone();
         let rows = widgets.rows.clone();
+        let pages = widgets.pages.clone();
         let pending = self.pending_installs.clone();
         let indicator = widgets.indicator.clone();
         let last_active = widgets.last_active.clone();
@@ -204,6 +216,11 @@ impl SimpleComponent for DownloadsPage {
                 let busy = {
                     let active = last_active.borrow();
                     render_downloads(&rows, &active, error.as_deref(), &runtime_ids, &pending);
+                    pages.set_visible_child_name(if rows.is_empty() {
+                        "empty"
+                    } else {
+                        "transfers"
+                    });
                     indicator.update(&active, &pending, error.is_some())
                 };
                 glib::timeout_future_seconds(if busy { 2 } else { 8 }).await;
@@ -215,7 +232,7 @@ impl SimpleComponent for DownloadsPage {
 impl DownloadIndicator {
     fn update(&self, active: &[InstallStatus], pending: &[Option<String>], stale: bool) -> bool {
         let busy = !active.is_empty() || !pending.is_empty();
-        self.button.set_visible(busy || self.button.is_active());
+        self.button.set_visible(busy);
         let label = match active {
             [] if !busy => String::new(),
             [one] => download_title(&one.profile_id),
@@ -276,19 +293,15 @@ fn total_progress(active: &[InstallStatus]) -> Option<f64> {
 }
 
 fn build_list() -> ListBox {
-    let list_box = ListBox::new();
-    list_box.set_selection_mode(gtk4::SelectionMode::None);
-    list_box.add_css_class("background");
-    list_box.set_show_separators(true);
-    let empty = libadwaita::StatusPage::builder()
-        .icon_name("folder-download-symbolic")
-        .title("No Active Downloads")
-        .description("Model and runtime downloads appear here.")
-        .css_classes(["compact"])
-        .build();
-    list_box.set_placeholder(Some(&empty));
-
-    list_box
+    ListBox::builder()
+        .selection_mode(gtk4::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .valign(gtk4::Align::Start)
+        .margin_top(12)
+        .margin_bottom(18)
+        .margin_start(18)
+        .margin_end(18)
+        .build()
 }
 
 pub(super) fn load_active_installs() -> Result<Vec<InstallStatus>, String> {

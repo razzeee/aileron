@@ -24,6 +24,10 @@ impl<V, K: Eq + Hash> LiveList<V, K> {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.rows.borrow().is_empty()
+    }
+
     fn refresh<T>(
         &self,
         items: Vec<(K, T)>,
