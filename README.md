@@ -1,8 +1,10 @@
 # Aileron
 
-Aileron lets Linux apps use local models through the desktop portal. A sandboxed
-app asks for a task, such as `language.summarize`. You choose which model
-handles that task and which apps may use it.
+Aileron's goal is a Linux desktop platform API for on-device inference. A
+sandboxed app asks the desktop portal for a task, such as `language.summarize`.
+You choose which model handles that task and which apps may use it. Apps can
+use the API while the manager is closed. They don't have to choose an inference
+engine. Read about the [platform API and its prior art](docs/platform-api.md).
 
 Inference runs in a container without network access. When you install or
 update an online profile, the daemon downloads any missing model files and
