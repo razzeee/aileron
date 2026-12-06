@@ -29,6 +29,7 @@ export default defineConfig({
           label: 'Get started',
           items: [
             { label: 'Overview', slug: 'index' },
+            { label: 'Platform API and prior art', slug: 'platform-api' },
             {
               label: 'Set up Aileron',
               items: [
