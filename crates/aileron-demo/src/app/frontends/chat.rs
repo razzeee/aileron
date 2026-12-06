@@ -1,9 +1,13 @@
-use super::super::{ChatEvent, ChatMessage, friendly_error, guided_chat_turn};
+use super::super::{
+    ChatAction, ChatEvent, ChatMessage, ChatRecovery, chat_compaction::Summary, friendly_error,
+    guided_chat_turn,
+};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box, Button, CssProvider, Entry, FileDialog, Label, Orientation, ScrolledWindow, Spinner,
 };
-use std::cell::RefCell;
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
@@ -74,6 +78,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     ));
 
     let input_row = Box::new(Orientation::Horizontal, 8);
+    let recovery = libadwaita::Banner::new("");
+    vbox.append(&recovery);
+    let compact = Button::with_label("Summarize Earlier Messages");
+    compact.set_halign(Align::Center);
+    compact.set_visible(false);
+    vbox.append(&compact);
     let input_entry = Entry::builder()
         .placeholder_text("Ask the local model...")
         .hexpand(true)
@@ -121,7 +131,37 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let session = Rc::new(RefCell::new(
         None::<std::sync::Arc<aileron_portal_client::Session>>,
     ));
-    let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
+    let selected_image = Rc::new(RefCell::new(None::<std::sync::Arc<[u8]>>));
+    let retry = Rc::new(Cell::new(ChatAction::Send));
+    let accepted = Rc::new(RefCell::new(Summary::default()));
+    let proposal = Rc::new(RefCell::new(None::<Summary>));
+    {
+        let retry = retry.clone();
+        let send = send_button.clone();
+        let proposal = proposal.clone();
+        compact.connect_clicked(move |_| {
+            if !send.is_sensitive() {
+                return;
+            }
+            retry.set(
+                proposal
+                    .borrow()
+                    .clone()
+                    .map_or(ChatAction::Summarize, ChatAction::Review),
+            );
+            send.emit_clicked();
+        });
+    }
+    {
+        let retry = retry.clone();
+        let send_button = send_button.clone();
+        recovery.connect_button_clicked(move |_| {
+            if send_button.is_sensitive() {
+                retry.set(ChatAction::MessageOnly);
+                send_button.emit_clicked();
+            }
+        });
+    }
 
     {
         let selected_image = selected_image.clone();
@@ -152,7 +192,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                     };
                     match std::fs::read(&path) {
                         Ok(bytes) if !bytes.is_empty() => {
-                            *selected_image.borrow_mut() = Some(bytes);
+                            *selected_image.borrow_mut() = Some(bytes.into());
                             attachment_label.set_text(&format!("Attached: {}", path.display()));
                             clear_image_button.set_sensitive(true);
                         }
@@ -178,6 +218,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
+    let next_draft = Rc::new(RefCell::new(None::<gtk4::EntryBuffer>));
     {
         let history = history.clone();
         let memory = memory.clone();
@@ -195,32 +236,52 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
         let overlay = overlay.downgrade();
+        let recovery = recovery.clone();
+        let compact = compact.clone();
+        let accepted = accepted.clone();
+        let proposal = proposal.clone();
+        let next_draft = next_draft.clone();
         send_button_for_click.connect_clicked(move |_| {
-            let text = input_entry.text().trim().to_string();
-            if text.is_empty() {
+            let action = retry.take();
+            let text = input_entry.text().to_string();
+            if text.trim().is_empty() {
                 return;
             }
 
-            input_entry.set_text("");
+            let was_recovering = recovery.is_revealed();
+            let could_compact = compact.is_visible();
+            recovery.set_revealed(false);
+            compact.set_visible(false);
+            let submitted_draft = input_entry.buffer();
+            input_entry.set_buffer(&next_draft.borrow_mut().take().unwrap_or_default());
             send_button.set_sensitive(false);
             clear_button.set_sensitive(false);
             choose_image_button.set_sensitive(false);
             status_spinner.start();
             status_title.set_text("Starting guided chat turn");
-            status_detail.set_text("Sending history and memory through StreamRespondGuided...");
+            status_detail.set_text(if matches!(action, ChatAction::Summarize) {
+                "Summarizing earlier messages on this computer..."
+            } else if !matches!(action, ChatAction::Send) {
+                "Checking that this message leaves room for a reply..."
+            } else {
+                "Sending history and memory through StreamRespondGuided..."
+            });
 
-            let image = selected_image.borrow_mut().take();
-            clear_attachment(&attachment_label, &clear_image_button);
-            history.borrow_mut().push(ChatMessage {
+            let image = selected_image.borrow().clone();
+            clear_image_button.set_sensitive(false);
+            let message = ChatMessage {
                 role: "user".to_string(),
                 content: if image.is_some() {
                     format!("{text}\n[Attached image]")
                 } else {
                     text
                 },
-            });
+            };
+            history.borrow_mut().push(message);
             render_chat(&chat_box, &history.borrow(), None);
 
+            let summary = accepted.borrow().clone();
+            let worker_action = action.clone();
             let messages = history.borrow().clone();
             let memories = memory.borrow().clone();
             let existing_session = session.borrow().clone();
@@ -237,7 +298,19 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let status_title_for_rx = status_title.clone();
             let status_detail_for_rx = status_detail.clone();
             let overlay = overlay.clone();
+            let recovery = recovery.clone();
+            let compact = compact.clone();
+            let proposal = proposal.clone();
+            let accepted = accepted.clone();
+            let retry = retry.clone();
+            let input_entry = input_entry.clone();
+            let next_draft = next_draft.clone();
+            let selected_image = selected_image.clone();
+            let clear_image_button = clear_image_button.clone();
+            let attachment_label = attachment_label.clone();
             glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+                let mut restore_draft = false;
+                let mut open_review = None;
                 let (title, error) = loop {
                     match rx.try_recv() {
                         Ok(ChatEvent::SessionReady(session)) => {
@@ -254,6 +327,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             render_chat(&chat_box_for_rx, &history_for_rx.borrow(), Some(&answer));
                         }
                         Ok(ChatEvent::Response(response)) => {
+                            if let ChatAction::WithSummary(reviewed) = &action {
+                                *accepted.borrow_mut() = reviewed.clone();
+                            }
+                            proposal.borrow_mut().take();
                             let answer = response.answer.trim().to_string();
                             if !answer.is_empty() {
                                 history_for_rx.borrow_mut().push(ChatMessage {
@@ -275,7 +352,41 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
                         }
                         Ok(ChatEvent::Error(message)) => {
+                            restore_draft = true;
+                            recovery.set_revealed(was_recovering);
+                            compact.set_visible(could_compact);
                             break ("Chat failed", Some(message));
+                        }
+                        Ok(ChatEvent::SummaryReady(summary)) => {
+                            *proposal.borrow_mut() = Some(summary.clone());
+                            restore_draft = true;
+                            compact.set_label("Review Summary");
+                            compact.set_visible(true);
+                            recovery.set_revealed(true);
+                            open_review = Some(summary);
+                            break ("Summary ready to review", None);
+                        }
+                        Ok(ChatEvent::ContextFull(available)) => {
+                            restore_draft = true;
+                            let detail = match available {
+                                ChatRecovery::ShortenDraft => "Shorten your message or remove its attachment to leave room for a reply.",
+                                ChatRecovery::MessageOnly => "The conversation is too long. Send this message without the earlier messages or saved memory.",
+                                ChatRecovery::EditSummary => "The summary and recent messages are still too long. Shorten the summary or send just this message.",
+                                ChatRecovery::CanSummarize => "The conversation is too long. Summarize earlier messages or send just this message.",
+                            };
+                            if available != ChatRecovery::EditSummary {
+                                proposal.borrow_mut().take();
+                            }
+                            compact.set_label(if available == ChatRecovery::EditSummary { "Review Summary" } else { "Summarize Earlier Messages" });
+                            compact.set_visible(matches!(available, ChatRecovery::CanSummarize | ChatRecovery::EditSummary));
+                            recovery.set_title(detail);
+                            recovery.set_button_label(if available != ChatRecovery::ShortenDraft {
+                                Some("Send This Message Only")
+                            } else {
+                                None
+                            });
+                            recovery.set_revealed(true);
+                            break ("Context limit reached", None);
                         }
                         Ok(ChatEvent::Done) => {
                             render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
@@ -285,6 +396,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             return glib::ControlFlow::Continue;
                         }
                         Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            restore_draft = true;
                             break (
                                 "Chat interrupted",
                                 Some("The chat response channel closed unexpectedly.".into()),
@@ -292,6 +404,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
                         }
                     }
                 };
+                if restore_draft {
+                    *next_draft.borrow_mut() = Some(input_entry.buffer());
+                    input_entry.set_buffer(&submitted_draft);
+                    history_for_rx.borrow_mut().pop();
+                    render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
+                    clear_image_button.set_sensitive(selected_image.borrow().is_some());
+                    status_detail_for_rx.set_text("You can still edit your message.");
+                } else {
+                    selected_image.borrow_mut().take();
+                    clear_attachment(&attachment_label, &clear_image_button);
+                }
                 status_title_for_rx.set_text(title);
                 if let Some(error) = error {
                     status_detail_for_rx.set_text(&error);
@@ -305,12 +428,22 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 send_button_for_rx.set_sensitive(true);
                 clear_button_for_rx.set_sensitive(true);
                 choose_image_button_for_rx.set_sensitive(true);
+                if let Some(summary) = open_review {
+                    let retry = retry.clone();
+                    let send = send_button_for_rx.clone();
+                    let proposal = proposal.clone();
+                    review_summary(&compact, summary, move |reviewed| {
+                        *proposal.borrow_mut() = Some(reviewed.clone());
+                        retry.set(ChatAction::WithSummary(reviewed));
+                        send.emit_clicked();
+                    });
+                }
                 glib::ControlFlow::Break
             });
 
             let error_tx = tx.clone();
             std::thread::spawn(move || {
-                if let Err(e) = guided_chat_turn(existing_session, &memories, messages, image, tx) {
+                if let Err(e) = guided_chat_turn(existing_session, &memories, messages, image, worker_action, summary, tx) {
                     eprintln!("[aileron-demo] chat error: {e}");
                     let _ = error_tx.send(ChatEvent::Error(friendly_error(&e)));
                 }
@@ -339,6 +472,13 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let attachment_label = attachment_label.clone();
         let clear_image_button = clear_image_button.clone();
         clear_button.connect_clicked(move |_| {
+            if next_draft.borrow_mut().take().is_some() {
+                input_entry.set_text("");
+            }
+            recovery.set_revealed(false);
+            compact.set_visible(false);
+            proposal.borrow_mut().take();
+            *accepted.borrow_mut() = Summary::default();
             session.borrow_mut().take();
             history.borrow_mut().clear();
             memory.borrow_mut().clear();
@@ -356,6 +496,53 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .child(&vbox)
         .build()
         .upcast()
+}
+
+fn review_summary(parent: &Button, summary: Summary, submit: impl Fn(Summary) + 'static) {
+    let editor = gtk4::TextView::builder()
+        .wrap_mode(gtk4::WrapMode::WordChar)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(8)
+        .right_margin(8)
+        .build();
+    let buffer = editor.buffer();
+    buffer.set_text(&summary.text);
+    let scroller = ScrolledWindow::builder()
+        .child(&editor)
+        .min_content_height(140)
+        .build();
+    let dialog = libadwaita::AlertDialog::builder()
+        .heading("Review Conversation Summary")
+        .body("You can edit this summary. The model will use it for future replies. The original messages stay in your chat.")
+        .extra_child(&scroller).build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("send", "Send With Summary");
+    dialog.set_response_appearance("send", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_close_response("cancel");
+    buffer.connect_changed(glib::clone!(
+        #[weak]
+        dialog,
+        move |buffer| {
+            dialog.set_response_enabled(
+                "send",
+                !buffer
+                    .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                    .trim()
+                    .is_empty(),
+            );
+        }
+    ));
+    dialog.connect_response(Some("send"), move |_, _| {
+        submit(Summary {
+            text: buffer
+                .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                .trim()
+                .to_owned(),
+            ..summary
+        });
+    });
+    dialog.present(Some(parent));
 }
 
 fn clear_attachment(label: &Label, remove: &Button) {

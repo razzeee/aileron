@@ -13,6 +13,30 @@ struct TestPortal {
     calls: MessageStream,
 }
 
+#[test]
+fn recognizes_public_and_wrapped_context_errors() {
+    let exceeded = |name: &str, message: &str| {
+        PortalError {
+            code: 2,
+            error_name: Some(name.into()),
+            message: Some(message.into()),
+        }
+        .context_window_exceeded()
+    };
+    assert!(exceeded(
+        "org.freedesktop.portal.Error.ContextWindowExceeded",
+        "Too long"
+    ));
+    assert!(exceeded(
+        "org.freedesktop.DBus.Error.Failed",
+        "aileron.Inference.ContextWindowExceeded: input exceeds context"
+    ));
+    assert!(!exceeded(
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "Model permission denied"
+    ));
+}
+
 impl TestPortal {
     async fn new() -> Result<Self> {
         let mut bus = Command::new("dbus-daemon")
@@ -264,6 +288,62 @@ async fn abandoning_a_call_closes_the_request_without_waiting_for_a_response() -
         tokio::try_join!(app, service)?;
         assert_eq!(answer, "next answer");
         anyhow::Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn guided_measurement_reserves_space_for_the_reply() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut portal = TestPortal::new().await?;
+        let session = portal.session().await?;
+        let fields = vec![("answer".into(), "string".into(), String::new(), true)];
+        let media = [File::open("/dev/null")?];
+        let input = GuidedInput {
+            prompt: "latest message",
+            fields: &fields,
+            media: &media,
+            ..Default::default()
+        };
+        for (tokens, fits) in [(512_i64, true), (513, false)] {
+            let options = Options::from([("maximum_response_tokens".into(), 512_i64.into())]);
+            let app = session.guided_request_fits(&input, options);
+            let service = async {
+                let call = portal
+                    .call(ModelPortal::Language.interface(), "MeasureRequest")
+                    .await?;
+                let (handle, prompt, files, guided, measured_fields, tools, options): (
+                    OwnedObjectPath,
+                    String,
+                    Vec<OwnedFd>,
+                    bool,
+                    Vec<Field>,
+                    Vec<(String, String, String)>,
+                    Options,
+                ) = call.body().deserialize()?;
+                assert_eq!(handle, session.handle.path);
+                assert_eq!(prompt, input.prompt);
+                assert_eq!(files.len(), 1);
+                assert!(guided && tools.is_empty());
+                assert_eq!(measured_fields, fields);
+                assert_eq!(i64::try_from(&options["maximum_response_tokens"])?, 512);
+                let path = portal.path("request", &options, "handle_token")?;
+                portal.service.reply(&call.header(), &path).await?;
+                portal
+                    .response(
+                        &path,
+                        0,
+                        Options::from([
+                            ("input_tokens".into(), tokens.into()),
+                            ("context_window_tokens".into(), 1024_i64.into()),
+                            ("requested_output_tokens".into(), 512_i64.into()),
+                        ]),
+                    )
+                    .await
+            };
+            assert_eq!(tokio::try_join!(app, service)?.0, fits);
+        }
+        Ok(())
     })
     .await?
 }
