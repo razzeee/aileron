@@ -1881,6 +1881,18 @@ fn runtime_config_json(
         }),
     ];
 
+    if rootfs
+        .join("usr/local/bin/aileron-runtime-llm-llama-server")
+        .is_file()
+    {
+        mounts.push(serde_json::json!({
+            "destination": "/tmp/aileron-slot-cache",
+            "type": "tmpfs",
+            "source": "tmpfs",
+            "options": ["rw", "nosuid", "noexec", "nodev", "size=64m", "mode=0700"]
+        }));
+    }
+
     if variant == Variant::Cuda {
         add_cuda_mounts(&mut mounts, &mut env_options);
         add_readonly_mount(&mut mounts, "/sys");
@@ -3600,6 +3612,36 @@ mod tests {
                 && array_contains(&mount["options"], "ro")
         }));
         assert!(namespaces(&config).contains(&"network"));
+    }
+
+    #[test]
+    fn only_llama_server_images_get_a_bounded_slot_cache() {
+        let rootfs = tempfile::tempdir().unwrap();
+        let config = || {
+            runtime_config_json(
+                Variant::Cpu,
+                "local:cpu",
+                rootfs.path(),
+                Path::new("/models/foo"),
+                &HashMap::new(),
+                "8g",
+            )
+            .unwrap()
+        };
+        assert!(
+            !mounts(&config())
+                .iter()
+                .any(|m| m["destination"] == "/tmp/aileron-slot-cache")
+        );
+        let bin = rootfs.path().join("usr/local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("aileron-runtime-llm-llama-server"), []).unwrap();
+        assert!(mounts(&config()).iter().any(|m| {
+            m["destination"] == "/tmp/aileron-slot-cache"
+                && m["type"] == "tmpfs"
+                && array_contains(&m["options"], "size=64m")
+                && array_contains(&m["options"], "mode=0700")
+        }));
     }
 
     #[test]
@@ -5505,14 +5547,9 @@ while True:
         assert!(snapshots[1].1);
         assert_eq!(snapshots[0].0, snapshots[1].0);
 
-        for (session, expect_reuse) in [
-            ("one", false),
-            ("one", true),
-            ("two", false),
-            ("one", false),
-        ] {
+        let mut reuses_prefix = |session: Option<&str>| {
             let mut request = ContainerRequest::new(Uuid::new_v4().to_string(), "generate");
-            request.prompt_cache_session = Some(session.into());
+            request.prompt_cache_session = session.map(String::from);
             request.prompt = Some("Answer briefly: what color is the sky?".into());
             request.max_tokens = Some(1);
             let mut cached_tokens = None;
@@ -5525,11 +5562,58 @@ while True:
                     Ok(())
                 })
                 .unwrap();
-            assert_eq!(
-                cached_tokens.expect("server cache telemetry") > 0,
-                expect_reuse
-            );
+            cached_tokens.expect("server cache telemetry") > 0
+        };
+        for (session, expect_reuse) in [
+            (Some("one"), false),
+            (Some("one"), true),
+            (Some("two"), false),
+            (Some("one"), true),
+            (Some("three"), false),
+            (Some("two"), false),
+            (None, false),
+            (Some("three"), false),
+        ] {
+            assert_eq!(reuses_prefix(session), expect_reuse, "{session:?}");
         }
+
+        fn only_entry(directory: &Path) -> PathBuf {
+            let mut entries = fs::read_dir(directory).unwrap();
+            let path = entries.next().expect("expected one entry").unwrap().path();
+            assert!(entries.next().is_none(), "extra entry in {directory:?}");
+            path
+        }
+        let cache_mount = PathBuf::from(format!("/proc/{server_pid}/root/tmp/aileron-slot-cache"));
+        let snapshots = only_entry(&cache_mount);
+        for remove in [false, true] {
+            assert!(!reuses_prefix(None));
+            assert!(!reuses_prefix(Some("one")));
+            assert!(!reuses_prefix(Some("two")));
+            let snapshot = only_entry(&snapshots);
+            if remove {
+                fs::remove_file(snapshot).unwrap();
+            } else {
+                let mut bytes = fs::read(&snapshot).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fs::write(snapshot, bytes).unwrap();
+            }
+            assert!(!reuses_prefix(Some("one")));
+            assert!(reuses_prefix(Some("one")));
+        }
+        assert!(!reuses_prefix(None));
+        let filler = tempfile::tempfile_in(cache_mount).unwrap();
+        rustix::fs::fallocate(
+            &filler,
+            rustix::fs::FallocateFlags::empty(),
+            0,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(!reuses_prefix(Some("one")));
+        assert!(!reuses_prefix(Some("two")));
+        drop(filler);
+        assert!(!reuses_prefix(Some("one")));
+        assert!(reuses_prefix(Some("one")));
 
         let oversized = "word ".repeat(5000);
         let error = container

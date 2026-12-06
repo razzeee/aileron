@@ -6,6 +6,7 @@ mod process;
 mod reasoning;
 mod request;
 mod response;
+mod session_cache;
 mod stream;
 mod tools;
 mod transport;
@@ -85,7 +86,7 @@ pub fn run() -> Result<()> {
     provenance["image_prompts"] = supports_images.into();
     eprintln!("[aileron-runtime-metadata] {provenance}");
     eprintln!("[llama-server-adapter] ready");
-    let mut last_session = None;
+    let mut cache = session_cache::SessionCache::default();
     let socket = aileron_runtime_wire::endpoint()?;
     while let Some(mut req) = crate::next_request(socket)? {
         if req.request_type == "capabilities" {
@@ -99,7 +100,7 @@ pub fn run() -> Result<()> {
             continue;
         }
         if req.request_type == "classify" || req.request_type == "embed" {
-            last_session = None;
+            cache = session_cache::SessionCache::default();
             let result = if req.request_type == "classify" {
                 classification::classify(&server.transport, &req)
             } else {
@@ -183,8 +184,6 @@ pub fn run() -> Result<()> {
                         .all(|message| !message["content"].is_array())
                 })
         });
-        body["cache_prompt"] = json!(session.is_some() && session == last_session);
-        last_session = None;
         req.input = None;
         req.image = None;
         req.tool_context = None;
@@ -192,6 +191,11 @@ pub fn run() -> Result<()> {
         req.system = None;
         let mut write_failed = false;
         let result = server.ensure_running().and_then(|_| {
+            body["cache_prompt"] = json!(cache.prepare(
+                session.as_deref(),
+                server.snapshot_directory.as_ref(),
+                &server.transport,
+            ));
             tools::generate(&server.transport, &req, &body, |value| {
                 let result = send(value);
                 if result.is_err() {
@@ -221,7 +225,7 @@ pub fn run() -> Result<()> {
             )?;
             return Err(error);
         }
-        last_session = session;
+        cache.live = session;
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = []
 phonon = ["dep:ptts"]
-llama-server = ["dep:reqwest", "dep:tempfile", "dep:nix", "dep:signal-hook", "dep:uuid"]
+llama-server = ["dep:reqwest", "dep:tempfile", "dep:nix", "dep:sha2", "dep:signal-hook", "dep:uuid"]
 whisper = ["dep:whisper-rs"]
 whisper-cuda = ["whisper", "whisper-rs/cuda"]
 whisper-rocm = ["whisper", "whisper-rs/hipblas"]
@@ -18,11 +18,12 @@ aileron-runtime-wire = { path = "../aileron-runtime-wire" }
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true, optional = true }
 base64 = { workspace = true }
 ptts = { version = "0.8", features = ["hf"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"], optional = true }
 tempfile = { version = "3", optional = true }
-nix = { version = "0.32", features = ["signal"], optional = true }
+nix = { version = "0.32", features = ["fs", "signal"], optional = true }
 signal-hook = { version = "0.4", optional = true }
 uuid = { workspace = true, optional = true }
 whisper-rs = { version = "0.16.0", optional = true }
