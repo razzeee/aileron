@@ -21,19 +21,6 @@ and listens on `$XDG_RUNTIME_DIR/aileron.socket`. If you only need the
 daemon, build it with `cargo build -p aileron-daemon --release`.
 For a persistent installation, see the [user service and install paths](distro-packaging.md#installed-files).
 
-Run `./target/release/aileronctl doctor` in the same login as the app. In the
-manager, open **Overview** and select **Copy Diagnostics** for the same report.
-The report identifies the active portal, its selected Access backend and the
-local OCI tools. It includes the daemon's installed image count and the tasks
-with a profile and runtime available to the manager. The checks do not open a
-permission dialog or test whether it offers choices. They do not download a
-model, start a session or send the report anywhere. The report omits paths,
-model and app IDs, and raw service errors.
-
-`aileronctl doctor` exits with status 1 if a check fails. An optional task
-without a profile does not count as a failure. Missing OCI tools on the
-client's `PATH` do not by themselves fail the check. The daemon uses its own `PATH`.
-
 ## Enable the experimental portal
 
 In a second terminal in the same login, build the patched portal with Meson
@@ -52,6 +39,22 @@ XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL
 Keep the patched portal running while testing. If the system portal reclaims
 `org.freedesktop.portal.Desktop`, restart the patched portal. After testing,
 stop the patched portal and run `systemctl --user start xdg-desktop-portal.service`.
+
+## Check the setup
+
+In another terminal in the same login, run `./target/release/aileronctl doctor`
+from the repository root. In the manager, open **Overview** and select
+**Copy Diagnostics** for the same report.
+The report identifies the active portal, its selected Access backend and the
+local OCI tools. It includes the daemon's installed image count and the tasks
+with a profile and runtime available to the manager. The checks do not open a
+permission dialog or test whether it offers choices. They do not download a
+model, start a session or send the report anywhere. The report omits paths,
+model and app IDs, and raw service errors.
+
+`aileronctl doctor` exits with status 1 if a check fails. An optional task
+without a profile does not count as a failure. Missing OCI tools on the
+client's `PATH` do not by themselves fail the check. The daemon uses its own `PATH`.
 
 ## Open the manager
 

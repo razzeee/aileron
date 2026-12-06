@@ -1,10 +1,9 @@
 # Connect an inference engine
 
-A runtime adapter is the program inside a model's container that answers
-requests from the Aileron daemon. The engine runs the model. The adapter
-turns a daemon request into an operation the engine understands and sends
-the result back. You write an adapter when adding support for a new engine.
-Apps use the [desktop portal](app-developer-guide.md) instead.
+To add support for an inference engine, write a runtime adapter. It runs inside
+the model's container, translates requests from the Aileron daemon into engine
+calls and sends results back to the daemon. If you're adding model support to
+an app, use the [desktop portal](app-developer-guide.md).
 
 ## Who handles a recording?
 

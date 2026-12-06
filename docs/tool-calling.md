@@ -1,8 +1,9 @@
 # Tool calls and approval
 
-The model can ask your app to run a tool. Your app decides whether to run it.
-The portal checks the app's permission to use the model. That permission does
-not authorize a calendar lookup, file change or other tool action.
+A tool call is a request from the model. Your app checks the arguments,
+decides whether to run the tool and returns the outcome. Permission to use
+the model through the portal does not grant permission to read a calendar
+or change a file.
 
 ## Who reads the calendar?
 

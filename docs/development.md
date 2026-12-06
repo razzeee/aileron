@@ -26,8 +26,10 @@ PREFIX="$HOME/.local" sh crates/aileron-demo/install.sh target/release/aileron-d
 ```
 
 With `~/.local/bin` on the desktop session's `PATH`, open **Aileron Demo**
-from the application menu. You can also use `cargo run -p aileron-demo`
-with the desktop entry installed so the host portal can identify the app.
+from the application menu. To launch it from a terminal, run
+`cargo run -p aileron-demo`. Keep the desktop entry installed so the host
+portal can identify the app.
+
 Open **Text**, enter an article, and select **Summarize**. The first time,
 the portal asks whether the demo can generate text. You can change your
 answer in the manager's **App Permissions**.
