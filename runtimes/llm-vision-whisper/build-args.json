@@ -23,7 +23,7 @@
   ],
   "vulkan": [
     "BUILDER_IMAGE=fedora:latest@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c",
-    "FINAL_IMAGE=quay.io/fedora/fedora-minimal:45@sha256:350db589a5b60b1851bffe3a4c9ef6b2dd95aebbad3c2315737e9ad8dfbbc423",
+    "FINAL_IMAGE=quay.io/fedora/fedora-minimal:45@sha256:7f343edea94a5265ca04e0a6ac6f603729a0341121345cee7346f5f2b87dfc66",
     "APT_PACKAGES=vulkan-loader-devel glslc glslang spirv-headers-devel",
     "RUNTIME_APT_PACKAGES=libgomp libstdc++ libgcc ca-certificates vulkan-loader mesa-vulkan-drivers",
     "CMAKE_ARGS=-DGGML_VULKAN=on",
