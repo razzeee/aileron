@@ -32,6 +32,18 @@ impl std::fmt::Display for PortalError {
 
 impl std::error::Error for PortalError {}
 
+impl PortalError {
+    pub fn context_window_exceeded(&self) -> bool {
+        matches!(
+            self.error_name.as_deref(),
+            Some("org.freedesktop.portal.Error.ContextWindowExceeded" | "ContextWindowExceeded")
+        ) || self
+            .message
+            .as_deref()
+            .is_some_and(|message| message.starts_with("aileron.Inference.ContextWindowExceeded:"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Type)]
 pub struct ToolDefinition {
     pub name: String,

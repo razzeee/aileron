@@ -162,6 +162,15 @@ pub enum GuidedOutput {
     ToolCalls(Vec<ToolCall>),
 }
 
+impl GuidedInput<'_> {
+    fn media_fds(&self) -> Result<Vec<Fd<'static>>> {
+        self.media
+            .iter()
+            .map(|file| Ok(Fd::from(file).try_to_owned()?))
+            .collect()
+    }
+}
+
 pub struct ReasoningCapabilities {
     pub thinking_modes: Vec<String>,
     pub reasoning_efforts: Vec<String>,
@@ -311,17 +320,55 @@ impl Session {
         Ok((id == *request && session == self.handle.path).then_some((value, done)))
     }
 
+    /// Check whether an initial guided prompt leaves room for the requested reply.
+    pub async fn guided_request_fits(
+        &self,
+        input: &GuidedInput<'_>,
+        options: Options,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            input.tool_results.is_none(),
+            "cannot measure a tool continuation"
+        );
+        let files = input.media_fds()?;
+        let mut result = self
+            .request("MeasureRequest", options, |o| {
+                (
+                    self.handle.path.clone(),
+                    input.prompt.to_owned(),
+                    files,
+                    true,
+                    input.fields.to_vec(),
+                    input.tools.to_vec(),
+                    o,
+                )
+            })
+            .await?
+            .response()
+            .await?;
+        let mut count = |key| -> Result<i64> {
+            Ok(result
+                .remove(key)
+                .with_context(|| format!("missing {key}"))?
+                .try_into()?)
+        };
+        let input = count("input_tokens")?;
+        let output = count("requested_output_tokens")?;
+        let window = count("context_window_tokens")?;
+        anyhow::ensure!(
+            input >= 0 && output > 0 && window > 0,
+            "invalid token counts"
+        );
+        Ok(input <= window - output)
+    }
+
     pub async fn guided(
         &self,
         input: GuidedInput<'_>,
         options: Options,
         mut snapshot: impl FnMut(&str) -> Result<()>,
     ) -> Result<GuidedOutput> {
-        let files = input
-            .media
-            .iter()
-            .map(|file| Fd::from(file).try_to_owned())
-            .collect::<Result<Vec<_>, _>>()?;
+        let files = input.media_fds()?;
         let path = self.handle.path.clone();
         let request = if let Some(results) = input.tool_results {
             self.request("StreamSubmitToolResultsGuided", options, |o| {
