@@ -37,7 +37,7 @@ jobs:
           install -s target/xdp/desktop-portal/xdg-desktop-portal dist/
           dist/xdg-desktop-portal --version
           cp target/preview/rpmbuild/RPMS/x86_64/*.rpm dist/
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: fedora-45-x86_64
           overwrite: true
@@ -66,7 +66,7 @@ jobs:
             repo aileron-demo.flatpak "$id"
           flatpak install --user --noninteractive ./aileron-demo.flatpak
           flatpak run --command=sh "$id" -c 'test -x /app/bin/aileron-demo'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sandboxed-demo-x86_64
           overwrite: true
