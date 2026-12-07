@@ -4,6 +4,8 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+pub mod gguf;
+pub mod llama_options;
 #[cfg(feature = "llama-server")]
 pub mod llama_server;
 

@@ -410,9 +410,19 @@ impl VarlinkInterface for ModelsHandler {
                 } else {
                     crate::llmfit_metadata::find(&profile.llmfit_model_id)
                 };
-                let runtime =
-                    catalog_runtime_metadata(&profile.runtime_id, metadata, &llmfit_system);
                 let runtime_variant = select_variant(&profile);
+                let cpu_speech = runtime_variant == Some(crate::hardware::Variant::Cpu)
+                    && !profile.use_cases.is_empty()
+                    && profile
+                        .use_cases
+                        .iter()
+                        .all(|task| task.starts_with("speech."));
+                let runtime = catalog_runtime_metadata(
+                    &profile.runtime_id,
+                    metadata,
+                    &llmfit_system,
+                    cpu_speech,
+                );
                 let download = profile.gguf.as_ref().filter(|_| {
                     crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
                 });
@@ -471,16 +481,22 @@ impl VarlinkInterface for ModelsHandler {
                     .filter(|gb| *gb > 0.0)
                     .unwrap_or(min_ram_gb);
                 let has_fit_metadata = metadata.is_some() || min_ram_gb > 0.0;
+                let speech_memory_fit = cpu_speech
+                    || profile
+                        .use_cases
+                        .iter()
+                        .any(|task| task == "speech.synthesize");
+                let memory_gb = if speech_memory_fit {
+                    Some(llmfit_system.available_ram_gb)
+                } else {
+                    memory_gb
+                };
                 let has_enough_memory = memory_gb
                     .map(|gb| min_ram_gb <= 0.0 || gb >= min_ram_gb)
                     .unwrap_or(min_ram_gb <= 0.0);
                 let has_recommended_memory = memory_gb
                     .map(|gb| recommended_ram_gb <= 0.0 || gb >= recommended_ram_gb)
                     .unwrap_or(recommended_ram_gb <= 0.0);
-                let is_tts = profile
-                    .use_cases
-                    .iter()
-                    .any(|use_case| use_case == "speech.synthesize");
                 let fit_level = if loaded.is_some()
                     && fit_analysis
                         .as_ref()
@@ -491,7 +507,7 @@ impl VarlinkInterface for ModelsHandler {
                     "unknown"
                 } else {
                     catalog_fit_level_for_profile(
-                        is_tts,
+                        speech_memory_fit,
                         fit_analysis.as_ref(),
                         has_enough_memory,
                         has_recommended_memory,
@@ -501,11 +517,16 @@ impl VarlinkInterface for ModelsHandler {
                 };
                 let recommended = fit_level == "recommended";
                 let installing = installing_profiles.contains(&profile.profile_id);
-                let use_case_fit_scores = fit_metadata
-                    .map(|model| {
-                        use_case_fit_scores(model, &profile.use_cases, |m| {
-                            adjust(llmfit_core::ModelFit::analyze(m, &llmfit_system))
-                        })
+                let use_case_fit_scores = fit_analysis
+                    .as_ref()
+                    .map(|fit| {
+                        use_case_fit_scores(
+                            fit,
+                            &profile.use_cases,
+                            artifact
+                                .as_ref()
+                                .is_some_and(|(_, _, speed)| speed.is_none()),
+                        )
                     })
                     .unwrap_or_default();
                 let fit_score = use_case_fit_scores
@@ -537,14 +558,12 @@ impl VarlinkInterface for ModelsHandler {
                     "GPU memory is unknown for the selected runtime.".to_string()
                 } else if missing_runtime {
                     "No compatible runtime image is available for this profile.".to_string()
-                } else if is_tts {
+                } else if speech_memory_fit {
                     manifest_recommendation_reason()
                 } else {
                     fit_analysis
                         .as_ref()
-                        .map_or_else(manifest_recommendation_reason, |fit| {
-                            llmfit_recommendation_reason(fit, false)
-                        })
+                        .map_or_else(manifest_recommendation_reason, llmfit_recommendation_reason)
                 };
                 CatalogProfileInfo {
                     profile_id: profile.profile_id,
@@ -581,13 +600,13 @@ impl VarlinkInterface for ModelsHandler {
                     } else {
                         runtime.run_mode
                     },
-                    inference_runtime: (!is_tts)
+                    inference_runtime: (!speech_memory_fit)
                         .then(|| fit_analysis.as_ref().map(llmfit_inference_runtime_id))
                         .flatten(),
                     memory_required_gb: fit_analysis
                         .as_ref()
                         .map(|fit| finite_or_zero(fit.memory_required_gb)),
-                    memory_available_gb: if is_tts {
+                    memory_available_gb: if speech_memory_fit {
                         memory_gb
                     } else {
                         fit_analysis
@@ -597,7 +616,7 @@ impl VarlinkInterface for ModelsHandler {
                     utilization_pct: fit_analysis
                         .as_ref()
                         .map(|fit| finite_or_zero(fit.utilization_pct)),
-                    estimated_tps: (!is_tts)
+                    estimated_tps: (!speech_memory_fit)
                         .then(|| {
                             fit_analysis
                                 .as_ref()
@@ -616,10 +635,10 @@ impl VarlinkInterface for ModelsHandler {
                     } else {
                         fit_analysis
                             .as_ref()
-                            .filter(|_| !is_tts)
+                            .filter(|_| !speech_memory_fit)
                             .map(|fit| i64::from(fit.usable_context))
                     },
-                    fit_notes: (!is_tts)
+                    fit_notes: (!speech_memory_fit)
                         .then(|| fit_analysis.as_ref().map(|fit| fit.notes.clone()))
                         .flatten(),
                     score_components: fit_analysis.as_ref().map(llmfit_score_components),
@@ -902,14 +921,14 @@ fn catalog_fit_level_from_llmfit(fit: &llmfit_core::ModelFit) -> &'static str {
 }
 
 fn catalog_fit_level_for_profile(
-    is_tts: bool,
+    speech_memory_fit: bool,
     fit_analysis: Option<&llmfit_core::ModelFit>,
     has_enough_memory: bool,
     has_recommended_memory: bool,
     has_fit_metadata: bool,
     has_llmfit_metadata: bool,
 ) -> &'static str {
-    if is_tts {
+    if speech_memory_fit {
         return fit_level(
             has_enough_memory,
             has_recommended_memory,
@@ -953,6 +972,7 @@ fn catalog_runtime_metadata(
     runtime_id: &str,
     model: Option<&llmfit_core::LlmModel>,
     system: &llmfit_core::SystemSpecs,
+    cpu_speech: bool,
 ) -> CatalogRuntimeMetadata {
     // llmfit describes the F16 Transformers checkpoint. The Phonon worker
     // runs the English Q8 GGUF on the CPU.
@@ -960,6 +980,15 @@ fn catalog_runtime_metadata(
         return CatalogRuntimeMetadata {
             quantization: Some("Q8_0".into()),
             languages: Some(vec!["en".into()]),
+            min_vram_gb: Some(0.0),
+            run_mode: Some("cpu_only".into()),
+            fit: None,
+        };
+    }
+    if cpu_speech || runtime_id == crate::llmfit_metadata::VITS_RUNTIME_ID {
+        return CatalogRuntimeMetadata {
+            quantization: model.map(|m| m.quantization.clone()),
+            languages: model.map(|m| m.languages.clone()),
             min_vram_gb: Some(0.0),
             run_mode: Some("cpu_only".into()),
             fit: None,
@@ -1011,7 +1040,7 @@ fn finite_or_zero(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
-fn llmfit_recommendation_reason(fit: &llmfit_core::ModelFit, is_tts: bool) -> String {
+fn llmfit_recommendation_reason(fit: &llmfit_core::ModelFit) -> String {
     let mut reason = format!(
         "llmfit estimates {} fit via {} on {}: {:.1} GiB required of {:.1} GiB available",
         fit.fit_text(),
@@ -1020,14 +1049,14 @@ fn llmfit_recommendation_reason(fit: &llmfit_core::ModelFit, is_tts: bool) -> St
         finite_or_zero(fit.memory_required_gb),
         finite_or_zero(fit.memory_available_gb)
     );
-    if !is_tts && !fit.best_quant.trim().is_empty() {
+    if !fit.best_quant.trim().is_empty() {
         reason.push_str(&format!(" at {}", fit.best_quant));
     }
     let estimated_tps = finite_or_zero(fit.estimated_tps);
-    if !is_tts && estimated_tps > 0.0 {
+    if estimated_tps > 0.0 {
         reason.push_str(&format!(", about {:.1} tok/s", estimated_tps));
     }
-    if !is_tts && fit.usable_context > 0 {
+    if fit.usable_context > 0 {
         reason.push_str(&format!(
             ", estimated at {} usable context tokens",
             fit.usable_context
@@ -1160,20 +1189,15 @@ fn recommendation_reason(fit: CatalogFit<'_>) -> String {
 }
 
 fn use_case_fit_scores(
-    model: &llmfit_core::LlmModel,
+    fit: &llmfit_core::ModelFit,
     use_cases: &[String],
-    analyze: impl Fn(&llmfit_core::LlmModel) -> llmfit_core::ModelFit,
+    unknown_speed: bool,
 ) -> Vec<UseCaseFitScore> {
-    let mut category_scores = HashMap::new();
     use_cases
         .iter()
         .filter_map(|use_case| {
             fit_category(use_case).map(|category| {
-                let score = *category_scores.entry(category).or_insert_with(|| {
-                    let mut model = model.clone();
-                    model.use_case = category.to_string();
-                    analyze(&model).score
-                });
+                let score = crate::llmfit_metadata::task_score(fit, category, unknown_speed);
                 UseCaseFitScore {
                     use_case: use_case.clone(),
                     score,
@@ -1183,14 +1207,15 @@ fn use_case_fit_scores(
         .collect()
 }
 
-fn fit_category(use_case: &str) -> Option<&'static str> {
+fn fit_category(use_case: &str) -> Option<llmfit_core::UseCase> {
+    use llmfit_core::UseCase;
     match use_case {
-        "language.summarize" | "language.translate" | "language.rephrase" => Some("Text"),
-        "language.analyze" => Some("Reasoning"),
-        "language.classify" | "language.extract" => Some("General"),
-        "language.embed" => Some("Embeddings"),
+        "language.summarize" | "language.translate" | "language.rephrase" | "language.classify"
+        | "language.extract" => Some(UseCase::General),
+        "language.analyze" => Some(UseCase::Reasoning),
+        "language.embed" => Some(UseCase::Embedding),
         "vision.describe" | "vision.detect" | "vision.segment" | "vision.depth" | "vision.ocr" => {
-            Some("Multimodal")
+            Some(UseCase::Multimodal)
         }
         _ => None,
     }
@@ -2009,6 +2034,10 @@ fn filename_from_url(url: &str) -> anyhow::Result<String> {
     {
         anyhow::bail!("invalid artifact filename");
     }
+    let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+    if aileron_runtime::gguf::ShardName::requires_siblings(&decoded) {
+        anyhow::bail!("This URL points to one shard of a split GGUF. Use a standalone GGUF file.");
+    }
     Ok(filename.to_string())
 }
 
@@ -2312,27 +2341,42 @@ fn hf_artifacts_from_model_info(
     quantization: &str,
     info: &HfModelInfo,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
-    let model_file = select_hf_model_file(quantization, &info.siblings)?;
-    let model_lfs = model_file
-        .lfs
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("selected model file has no LFS checksum"))?;
-    let mut artifacts = vec![ManifestArtifact {
-        role: "model".to_string(),
-        url: hf_resolve_url(repo, &model_file.rfilename),
-        filename: "model.gguf".to_string(),
-        sha256: model_lfs.sha256.clone(),
-        size_bytes: model_lfs.size,
-    }];
+    let files = select_hf_model_files(quantization, &info.siblings)?;
+    let revision = if info.sha.is_empty() {
+        "main"
+    } else {
+        &info.sha
+    };
+    let count = files.len();
+    let mut artifacts = Vec::new();
+    for (index, file) in files.into_iter().enumerate() {
+        let part = index + 1;
+        let lfs = file.lfs.as_ref().context("missing model LFS checksum")?;
+        artifacts.push(ManifestArtifact {
+            role: if index == 0 {
+                "model".into()
+            } else {
+                format!("model_shard_{part:05}")
+            },
+            url: hf_resolve_url_at_revision(repo, revision, &file.rfilename),
+            filename: if count == 1 {
+                "model.gguf".into()
+            } else {
+                format!("model-{part:05}-of-{count:05}.gguf")
+            },
+            sha256: lfs.sha256.clone(),
+            size_bytes: lfs.size,
+        });
+    }
 
-    if let Some(mmproj_file) = select_hf_mmproj_file(&info.siblings) {
+    if let Some(mmproj_file) = select_hf_mmproj_file(&info.siblings)? {
         let mmproj_lfs = mmproj_file
             .lfs
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("selected mmproj file has no LFS checksum"))?;
         artifacts.push(ManifestArtifact {
             role: "mmproj".to_string(),
-            url: hf_resolve_url(repo, &mmproj_file.rfilename),
+            url: hf_resolve_url_at_revision(repo, revision, &mmproj_file.rfilename),
             filename: "mmproj.gguf".to_string(),
             sha256: mmproj_lfs.sha256.clone(),
             size_bytes: mmproj_lfs.size,
@@ -2342,15 +2386,15 @@ fn hf_artifacts_from_model_info(
     Ok(artifacts)
 }
 
-fn select_hf_model_file<'a>(
+fn select_hf_model_files<'a>(
     quantization: &str,
     siblings: &'a [HfSibling],
-) -> anyhow::Result<&'a HfSibling> {
+) -> anyhow::Result<Vec<&'a HfSibling>> {
     let quant_key = hf_match_key(quantization);
     if quant_key.is_empty() {
         anyhow::bail!("model quantization is empty");
     }
-    let mut candidates = siblings
+    let candidates: Vec<_> = siblings
         .iter()
         .filter(|sibling| is_model_gguf_candidate(sibling))
         .filter(
@@ -2360,14 +2404,37 @@ fn select_hf_model_file<'a>(
             },
         )
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|sibling| hf_file_score(&sibling.rfilename));
-    candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow::anyhow!("no GGUF file matches quantization {quantization}"))
+    if let Some(single) = candidates
+        .iter()
+        .filter(|s| !aileron_runtime::gguf::ShardName::requires_siblings(&s.rfilename))
+        .min_by_key(|s| hf_file_score(&s.rfilename))
+    {
+        return Ok(vec![*single]);
+    }
+    let by_name: HashMap<_, _> = candidates
+        .iter()
+        .map(|s| (s.rfilename.as_str(), *s))
+        .collect();
+    let mut starts: Vec<_> = candidates
+        .iter()
+        .filter_map(|s| aileron_runtime::gguf::ShardName::parse(&s.rfilename))
+        .filter(|shard| shard.part == 1 && (1..=by_name.len()).contains(&shard.total))
+        .collect();
+    starts.sort_by_key(|shard| hf_file_score(shard.prefix));
+    for shard in starts {
+        let files: Option<Vec<_>> = (1..=shard.total)
+            .map(|part| by_name.get(shard.filename(part).as_str()).copied())
+            .collect();
+        if let Some(files) = files {
+            return Ok(files);
+        }
+    }
+    anyhow::bail!(
+        "no GGUF file matches quantization {quantization} as a single file or complete shard set"
+    )
 }
 
-fn select_hf_mmproj_file(siblings: &[HfSibling]) -> Option<&HfSibling> {
+fn select_hf_mmproj_file(siblings: &[HfSibling]) -> anyhow::Result<Option<&HfSibling>> {
     let mut candidates = siblings
         .iter()
         .filter(|sibling| sibling.lfs.is_some())
@@ -2377,7 +2444,14 @@ fn select_hf_mmproj_file(siblings: &[HfSibling]) -> Option<&HfSibling> {
         })
         .collect::<Vec<_>>();
     candidates.sort_by_key(|sibling| hf_file_score(&sibling.rfilename));
-    candidates.into_iter().next()
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    candidates
+        .into_iter()
+        .find(|s| !aileron_runtime::gguf::ShardName::requires_siblings(&s.rfilename))
+        .map(Some)
+        .context("no complete single-file GGUF projector with an LFS checksum")
 }
 
 fn is_model_gguf_candidate(sibling: &HfSibling) -> bool {
@@ -2385,10 +2459,7 @@ fn is_model_gguf_candidate(sibling: &HfSibling) -> bool {
         return false;
     }
     let filename = sibling.rfilename.to_ascii_lowercase();
-    filename.ends_with(".gguf")
-        && !filename.contains("mmproj")
-        && !filename.contains("-of-")
-        && !filename.contains("/.")
+    filename.ends_with(".gguf") && !filename.contains("mmproj") && !filename.contains("/.")
 }
 
 fn hf_file_score(filename: &str) -> (usize, usize, String) {
@@ -2402,10 +2473,6 @@ fn hf_match_key(value: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect()
-}
-
-fn hf_resolve_url(repo: &str, filename: &str) -> String {
-    hf_resolve_url_at_revision(repo, "main", filename)
 }
 
 fn hf_resolve_url_at_revision(repo: &str, revision: &str, filename: &str) -> String {
@@ -4857,6 +4924,7 @@ mod tests {
             manifests::PHONON_RUNTIME_ID,
             Some(model),
             &cpu_only_system_specs(),
+            true,
         );
         assert_eq!(runtime.quantization.as_deref(), Some("Q8_0"));
         assert_eq!(runtime.languages.unwrap(), ["en"]);
@@ -4889,11 +4957,11 @@ mod tests {
         assert!(fit.usable_context > 0 && fit.usable_context < model.context_length);
         let mut runtime_options = manifest.runtime_options;
         crate::llmfit_metadata::apply_llama_runtime_options(
-            &model.name,
+            model,
             &mut runtime_options,
             &system,
             variant,
-            download.bytes,
+            &download,
         );
         assert_eq!(runtime_options["N_CTX"], fit.usable_context.to_string());
         let mut catalog = llmfit_core::ModelFit::analyze(model, &system);
@@ -4976,12 +5044,59 @@ mod tests {
             .find(|model| crate::llmfit_metadata::is_supported_vits_tts(model))
             .expect("supported VITS metadata exists");
         let fit = llmfit_core::ModelFit::analyze(model, &cpu_only_system_specs());
+        let runtime = catalog_runtime_metadata(
+            crate::llmfit_metadata::VITS_RUNTIME_ID,
+            Some(model),
+            &cpu_only_system_specs(),
+            true,
+        );
+        assert_eq!(runtime.min_vram_gb, Some(0.0));
+        assert_eq!(runtime.run_mode.as_deref(), Some("cpu_only"));
+        assert!(runtime.fit.is_none());
 
         assert_eq!(catalog_fit_level_from_llmfit(&fit), "too_large");
         assert_eq!(
             catalog_fit_level_for_profile(true, Some(&fit), true, true, true, true),
             "recommended"
         );
+    }
+
+    #[test]
+    fn task_score_recovers_general_quality_when_chat_quality_reaches_100() {
+        let mut model = crate::llmfit_metadata::find("meta-llama/Llama-3.3-70B-Instruct")
+            .unwrap()
+            .clone();
+        let mut system = cpu_only_system_specs();
+        system.available_ram_gb = 52.0;
+        system.total_ram_gb = 52.0;
+        model.use_case = "Chat".into();
+        let fit = llmfit_core::ModelFit::analyze(&model, &system);
+        assert_eq!(fit.score_components.quality, 100.0);
+        model.use_case = "General".into();
+        let general = llmfit_core::ModelFit::analyze(&model, &system);
+        assert!(general.score_components.quality < 100.0);
+        let score =
+            |fit| crate::llmfit_metadata::task_score(fit, llmfit_core::UseCase::General, false);
+        assert_eq!(score(&fit), score(&general));
+    }
+
+    #[test]
+    fn code_model_task_scores_follow_the_requested_task() {
+        let model = crate::llmfit_metadata::find("google/codegemma-2b").unwrap();
+        let mut fit = llmfit_core::ModelFit::analyze(model, &cpu_only_system_specs());
+        assert_eq!(fit.use_case, llmfit_core::UseCase::Coding);
+        fit.fit_level = llmfit_core::FitLevel::Good;
+        fit.estimated_tps = 20.0;
+        fit.usable_context = 4096;
+        let general_quality = fit.score_components.quality - 6.0;
+        fit.score_components.fit = 100.0;
+        let scores = use_case_fit_scores(
+            &fit,
+            &["language.extract".into(), "language.analyze".into()],
+            false,
+        );
+        assert_eq!(scores[0].score, general_quality * 0.45 + 40.0);
+        assert_eq!(scores[1].score, general_quality * 0.55 + 34.5);
     }
 
     #[test]
@@ -5200,11 +5315,11 @@ mod tests {
         let system = cpu_only_system_specs();
 
         crate::llmfit_metadata::apply_llama_runtime_options(
-            &manifest.llmfit_model_id,
+            crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap(),
             &mut manifest.runtime_options,
             &system,
             crate::hardware::Variant::Cpu,
-            None,
+            &Default::default(),
         );
         let model = crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap();
         let bytes_per_token = model.kv_cache_gb(1, llmfit_core::models::KvQuant::Fp16);
@@ -5234,11 +5349,11 @@ mod tests {
         let system = cpu_only_system_specs();
 
         crate::llmfit_metadata::apply_llama_runtime_options(
-            &manifest.llmfit_model_id,
+            crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap(),
             &mut manifest.runtime_options,
             &system,
             crate::hardware::Variant::Cpu,
-            None,
+            &Default::default(),
         );
 
         assert_eq!(
@@ -6506,6 +6621,108 @@ mod tests {
             .expect_err("non-LFS files cannot be installed safely");
 
         assert!(error.to_string().contains("no GGUF file matches"));
+    }
+
+    #[test]
+    fn catalog_accepts_standalone_model_with_of_in_its_name() {
+        let numbered = vec![hf_sibling("Model-Q4_K_M-1-of-1.gguf", &"b".repeat(64), 5)];
+        assert_eq!(select_hf_model_files("Q4_K_M", &numbered).unwrap().len(), 1);
+        let files = vec![hf_sibling(
+            "Mixture-of-Experts.Q4_K_M.gguf",
+            &"a".repeat(64),
+            5,
+        )];
+        assert_eq!(
+            select_hf_model_files("Q4_K_M", &files).unwrap()[0].rfilename,
+            files[0].rfilename
+        );
+    }
+
+    #[test]
+    fn shard_urls_require_a_multi_file_install() {
+        assert!(filename_from_url("https://example.org/mmproj-1-of-1.gguf").is_ok());
+        assert!(filename_from_url("https://example.org/model-1-of-2.gguf").is_err());
+        assert!(filename_from_url("https://example.org/model-00001%2Dof%2D00002.gguf").is_err());
+        assert!(filename_from_url("https://example.org/mmproj-00001-of-00001.gguf").is_ok());
+        assert!(
+            filename_from_url("https://example.org/model-Q4_K_M-00001-of-00002.gguf?download=true")
+                .is_err()
+        );
+        assert!(filename_from_url("https://example.org/mmproj-F16-00002-of-00002.gguf").is_err());
+        assert!(filename_from_url("https://example.org/model.gguf").is_ok());
+    }
+
+    #[test]
+    fn split_projector_is_not_installed_as_a_single_file() {
+        let placeholder = HfSibling {
+            rfilename: "examples/mmproj.gguf".into(),
+            lfs: None,
+            size: Some(0),
+        };
+        assert!(select_hf_mmproj_file(&[placeholder]).unwrap().is_none());
+        let mut files = vec![hf_sibling(
+            "mmproj-F16-00001-of-00002.gguf",
+            &"a".repeat(64),
+            5,
+        )];
+        assert!(select_hf_mmproj_file(&files).is_err());
+        let single = hf_sibling("mmproj-F16-00001-of-00001.gguf", &"c".repeat(64), 8);
+        assert!(select_hf_mmproj_file(&[single]).unwrap().is_some());
+        files.push(hf_sibling("mmproj-F16.gguf", &"b".repeat(64), 10));
+        assert_eq!(
+            select_hf_mmproj_file(&files).unwrap().unwrap().rfilename,
+            "mmproj-F16.gguf"
+        );
+    }
+
+    #[test]
+    fn split_gguf_requires_a_complete_set_and_starts_from_the_first_shard() {
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![
+                hf_sibling("Q4_K_M/MyModel-00002-of-00002.gguf", &"b".repeat(64), 5),
+                hf_sibling(
+                    "other/Q4_K_M/MyModel-00001-of-00002.gguf",
+                    &"c".repeat(64),
+                    7,
+                ),
+            ],
+        };
+        assert!(hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info).is_err());
+        info.siblings.push(hf_sibling(
+            "Q4_K_M/MyModel-00001-of-00002.gguf",
+            &"a".repeat(64),
+            3,
+        ));
+        let artifacts = hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info).unwrap();
+        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts[0].role, "model");
+        assert_eq!(artifacts[1].role, "model_shard_00002");
+        assert!(
+            artifacts[0]
+                .url
+                .ends_with("/revision/Q4_K_M/MyModel-00001-of-00002.gguf")
+        );
+        let manifest = manifests::generated_llmfit_model_manifest(
+            "qwen_qwen2.5-7b-instruct-q4_k_m",
+            artifacts,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for artifact in &manifest.artifacts {
+            std::fs::write(
+                dir.path().join(&artifact.filename),
+                vec![0; artifact.size_bytes as usize],
+            )
+            .unwrap();
+        }
+        let profile = manifest.into_profile(dir.path().to_owned());
+        assert_eq!(
+            profile.runtime_options["MODEL_PATH"],
+            "/model/model-00001-of-00002.gguf"
+        );
+        assert_eq!(profile.gguf_quantization.as_deref(), Some("Q4_K_M"));
+        assert_eq!(profile.gguf_bytes(), Some(8));
     }
 
     #[test]

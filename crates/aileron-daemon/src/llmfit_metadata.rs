@@ -8,7 +8,7 @@ use llmfit_core::{
 };
 
 mod artifact_fit;
-pub(crate) use artifact_fit::ArtifactFit;
+pub(crate) use artifact_fit::{ArtifactFit, task_score};
 
 pub const VITS_RUNTIME_ID: &str = "tts-vits";
 pub const SUPPORTED_LANGUAGES_OPTION: &str = "SUPPORTED_LANGUAGES";
@@ -67,42 +67,56 @@ pub fn supported_languages_option(model: &LlmModel) -> Option<String> {
     (!languages.is_empty()).then(|| languages.join(","))
 }
 
+pub(crate) struct StartupFitInputs {
+    model: &'static LlmModel,
+    download: GgufDownload,
+    system: SystemSpecs,
+}
+
+impl StartupFitInputs {
+    pub fn from_profile(profile: &crate::profiles::Profile, memory_limit: &str) -> Option<Self> {
+        let id = profile.fit_model_id();
+        if id.is_empty() {
+            return None;
+        }
+        let model = find(&id)?;
+        let bytes = profile.gguf_bytes();
+        if model.format != ModelFormat::Gguf && bytes.is_none() {
+            return None;
+        }
+        Some(Self {
+            model,
+            download: GgufDownload {
+                bytes,
+                quant: profile.gguf_quantization.clone(),
+                ..Default::default()
+            },
+            system: detect_system(memory_limit),
+        })
+    }
+
+    pub fn apply(
+        &self,
+        options: &mut HashMap<String, String>,
+        variant: Variant,
+    ) -> Option<ArtifactFit> {
+        apply_llama_runtime_options(self.model, options, &self.system, variant, &self.download)
+    }
+}
+
 pub(crate) fn apply_llama_runtime_options(
-    model_id: &str,
+    model: &LlmModel,
     runtime_options: &mut HashMap<String, String>,
     system: &SystemSpecs,
     variant: Variant,
-    bytes: Option<u64>,
+    download: &GgufDownload,
 ) -> Option<ArtifactFit> {
-    if model_id.trim().is_empty() {
-        return None;
-    }
-    let model = find(model_id)?;
-    if model.format != ModelFormat::Gguf && bytes.is_none() {
-        return None;
-    }
-
-    let fit = ArtifactFit::estimate(
-        model,
-        &GgufDownload {
-            bytes,
-            quant: Some(model.quantization.clone()),
-            ..Default::default()
-        },
-        system,
-        variant,
+    let fit = ArtifactFit::estimate(model, download, system, variant, runtime_options)?;
+    aileron_runtime::llama_options::apply_fit_defaults(
         runtime_options,
-    )?;
-    if fit.usable_context > 0 {
-        runtime_options
-            .entry("N_CTX".to_string())
-            .or_insert_with(|| fit.usable_context.to_string());
-    }
-    if fit.run_mode == RunMode::CpuOnly {
-        runtime_options
-            .entry("N_GPU_LAYERS".to_string())
-            .or_insert_with(|| "0".to_string());
-    }
+        fit.usable_context,
+        fit.run_mode == RunMode::CpuOnly,
+    );
     Some(fit)
 }
 

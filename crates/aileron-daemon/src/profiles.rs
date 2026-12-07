@@ -147,6 +147,22 @@ impl ProfileStore {
 }
 
 impl Profile {
+    pub(crate) fn fit_model_id(&self) -> String {
+        if !self.llmfit_model_id.trim().is_empty() {
+            return self.llmfit_model_id.clone();
+        }
+        crate::manifests::list_catalog_profiles()
+            .ok()
+            .and_then(|profiles| {
+                profiles
+                    .into_iter()
+                    .find(|p| p.profile_id == self.profile_id)
+            })
+            .filter(|p| p.gguf.as_ref().is_none_or(|d| self.matches_model_digest(d)))
+            .map(|p| p.llmfit_model_id)
+            .unwrap_or_default()
+    }
+
     fn retain_compatible_use_cases(&mut self) {
         self.use_cases.retain(|token| {
             crate::manifests::decision_mode_matches_use_case(&self.runtime_id, token)
@@ -331,7 +347,9 @@ fn load_system_profiles(
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let manifest = crate::manifests::read_model_manifest_path(&path)?;
+            let Some(manifest) = crate::manifests::read_catalog_manifest(&path)? else {
+                continue;
+            };
             let artifact_dir = model_dir.join(&manifest.model_id);
             if !artifact_dir.is_dir()
                 || !system_artifacts_match(&artifact_dir, &manifest.artifacts)?

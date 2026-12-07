@@ -3034,12 +3034,7 @@ fn profile_runtime(
         ));
     }
     validate_runtime_profile_compatibility(use_case, profile)?;
-    let attempts = profile_spawn_attempts(
-        profile,
-        use_case,
-        &candidates,
-        &guard.config.container_memory,
-    );
+    let attempts = profile_spawn_attempts(profile, use_case, &candidates);
     Ok((
         profile.profile_id.clone(),
         guard
@@ -3159,26 +3154,14 @@ fn profile_spawn_attempts(
     profile: &crate::profiles::Profile,
     use_case: &str,
     candidates: &[RuntimeCandidate],
-    memory_limit: &str,
 ) -> Vec<crate::container::RuntimeSpawnAttempt> {
     let options = profile_runtime_options(profile, use_case);
     let mut attempts =
         crate::container::runtime_spawn_attempts(&profile.runtime_id, candidates, &options);
-    if crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
-        && !(options.contains_key("N_CTX") && options.contains_key("N_GPU_LAYERS"))
-    {
-        let model_id = profile_llmfit_model_id(profile);
-        let system = crate::llmfit_metadata::detect_system(memory_limit);
-        let bytes = profile.gguf_bytes();
+    if crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
+        let profile = Arc::new(profile.clone());
         for attempt in &mut attempts {
-            attempt.automatic_context = !options.contains_key("N_CTX");
-            attempt.startup_fit = crate::llmfit_metadata::apply_llama_runtime_options(
-                &model_id,
-                &mut attempt.runtime_options,
-                &system,
-                attempt.variant,
-                bytes,
-            );
+            attempt.fit_profile = Some(profile.clone());
         }
     }
     attempts
@@ -3234,27 +3217,6 @@ fn profile_runtime_options(
         runtime_options.remove("AILERON_TEXT_GENERATION_ONLY");
     }
     runtime_options
-}
-
-fn profile_llmfit_model_id(profile: &crate::profiles::Profile) -> String {
-    if !profile.llmfit_model_id.trim().is_empty() {
-        return profile.llmfit_model_id.clone();
-    }
-    crate::manifests::list_catalog_profiles()
-        .ok()
-        .and_then(|profiles| {
-            profiles
-                .into_iter()
-                .find(|candidate| candidate.profile_id == profile.profile_id)
-        })
-        .filter(|candidate| {
-            candidate
-                .gguf
-                .as_ref()
-                .is_none_or(|d| profile.matches_model_digest(d))
-        })
-        .map(|candidate| candidate.llmfit_model_id)
-        .unwrap_or_default()
 }
 
 fn runtime_missing_reason(candidates: &[RuntimeCandidate]) -> String {
@@ -4067,17 +4029,22 @@ mod tests {
         ] {
             for request in 1..=6 {
                 let start = std::time::Instant::now();
-                std::hint::black_box(profile_spawn_attempts(
+                let attempts = std::hint::black_box(profile_spawn_attempts(
                     &profile,
                     "language.summarize",
                     &[RuntimeCandidate {
                         variant: crate::hardware::Variant::Cpu,
                         image_ref: String::new(),
                     }],
-                    "8g",
                 ));
+                let attempts_ns = start.elapsed().as_nanos();
+                let start = std::time::Instant::now();
+                let fit_inputs = std::cell::OnceCell::new();
+                for attempt in attempts {
+                    std::hint::black_box(attempt.options_for_startup(&fit_inputs, "8g"));
+                }
                 println!(
-                    "{case} request={request} sizing_ns={}",
+                    "{case} request={request} attempts_ns={attempts_ns} cold_sizing_ns={}",
                     start.elapsed().as_nanos()
                 );
             }

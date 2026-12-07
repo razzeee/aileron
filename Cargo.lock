@@ -62,6 +62,7 @@ name = "aileron-daemon"
 version = "0.1.0"
 dependencies = [
  "aileron-ipc",
+ "aileron-runtime",
  "aileron-runtime-wire",
  "aileron-varlink",
  "anyhow",
@@ -72,6 +73,7 @@ dependencies = [
  "hegeltest",
  "llmfit-core",
  "ocirender",
+ "percent-encoding",
  "reqwest",
  "rustix",
  "serde",

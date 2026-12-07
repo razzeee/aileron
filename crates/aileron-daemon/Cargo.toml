@@ -9,6 +9,7 @@ name = "aileron-daemon"
 path = "src/main.rs"
 
 [dependencies]
+aileron-runtime = { path = "../aileron-runtime" }
 aileron-runtime-wire = { path = "../aileron-runtime-wire" }
 aileron-varlink = { workspace = true }
 aileron-ipc     = { workspace = true }
@@ -16,6 +17,7 @@ tokio           = { workspace = true }
 serde           = { workspace = true }
 serde_json      = { workspace = true }
 llmfit-core     = { workspace = true }
+percent-encoding = "2"
 uuid            = { workspace = true }
 anyhow          = { workspace = true }
 thiserror       = { workspace = true }
