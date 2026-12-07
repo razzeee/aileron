@@ -128,6 +128,7 @@ fn task_quality_bonus(model: &LlmModel, name: &str, task: llmfit_core::UseCase) 
 
 #[derive(Debug, Clone)]
 pub(crate) struct ArtifactFit {
+    pub estimated_tps: Option<f64>,
     pub usable_context: u32,
     pub memory_required_gb: f64,
     pub memory_available_gb: f64,
@@ -160,7 +161,7 @@ impl ArtifactFit {
         })
     }
 
-    pub fn speed(
+    fn speed(
         &self,
         model: &LlmModel,
         download: &GgufDownload,
@@ -208,7 +209,8 @@ impl ArtifactFit {
             .then_some(plan.current.estimated_tps)
     }
 
-    pub fn apply(&self, fit: &mut ModelFit, download: &GgufDownload, speed: Option<f64>) {
+    pub fn apply(&self, fit: &mut ModelFit, download: &GgufDownload) {
+        let speed = self.estimated_tps;
         let quant = download.quant.as_deref().unwrap_or("");
         let scores = &mut fit.score_components;
         scores.quality = task_quality(&fit.model, quant, fit.use_case);
@@ -274,10 +276,11 @@ impl ArtifactFit {
         let quant = download.quant.as_deref().unwrap_or(&model.quantization);
         let weight_gib = download.bytes.map_or_else(
             || {
-                let model_bytes = if download.model_bytes > 0 {
+                let model_bytes = if download.model_bytes > 0 && !download.missing_model_bytes {
                     download.model_bytes as f64
                 } else {
-                    model.estimate_disk_gb(quant) * 1_000_000_000.0
+                    (model.estimate_disk_gb(quant) * 1_000_000_000.0)
+                        .max(download.model_bytes as f64)
                 };
                 (model_bytes + download.known_companion_bytes as f64) / 1_073_741_824.0
             },
@@ -344,12 +347,15 @@ impl ArtifactFit {
         } else {
             llmfit_core::FitLevel::Good
         };
-        Some(Self {
+        let mut fit = Self {
+            estimated_tps: None,
             usable_context,
             memory_required_gb: required,
             memory_available_gb: available,
             run_mode,
             level,
-        })
+        };
+        fit.estimated_tps = fit.speed(model, download, system, variant);
+        Some(fit)
     }
 }

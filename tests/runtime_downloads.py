@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tarfile
@@ -24,8 +25,16 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def gguf_part(index):
+    data = b"GGUF" + struct.pack("<IQQ", 3, 0, 2)
+    for key, value in [(b"split.no", index), (b"split.count", 2)]:
+        data += struct.pack("<Q", len(key)) + key + struct.pack("<IH", 2, value)
+    return data
+
+
 class Registry(BaseHTTPRequestHandler):
     blobs: ClassVar[dict[str, bytes]] = {}
+    redirects: ClassVar[dict[str, str]] = {}
     manifests: ClassVar[dict[str, bytes]] = {}
     transfers: ClassVar[list[str]] = []
     weight_requested = threading.Event()
@@ -38,6 +47,11 @@ class Registry(BaseHTTPRequestHandler):
         self.respond(False)
 
     def respond(self, get):
+        if self.path in self.redirects:
+            self.send_response(302)
+            self.send_header("Location", self.redirects[self.path])
+            self.end_headers()
+            return
         if self.path == "/held.gguf":
             self.weight_requested.set()
             assert self.release_weight.wait(15)
@@ -188,6 +202,9 @@ def check(root, registry, daemon):
     invalid = json.loads((root / "models/whisper-cpp.json").read_text())
     invalid.update(profile_id="wrong-engine", use_cases=["language.summarize"])
     (root / "models/wrong-engine.json").write_text(json.dumps(invalid))
+    limited = json.loads((root / "models/llama-cpp.json").read_text())
+    limited.update(profile_id="limited", min_ram_gb=2)
+    (root / "models/limited.json").write_text(json.dumps(limited))
     legacy_filename = "custom-weights.gguf"
     legacy_id = "llm-vision-whisper-custom-weights-" + artifact["sha256"][:12]
     legacy_dir = data / "models" / legacy_id
@@ -252,6 +269,7 @@ exec "$REAL_SKOPEO" "$@"
         XDG_CONFIG_HOME=str(config.parent),
         XDG_CACHE_HOME=str(root / "xdg-cache"),
         AILERON_VARIANT="cpu",
+        AILERON_CONTAINER_MEMORY="1g",
         AILERON_DATA_HOME=str(root),
         AILERON_RUNTIME_DIR=str(root),
         AILERON_OCI_STORE=str(store),
@@ -261,10 +279,12 @@ exec "$REAL_SKOPEO" "$@"
     process = subprocess.Popen([daemon], env=env, cwd=root)
     try:
         wait_for(endpoint.exists)
-        catalog_ids = {
-            profile["profile_id"] for profile in call("ListCatalog")["profiles"]
+        catalog = {
+            profile["profile_id"]: profile for profile in call("ListCatalog")["profiles"]
         }
-        assert "whisper-cpp" in catalog_ids and "wrong-engine" not in catalog_ids
+        assert "whisper-cpp" in catalog and "wrong-engine" not in catalog
+        assert catalog["limited"]["fit_level"] == "too_large", catalog["limited"]
+        assert catalog["limited"]["memory_available_gb"] <= 1
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
         publish("whisper-cpp", [base, ("entrypoint", b"moved tag")])
@@ -413,6 +433,62 @@ exec "$REAL_SKOPEO" "$@"
             )
         )
         assert entry.read_bytes() == version
+        shard = gguf_part(0)
+        for filename in ["opaque", "M-00001-of-00002.gguf"]:
+            Registry.blobs[filename] = shard
+        Registry.redirects["/redirected.gguf"] = "/M-00001-of-00002.gguf"
+        for filename, reason in [
+            ("opaque", "GGUF shard metadata"),
+            ("redirected.gguf", "different GGUF shard"),
+        ]:
+            reply = request(
+                "InstallUrlProfile", runtime_id="llama-cpp",
+                url=f"http://{registry}/{filename}", sha256=hashlib.sha256(shard).hexdigest(),
+                mmproj_url="", mmproj_sha256="", use_cases=["language.summarize"],
+            )
+            assert reply.get("error") == "aileron.Models.InstallFailed", reply
+            assert reason in reply["parameters"]["reason"], reply
+        artifacts = []
+        for part, stem in [(1, "A"), (2, "B")]:
+            content = gguf_part(part - 1)
+            remote = f"{stem}-{part:05}-of-00002.gguf"
+            Registry.blobs[remote] = content
+            Registry.redirects[f"/part{part}"] = f"/{remote}"
+            artifacts.append({
+                "role": "model" if part == 1 else "model_shard_00002",
+                "url": f"http://{registry}/part{part}", "size_bytes": len(content),
+                "filename": f"model-{part:05}-of-00002.gguf",
+                "sha256": hashlib.sha256(content).hexdigest(),
+            })
+        (root / "models/redirected-set.json").write_text(json.dumps({
+            "runtime_id": "llama-cpp", "artifacts": artifacts,
+        }))
+        second = Registry.blobs.pop("B-00002-of-00002.gguf")
+        reply = request("InstallManifest", profile_id="redirected-set")
+        assert "404" in reply["parameters"]["reason"], reply
+        partial, = (p for p in data.rglob("*.part") if p.read_bytes() == shard)
+        saved_source = "user.aileron.shard-source" in os.listxattr(partial)
+        Registry.blobs["B-00002-of-00002.gguf"] = second
+        reply = request("InstallManifest", profile_id="redirected-set")
+        assert "different source models" in reply["parameters"]["reason"], reply
+        assert partial.read_bytes() == shard
+        assert Registry.transfers.count("A-00001-of-00002.gguf") == (1 if saved_source else 2)
+        if saved_source:
+            os.removexattr(partial, "user.aileron.shard-source")
+            reply = request("InstallManifest", profile_id="redirected-set")
+            assert "different source models" in reply["parameters"]["reason"], reply
+            assert Registry.transfers.count("A-00001-of-00002.gguf") == 2
+        partial.unlink()
+        Registry.blobs["A-00002-of-00002.gguf"] = gguf_part(1)
+        for part, artifact in enumerate(artifacts, 1):
+            alias = f"alias-{part:05}-of-00002.gguf"
+            artifact["url"] = f"http://{registry}/{alias}"
+            Registry.redirects[f"/{alias}"] = f"/A-{part:05}-of-00002.gguf"
+        (root / "models/redirected-set.json").write_text(json.dumps({
+            "runtime_id": "llama-cpp", "artifacts": artifacts,
+        }))
+        call("InstallManifest", profile_id="redirected-set")
+        call("DeleteProfile", profile_id="redirected-set", force=True)
         pause = root / "pause-copy"
         pause.touch()
         try:
@@ -494,6 +570,11 @@ exec "$REAL_SKOPEO" "$@"
         reinstall_manifest = json.loads((root / "models/whisper-cpp.json").read_text())
         reinstall_manifest.update(profile_id=shared["profile_id"], model_id="second-speech")
         reinstall_manifest["artifacts"][0].update(url=f"http://{registry}/held.gguf", sha256=held_digest, size_bytes=len(b"held weight"))
+        Registry.blobs["companion"] = b"companion"
+        reinstall_manifest["artifacts"].append({
+            "role": "config", "filename": "config", "url": f"http://{registry}/companion",
+            "sha256": hashlib.sha256(b"companion").hexdigest(),
+        })
         (root / "models/second-speech-profile.json").write_text(json.dumps(reinstall_manifest))
         Registry.weight_requested.clear()
         Registry.release_weight.clear()
@@ -501,6 +582,8 @@ exec "$REAL_SKOPEO" "$@"
             reinstall = pool.submit(call, "InstallManifest", profile_id=shared["profile_id"])
             try:
                 assert Registry.weight_requested.wait(15)
+                progress = next(row for row in call("ListInstalls")["installs"] if row["profile_id"] == shared["profile_id"])
+                assert progress["total_bytes"] == 0, progress
                 manifest_path.write_text(fresh_catalog)
                 call("UpdateRuntimeImage", image_ref=whisper_pin)
                 wait_for(lambda: any("profile installation in progress" in row["status"] for row in call("ListInstalls")["installs"]))

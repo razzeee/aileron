@@ -1,6 +1,5 @@
 mod classification;
 mod embeddings;
-mod gguf;
 mod measurement;
 mod process;
 mod reasoning;
