@@ -123,7 +123,7 @@ impl ProfileStore {
     pub fn insert(&mut self, profile: Profile) -> Result<()> {
         validate_profile(&profile)?;
         std::fs::create_dir_all(profiles_dir())?;
-        let path = profile_path(&profile.profile_id);
+        let path = profile_path(&profile.profile_id)?;
         let mut staged = tempfile::NamedTempFile::new_in(profiles_dir())?;
         serde_json::to_writer_pretty(&mut staged, &profile)?;
         staged
@@ -138,7 +138,7 @@ impl ProfileStore {
         {
             bail!("system-backed profile cannot be deleted: {profile_id}");
         }
-        let path = profile_path(profile_id);
+        let path = profile_path(profile_id)?;
         if path.exists() {
             std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
         }
@@ -328,17 +328,13 @@ fn profiles_dir() -> PathBuf {
     data_dir().join("profiles")
 }
 
-fn profile_path(profile_id: &str) -> PathBuf {
-    profiles_dir().join(format!("{profile_id}.json"))
+fn profile_path(profile_id: &str) -> Result<PathBuf> {
+    crate::manifests::validate_profile_id(profile_id)?;
+    Ok(profiles_dir().join(format!("{profile_id}.json")))
 }
 
 fn validate_profile(profile: &Profile) -> Result<()> {
-    if profile.profile_id.trim().is_empty() {
-        bail!("profile_id must not be empty");
-    }
-    if profile.model_id.trim().is_empty() {
-        bail!("model_id must not be empty");
-    }
+    crate::manifests::validate_model_id(&profile.model_id)?;
     if profile.runtime_id.trim().is_empty() {
         bail!("runtime_id must not be empty");
     }

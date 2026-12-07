@@ -423,14 +423,14 @@ impl RuntimeManifestStore {
 
     pub(crate) fn record_runtime_images(&self, profile: &mut crate::profiles::Profile) {
         if let Some(catalog) = self.runtimes.get(&profile.runtime_id) {
-            // Model manifest refs apply only on hardware the runtime catalog cannot serve.
+            let catalog_supports = |variant: Variant| {
+                variant
+                    .fallback_tags()
+                    .iter()
+                    .any(|tag| catalog.images.contains_key(*tag))
+            };
             profile.runtime_images.retain(|hint| {
-                Variant::from_tag(&hint.variant).is_some_and(|variant| {
-                    !variant
-                        .fallback_tags()
-                        .iter()
-                        .any(|tag| catalog.images.contains_key(*tag))
-                })
+                Variant::from_tag(&hint.variant).is_some_and(|variant| !catalog_supports(variant))
             });
             profile
                 .runtime_images
@@ -447,10 +447,16 @@ impl RuntimeManifestStore {
         if profile.runtime_images_resolved {
             return profile.runtime_candidates(detected);
         }
+        self.legacy_local_candidates(profile, detected)
+    }
+
+    fn legacy_local_candidates(
+        &self,
+        profile: &crate::profiles::Profile,
+        detected: Variant,
+    ) -> Vec<RuntimeCandidate> {
         let mut local = Vec::new();
         for candidate in self.candidates_for_profile(profile, detected) {
-            // Before the installer recorded its choices, runtime_images held model
-            // manifest hints. The catalog could have installed the variant by tag.
             let legacy = candidate.image_ref.split_once('@').and_then(|(name, _)| {
                 let catalog_has_ref = |id: &str| {
                     self.runtimes
@@ -525,6 +531,7 @@ pub fn find_model_manifest(profile_id: &str) -> Result<Option<PathBuf>> {
 }
 
 fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<Option<PathBuf>> {
+    validate_profile_id(profile_id)?;
     for dir in dirs {
         for (path, manifest) in catalog_manifests_in(&dir)? {
             if manifest.profile_id == profile_id {
@@ -924,8 +931,8 @@ fn validated_model_manifest(
     profile_id_hint: Option<&str>,
 ) -> Result<ModelManifest> {
     let manifest = normalize_model_manifest(raw, profile_id_hint)?;
-    validate_non_empty("profile_id", &manifest.profile_id)?;
-    validate_non_empty("model_id", &manifest.model_id)?;
+    validate_profile_id(&manifest.profile_id)?;
+    validate_model_id(&manifest.model_id)?;
     if !manifest.llmfit_model_id.is_empty() {
         validate_non_empty("llmfit_model_id", &manifest.llmfit_model_id)?;
     }
@@ -1361,6 +1368,30 @@ fn validate_non_empty(field: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+fn valid_store_component(component: &str) -> bool {
+    !component.trim().is_empty()
+        && !matches!(component, "." | "..")
+        && !component.contains(['/', '\\'])
+        && !component.chars().any(char::is_control)
+}
+
+pub(crate) fn validate_profile_id(id: &str) -> Result<()> {
+    if !valid_store_component(id) {
+        bail!("profile_id must be a single filename component");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_model_id(id: &str) -> Result<()> {
+    if !id
+        .split('/')
+        .all(|component| valid_store_component(component) && !component.starts_with(".aileron-"))
+    {
+        bail!("model_id must be a relative model store path with non-reserved components");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1608,6 +1639,56 @@ mod tests {
         assert_eq!(manifest.model_id, "file-stem-profile");
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn catalog_ids_keep_explicit_values_and_use_the_filename_only_as_a_fallback() {
+        for (profile, model, expected_profile, expected_model) in [
+            (None, None, "small_model", "small_model"),
+            (Some("My-Profile"), None, "My-Profile", "My-Profile"),
+            (None, Some("My-Weights"), "My-Weights", "My-Weights"),
+            (
+                Some("vision"),
+                Some("Publisher/Model"),
+                "vision",
+                "Publisher/Model",
+            ),
+        ] {
+            let mut raw =
+                serde_json::json!({"runtime_id":"stub","use_cases":["language.summarize"]});
+            if let Some(id) = profile {
+                raw["profile_id"] = id.into();
+            }
+            if let Some(id) = model {
+                raw["model_id"] = id.into();
+            }
+            let manifest =
+                validated_model_manifest(serde_json::from_value(raw).unwrap(), Some("Small Model"))
+                    .unwrap();
+            assert_eq!(manifest.profile_id, expected_profile);
+            assert_eq!(manifest.model_id, expected_model);
+        }
+    }
+
+    #[test]
+    fn manifest_ids_require_normal_store_components() {
+        let parse = |profile: &str, model: &str| {
+            parse_model_manifest_json(
+                &serde_json::json!({
+                    "profile_id": profile, "model_id": model,
+                    "runtime_id": "stub", "use_cases": ["language.summarize"]
+                })
+                .to_string(),
+            )
+        };
+        for id in [
+            ".", "..", "/model", "a//b", "a/./b", "a/../b", "a/", "a\\b", "a\nb",
+        ] {
+            assert!(parse("profile", id).is_err(), "{id:?}");
+            assert!(parse(id, "model").is_err(), "{id:?}");
+        }
+        assert!(parse("Publisher/Model", "model").is_err());
+        assert!(parse("profile", "Publisher/.aileron-weights").is_err());
     }
 
     #[test]
@@ -2101,7 +2182,6 @@ mod tests {
             variant: "cuda".into(),
             image_ref: previous.clone(),
         }];
-        // A model manifest hint is not a record of what an older installer pulled.
         let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
         assert_eq!(selected(&candidates).image_ref, legacy);
 

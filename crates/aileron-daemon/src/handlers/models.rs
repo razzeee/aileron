@@ -1,6 +1,7 @@
 use anyhow::Context;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -100,7 +101,7 @@ impl VarlinkInterface for ModelsHandler {
                         use_cases: profile.use_cases.clone(),
                         specializations: Some(profile.specializations.clone()),
                         assigned_use_cases,
-                        size_bytes: profile_artifact_size_bytes(&profile.artifact_path),
+                        size_bytes: stored_size_bytes(&profile.artifact_path),
                         installed_at: profile.installed_at.clone(),
                         source: profile.source.clone(),
                     }
@@ -1682,10 +1683,10 @@ fn stored_runtime_images(store: &Path, source: &str) -> anyhow::Result<Vec<Store
             .unwrap_or_else(|| image_ref_variant(&image_ref).unwrap_or_default());
         let runtime_id = metadata.runtime_id.unwrap_or_default();
         let digest = metadata.digest;
-        // Follow the rootfs entry itself, but never symlinks inside the image.
-        let size_bytes = directory_size_bytes(&entry.path().join("."))
-            .unwrap_or(0)
-            .min(i64::MAX as u64) as i64;
+        let size_bytes = entry
+            .path()
+            .canonicalize()
+            .map_or(0, |rootfs| stored_size_bytes(&rootfs));
         images.push(StoredRuntimeImage {
             image_id,
             image_ref: image_ref.clone(),
@@ -1779,7 +1780,7 @@ fn image_ref_variant(image_ref: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn profile_artifact_size_bytes(path: &Path) -> i64 {
+fn stored_size_bytes(path: &Path) -> i64 {
     directory_size_bytes(path).unwrap_or(0).min(i64::MAX as u64) as i64
 }
 
@@ -2505,6 +2506,8 @@ async fn install_manifest_data(
     manifest: ModelManifest,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let profile_id = manifest.profile_id.clone();
+    manifests::validate_profile_id(&profile_id)?;
+    manifests::validate_model_id(&manifest.model_id)?;
     let total_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?;
     let total_bytes = if manifest.artifacts.iter().any(|a| a.size_bytes == 0) {
         0
@@ -2553,15 +2556,74 @@ async fn install_manifest_data_inner(
         runtime_images
     };
 
-    install_model_files(
+    let parent = open_model_parent(
+        &crate::profiles::data_dir().join("models"),
+        &manifest.model_id,
+        true,
+    )?;
+    let target = model_target_in(&parent, &artifact_dir)?;
+    let installed = install_model_files(
         state,
         &manifest.profile_id,
-        &artifact_dir,
+        &target,
         &manifest.artifacts,
         &runtime_images,
     )
     .await?;
-    register_profile(state, profile).await
+    register_profile(state, profile, installed).await
+}
+
+fn model_target_in(parent: &std::os::fd::OwnedFd, artifact_dir: &Path) -> anyhow::Result<PathBuf> {
+    Ok(Path::new("/proc/self/fd")
+        .join(parent.as_raw_fd().to_string())
+        .join(
+            artifact_dir
+                .file_name()
+                .context("missing model directory name")?,
+        ))
+}
+
+fn open_model_parent(
+    root: &Path,
+    model_id: &str,
+    create: bool,
+) -> anyhow::Result<std::os::fd::OwnedFd> {
+    use rustix::fs::{Mode, OFlags, mkdirat, open, openat};
+    use rustix::io::Errno;
+
+    manifests::validate_model_id(model_id)?;
+    if create {
+        std::fs::create_dir_all(root)?;
+    }
+    let flags = OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let mut parent = open(root, flags, Mode::empty())?;
+    let parents = Path::new(model_id)
+        .parent()
+        .context("missing model parent")?;
+    for component in parents {
+        if create {
+            match mkdirat(&parent, component, Mode::from_raw_mode(0o777)) {
+                Ok(()) | Err(Errno::EXIST) => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        parent = openat(&parent, component, flags, Mode::empty())?;
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", parent.as_raw_fd()))? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".aileron-")
+                && !entry.file_type()?.is_dir()
+            {
+                anyhow::bail!(
+                    "model parent contains files: {}",
+                    Path::new(component).display()
+                );
+            }
+        }
+    }
+    Ok(parent)
 }
 
 #[cfg(test)]
@@ -2583,6 +2645,17 @@ async fn begin_model_install(
     let mut guard = state.0.lock().await;
     if guard.installing_profiles.contains_key(profile_id) {
         anyhow::bail!("install already running for {profile_id}");
+    }
+    let target = crate::profiles::model_dir(model_id);
+    for existing in guard.profiles.all().map(|p| p.artifact_path.clone()).chain(
+        guard
+            .installing_profiles
+            .values()
+            .filter_map(|record| record.model_id.as_deref().map(crate::profiles::model_dir)),
+    ) {
+        if target != existing && (target.starts_with(&existing) || existing.starts_with(&target)) {
+            anyhow::bail!("model directory overlaps another installed or installing model");
+        }
     }
     guard
         .recent_installs
@@ -3543,8 +3616,19 @@ fn blob_path(oci_layout: &Path, digest: &str) -> anyhow::Result<PathBuf> {
 async fn register_profile(
     state: &SharedState,
     profile: Profile,
+    installed: InstalledModel,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let mut guard = state.0.lock().await;
+    let parent = open_model_parent(
+        &crate::profiles::data_dir().join("models"),
+        &profile.model_id,
+        false,
+    )
+    .context("model directory changed during install")?;
+    verify_model_directory(
+        &model_target_in(&parent, &profile.artifact_path)?,
+        &installed.directory,
+    )?;
     let profile_id = profile.profile_id.clone();
     let suggested = profile.use_cases.clone();
     guard.profiles.insert(profile)?;
@@ -3627,7 +3711,9 @@ async fn install_artifacts(
     target_dir: &Path,
     artifacts: &[ManifestArtifact],
 ) -> anyhow::Result<()> {
-    install_model_files(state, profile_id, target_dir, artifacts, &[]).await
+    install_model_files(state, profile_id, target_dir, artifacts, &[])
+        .await
+        .map(drop)
 }
 
 async fn during_install<T>(
@@ -3725,17 +3811,57 @@ fn check_weight_space(required: u64, available: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
+struct InstalledModel {
+    directory: std::fs::File,
+    _lock: tokio::sync::OwnedMutexGuard<()>,
+}
+
+fn open_model_directory(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY;
+    std::fs::File::options()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(path)
+}
+
+fn verify_model_directory(path: &Path, installed: &std::fs::File) -> anyhow::Result<()> {
+    let current = open_model_directory(path)?.metadata()?;
+    let expected = installed.metadata()?;
+    anyhow::ensure!(
+        (current.dev(), current.ino()) == (expected.dev(), expected.ino()),
+        "model directory changed during install"
+    );
+    Ok(())
+}
+
+fn check_model_contents(
+    path: &Path,
+    allowed: Option<&HashSet<std::ffi::OsString>>,
+) -> anyhow::Result<()> {
+    for entry in path.read_dir()? {
+        let entry = entry?;
+        anyhow::ensure!(
+            allowed.is_none_or(|names| names.contains(&entry.file_name()))
+                && entry.path().is_file(),
+            "model directory contains unrelated entries"
+        );
+    }
+    Ok(())
+}
+
 async fn install_model_files(
     state: &SharedState,
     profile_id: &str,
     target_dir: &Path,
     artifacts: &[ManifestArtifact],
     runtime_images: &[String],
-) -> anyhow::Result<()> {
+) -> anyhow::Result<InstalledModel> {
     let lock = artifact_install_lock(target_dir)?;
-    let acquire = lock.lock();
+    let acquire = lock.lock_owned();
     tokio::pin!(acquire);
-    let _guard = loop {
+    let guard = loop {
         ensure_install_not_cancelled(state, profile_id).await?;
         // Keep our queue position while polling the CancelInstall flag.
         tokio::select! {
@@ -3744,12 +3870,58 @@ async fn install_model_files(
         }
     };
     ensure_install_not_cancelled(state, profile_id).await?;
-    let already_installed = if target_dir.exists() {
+    let previous = match open_model_directory(target_dir) {
+        Ok(directory) => Some(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    let mut allowed = artifacts
+        .iter()
+        .map(|a| std::ffi::OsString::from(&a.filename))
+        .collect::<HashSet<_>>();
+    let already_installed = if let Some(directory) = &previous {
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         update_install_status(state, profile_id, "Verifying existing artifacts...").await;
-        artifacts_match(target_dir, artifacts).await?
+        let matches = artifacts_match(&pinned, artifacts).await?;
+        if matches {
+            check_model_contents(&pinned, artifacts.is_empty().then_some(&allowed))?;
+        }
+        matches
     } else {
         false
     };
+    if !already_installed {
+        {
+            let state = state.0.lock().await;
+            if let Some(id) = state
+                .installing_profiles
+                .get(profile_id)
+                .and_then(|r| r.model_id.as_deref())
+            {
+                let path = crate::profiles::model_dir(id);
+                for profile in state
+                    .profiles
+                    .all()
+                    .filter(|profile| profile.artifact_path == path)
+                {
+                    anyhow::ensure!(
+                        profile.profile_id == profile_id,
+                        "model directory is shared with profile {}",
+                        profile.profile_id
+                    );
+                    allowed.extend(
+                        profile
+                            .artifact_hashes
+                            .iter()
+                            .map(|a| std::ffi::OsString::from(&a.filename)),
+                    );
+                }
+            }
+        }
+        if previous.is_some() {
+            check_model_contents(target_dir, Some(&allowed))?;
+        }
+    }
     let mut partials = prepare_weight_partials(target_dir, artifacts)?;
     let required = if already_installed {
         0
@@ -3773,7 +3945,9 @@ async fn install_model_files(
             check_space()?;
         }
     }
-    if already_installed {
+    if let Some(directory) = &previous
+        && already_installed
+    {
         for partial in &partials {
             let path = &partial.path;
             if path.try_exists()? {
@@ -3784,20 +3958,32 @@ async fn install_model_files(
         if existing_bytes > 0 {
             set_install_bytes(state, profile_id, existing_bytes).await?;
         }
-        return Ok(());
+        verify_model_directory(target_dir, directory)?;
+        check_model_contents(target_dir, artifacts.is_empty().then_some(&allowed))?;
+        return Ok(InstalledModel {
+            directory: directory.try_clone()?,
+            _lock: guard,
+        });
     }
 
     let temp_dir = ArtifactStagingDir::new(target_dir)?;
     download_artifacts_to_temp(state, profile_id, &temp_dir.0, &partials).await?;
     ensure_install_not_cancelled(state, profile_id).await?;
 
-    if target_dir.exists() {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, &temp_dir.0, CWD, target_dir, RenameFlags::EXCHANGE)?;
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let directory = open_model_directory(&temp_dir.0)?;
+    let flags = if let Some(previous) = previous {
+        verify_model_directory(target_dir, &previous)?;
+        check_model_contents(target_dir, Some(&allowed))?;
+        RenameFlags::EXCHANGE
     } else {
-        std::fs::rename(&temp_dir.0, target_dir)?;
-    }
-    Ok(())
+        RenameFlags::NOREPLACE
+    };
+    renameat_with(CWD, &temp_dir.0, CWD, target_dir, flags)?;
+    Ok(InstalledModel {
+        directory,
+        _lock: guard,
+    })
 }
 
 async fn hash_file_contents(file: &mut tokio::fs::File) -> std::io::Result<sha2::Sha256> {
@@ -5014,6 +5200,83 @@ mod tests {
     }
 
     #[test]
+    fn model_install_opens_nested_directories_without_following_aliases() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = open_model_parent(root.path(), "Publisher/Series/Model", true).unwrap();
+        let expected = root.path().join("Publisher/Series").metadata().unwrap();
+        assert_eq!(
+            std::fs::File::from(parent).metadata().unwrap().ino(),
+            expected.ino()
+        );
+        symlink("Publisher", root.path().join("Alias")).unwrap();
+        assert!(open_model_parent(root.path(), "Alias/Model", true).is_err());
+    }
+
+    #[tokio::test]
+    async fn reservations_allow_shared_and_sibling_targets_but_not_nested_models() {
+        for (first, second) in [
+            ("Publisher", "Publisher/Model"),
+            ("Publisher/Model", "Publisher"),
+        ] {
+            let state = install_test_state();
+            begin_model_install(&state, "one", first, 0).await.unwrap();
+            assert!(begin_model_install(&state, "two", second, 0).await.is_err());
+            begin_model_install(&state, "shared", first, 0)
+                .await
+                .unwrap();
+        }
+        let state = install_test_state();
+        let (one, two) = tokio::join!(
+            begin_model_install(&state, "one", "Publisher/One", 0),
+            begin_model_install(&state, "two", "Publisher/Two", 0)
+        );
+        one.unwrap();
+        two.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unregistered_weights_remain_separate_from_publisher_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let publisher = root.path().join("Publisher");
+        std::fs::create_dir(&publisher).unwrap();
+        let state = install_test_state();
+        begin_install(&state, "profile", 0).await.unwrap();
+        std::fs::write(publisher.join("notes"), "keep").unwrap();
+        assert!(open_model_parent(root.path(), "Publisher/Child", true).is_err());
+        assert!(
+            install_artifacts(&state, "profile", &publisher, &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(std::fs::read(publisher.join("notes")).unwrap(), b"keep");
+        std::fs::remove_file(publisher.join("notes")).unwrap();
+        std::fs::create_dir(publisher.join("Child")).unwrap();
+        assert!(
+            install_artifacts(&state, "profile", &publisher, &[])
+                .await
+                .is_err()
+        );
+        assert!(publisher.join("Child").is_dir());
+    }
+
+    #[tokio::test]
+    async fn registration_checks_the_installed_directory_after_a_parent_move() {
+        let root = tempfile::tempdir().unwrap();
+        let publisher = root.path().join("Publisher");
+        let target = publisher.join("Model");
+        let state = install_test_state();
+        begin_install(&state, "profile", 0).await.unwrap();
+        let installed = install_model_files(&state, "profile", &target, &[], &[])
+            .await
+            .unwrap();
+        verify_model_directory(&target, &installed.directory).unwrap();
+        std::fs::rename(&publisher, root.path().join("OldPublisher")).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let error = verify_model_directory(&target, &installed.directory).unwrap_err();
+        assert!(error.to_string().contains("directory changed"));
+    }
+
+    #[test]
     fn url_artifacts_use_the_selected_runtime_layout() {
         assert_eq!(
             installed_artifact_filename("vision-foundation", "sam2.1_t.pt".to_string()).unwrap(),
@@ -5581,7 +5844,7 @@ mod tests {
         std::fs::write(root.join("model.gguf"), vec![0; 7]).expect("model file");
         std::fs::write(nested.join("projector.gguf"), vec![0; 5]).expect("projector file");
 
-        assert_eq!(profile_artifact_size_bytes(&root), 12);
+        assert_eq!(stored_size_bytes(&root), 12);
         let _ = std::fs::remove_dir_all(&root);
     }
 
