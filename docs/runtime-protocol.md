@@ -243,19 +243,21 @@ An incomplete or invalid structured answer instead returns
 
 The optional `measure_request` operation takes the same `system`, `prompt`,
 `input`, `max_tokens`, reasoning options, `tools`, and `response_format` as an
-initial generation request. Presence of `response_format` selects structured
-generation semantics. It must not generate tokens or mutate conversation state.
+initial generation request. If the request includes `response_format`, measure
+it as a structured generation request. Measuring a request must not generate
+tokens or change the conversation state.
 
 ```json
 {"method":"aileron.Runtime.MeasureRequest","parameters":{"id":"measure-id","system":"Be concise","prompt":"Summarize this document","max_tokens":512}}
 {"id":"measure-id","measurement":{"input_tokens":24,"context_window_tokens":4096,"requested_output_tokens":512,"measurement_kind":"exact"},"done":true}
 ```
 
-Counts are nonnegative input tokens, positive context capacity, and the positive
-requested output budget, all representable as signed 64-bit integers.
-`measurement_kind` is `exact` or `estimate`. Include template formatting, system
-instructions, tool definitions, and any response-constraint text actually added
-to the initial prompt. Count oversized prompts without evaluating them. Do not
+Report all counts as signed 64-bit integers. The input token count must be zero
+or greater.
+The context capacity and requested output budget must both be positive.
+Set `measurement_kind` to `exact` or `estimate`. Count template formatting, system
+instructions, tool definitions, and any response constraints included in the
+initial prompt. Count oversized prompts without evaluating them. Do not
 claim an exact count when modality preprocessing or tokenization is unavailable;
 return a terminal error instead. This operation measures initial requests, not
 tool-result continuations or future generation passes, and is not a reservation.
