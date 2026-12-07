@@ -52,7 +52,11 @@ impl PhraseBuffer {
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        self.oldest.map(|oldest| oldest + self.config.timeout)
+        let oldest = self.oldest?;
+        self.text
+            .trim_start()
+            .contains(char::is_whitespace)
+            .then_some(oldest + self.config.timeout)
     }
 
     pub(crate) fn push(&mut self, fragment: &str, now: Instant) -> Vec<Phrase> {
@@ -100,12 +104,12 @@ impl PhraseBuffer {
             };
             if let Some(phrase) = self.take_phrase(end, reason, now) {
                 phrases.push(phrase);
-            } else if self.text.trim().is_empty() {
-                self.text.clear();
-                self.oldest = None;
-                break;
             } else {
-                break;
+                let leading = self.text.len() - self.text.trim_start().len();
+                self.text.drain(..leading);
+                if self.text.is_empty() {
+                    break;
+                }
             }
         }
         phrases
@@ -247,6 +251,27 @@ mod tests {
         assert_eq!(phrases[0].text, "rust 🦀");
         assert!(phrases[0].text.is_char_boundary(phrases[0].text.len()));
         assert!(phrases[0].text.len() <= 16);
+    }
+
+    #[test]
+    fn leading_whitespace_does_not_hide_the_final_phrase() {
+        let (mut buffer, now) = buffer();
+        let mut phrases = buffer.push(&format!("{}hello", " ".repeat(48)), now);
+        phrases.extend(buffer.finish(now));
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].text, "hello");
+    }
+
+    #[test]
+    fn timeout_waits_for_a_complete_word_without_rearming_on_partial_text() {
+        let (mut buffer, now) = buffer();
+        let later = now + Duration::from_secs(1);
+        buffer.push("  hel", now);
+        assert_eq!(buffer.deadline(), None);
+        assert!(buffer.flush_due(later).is_empty());
+        let phrases = buffer.push("lo w", later);
+        assert_eq!(phrases[0].text, "hello");
+        assert_eq!(buffer.deadline(), None);
     }
 
     #[test]
