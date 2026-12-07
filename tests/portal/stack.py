@@ -136,6 +136,8 @@ def main():
             path = root / key.lower()
             path.mkdir(mode=0o700)
             env[key] = str(path)
+        for directory in ("glycin-loaders", "mime"):
+            (Path(env["XDG_DATA_DIRS"]) / directory).symlink_to(Path("/usr/share") / directory)
         env.update(
             LD_LIBRARY_PATH=str(build.parent / "deps/lib"),
             GSETTINGS_SCHEMA_DIR="/usr/share/glib-2.0/schemas",
@@ -151,7 +153,6 @@ def main():
             XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
             XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND="host",
             XDG_DESKTOP_PORTAL_TEST_HOST_APPID=app_id,
-            XDP_VALIDATE_ICON=str(build / "desktop-portal/xdg-desktop-portal-validate-icon"),
         )
         processes = []
 

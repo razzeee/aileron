@@ -32,8 +32,7 @@ git submodule update --init xdg-desktop-portal
 meson setup xdg-desktop-portal/build-aileron xdg-desktop-portal
 meson compile -C xdg-desktop-portal/build-aileron
 systemctl --user stop xdg-desktop-portal.service
-XDP_VALIDATE_ICON="$PWD/xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal-validate-icon" \
-  XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
+XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
   xdg-desktop-portal/build-aileron/desktop-portal/xdg-desktop-portal --replace -v
 ```
 
