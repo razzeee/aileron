@@ -1,7 +1,7 @@
 # Portal integration tests
 
-Run from the repository root with system Python (dbus, dbusmock, PyGObject,
-pytest and UMockdev installed). The default stack run also needs `/bin/bash`
+Run from the repository root with system Python. Install dbus, dbusmock,
+PyGObject, pytest and UMockdev. The default stack run also needs `/bin/bash`
 for its runtime fixtures. The CI dependency list is in
 `.github/workflows/ci.yml`. No display or downloaded model is required.
 
@@ -20,9 +20,9 @@ GLib 2.88 or newer is also required. Nothing is installed into system directorie
 For a local CPU classification check, add `--systemone MODEL_DIR ROOTFS` to the stack command.
 `MODEL_DIR` must contain the pinned Elephant `model.gguf`; `ROOTFS` must be the unpacked
 System One CPU image. This exercises manifest installation, automatic assignment and all
-three decision types through the public portal. The harness allows six minutes
-for a portal response in this mode. Override that client-side wait with
-`XDP_DBUS_TIMEOUT` (milliseconds); the daemon's startup limit is separate.
+three decision types through the public portal. The test waits up to six minutes
+for a portal response in this mode. Set `XDP_DBUS_TIMEOUT` in milliseconds to
+change the client timeout. The daemon has a separate startup limit.
 
 ## Coverage
 
@@ -67,12 +67,12 @@ revocation with active and queued inference, and post-cancellation streaming
 recovery. GPU runtimes, failed permission persistence and model installation
 are not covered.
 
-The harness uses a private bus with no service activation directories, temporary
+The stack test uses a private bus with no service activation directories, temporary
 HOME/XDG/Aileron paths, a memory GSettings backend, and no inherited Aileron
 permission bypasses. It starts and stops its own services only. Run as an ordinary
 user with working rootless crun, or inside a disposable privileged CI container.
 The CI container needs nested namespaces for crun; no host services are installed
-or restarted. Stack process logs are printed on failure.
+or restarted. The test prints the process logs on failure.
 
 CI uses `--privileged --cgroupns=private` and wraps the real-stack command with
 `ci_cgroups.py`. Docker initially puts PID 1 and exec processes at the cgroup
@@ -109,10 +109,9 @@ python3 -B -m unittest discover -s tests/portal -p 'test_*.py'
 python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
 
-CI always passes `--check-cancellation`. The check pauses only the stub found under
-the harness daemon, checks its executable inode, and uses a pidfd to signal it
-safely. It waits for queued bytes in the stub's input pipe before closing the public
-request, then requires the payload pidfd to report process exit. This avoids racing
-the stub's immediate token output and verifies that cancellation terminates the
-payload, not just the crun supervisor. Cleanup resumes the stub even on failure.
+CI always passes `--check-cancellation`. The test finds the stub under its own
+daemon, checks the executable inode, and uses a pidfd to pause the stub before
+it can emit tokens. Once bytes reach the stub's input pipe, the test closes the
+public request. It checks the stub's pidfd to confirm that the payload exited.
+Cleanup resumes the stub even on failure.
 Omitting the flag runs the other lifecycle checks and reports cancellation as not run.

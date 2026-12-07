@@ -1,8 +1,13 @@
-# Stub Runtime
+# Stub runtime
 
-This runtime implements the Aileron runtime Varlink protocol without loading a model. It is intended for end-to-end tests of the daemon, portal, and clients.
+Use the stub to test the daemon, portal and clients together without loading
+a model. It implements Aileron's runtime Varlink protocol.
 
-The stub supports the runtime Varlink request types with deterministic fake responses, including `generate`, `generate_structured`, `embed`, `transcribe`, `synthesize`, `describe`, `ocr`, `detect`, `segment`, and `depth`. Synthesis returns deterministic 24 kHz mono `s16le` PCM in multiple frame-aligned chunks followed by a terminal event, so callers can test streaming and WAV output without model weights.
+The stub returns deterministic responses for requests including `generate`,
+`generate_structured`, `embed`, `transcribe`, `synthesize`, `describe`, `ocr`,
+`detect`, `segment` and `depth`. To test streaming or WAV output, call
+`synthesize`. It sends 24 kHz mono `s16le` PCM in frame-aligned chunks,
+then sends a terminal event.
 
 Run all commands below from the repository root.
 
@@ -26,7 +31,7 @@ The project also publishes this runtime to GHCR from the runtime image workflow:
 podman pull ghcr.io/<owner>/aileron-runtime-stub:cpu
 ```
 
-## Runtime Manifest
+## Runtime manifest
 
 Publish the image ref through a runtime manifest file such as `/usr/share/aileron/manifests/runtimes/stub.json`:
 
@@ -39,6 +44,6 @@ Publish the image ref through a runtime manifest file such as `/usr/share/ailero
 }
 ```
 
-## Model Profile
+## Model profile
 
 The stub needs no model files. Use a model manifest with an empty `artifacts` list. The [portal integration tests](../../tests/portal/README.md) run the stub with a private frontend and daemon.

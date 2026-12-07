@@ -3440,14 +3440,16 @@ fn read_media_file(
     let mut data = vec![0; size];
     file.read_exact(&mut data)
         .map_err(|e| format!("failed to read media path {path}: {e}"))?;
-    // Direct Varlink files need not be sealed. Reject growth rather than returning
-    // a truncated payload or allocating beyond the size we reserved.
-    match file.read_exact(&mut [0; 1]) {
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
-        Err(e) => return Err(format!("failed to read media path {path}: {e}")),
-        Ok(()) => return Err(format!("media path {path} changed size while reading")),
-    }
+    verify_media_eof(file, path)?;
     Ok(data)
+}
+
+fn verify_media_eof(mut file: std::fs::File, path: &str) -> Result<(), String> {
+    match file.read_exact(&mut [0; 1]) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(()),
+        Err(e) => Err(format!("failed to read media path {path}: {e}")),
+        Ok(()) => Err(format!("media path {path} changed size while reading")),
+    }
 }
 
 #[cfg(test)]

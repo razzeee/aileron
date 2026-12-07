@@ -9,7 +9,6 @@ varlink      = { workspace = true }
 serde        = { workspace = true }
 serde_derive = "1"
 serde_json   = { workspace = true }
-anyhow       = { workspace = true }
 
 [build-dependencies]
 varlink_generator = { workspace = true }

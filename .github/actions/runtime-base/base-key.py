@@ -1,5 +1,3 @@
-"""Hash the runtime-base recipe and its inputs independently of engine stages."""
-
 import hashlib
 import json
 import os

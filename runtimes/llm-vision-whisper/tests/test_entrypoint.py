@@ -1,5 +1,3 @@
-"""Exercise dispatch without loading models or replacing installed binaries."""
-
 import os
 from pathlib import Path
 import subprocess
