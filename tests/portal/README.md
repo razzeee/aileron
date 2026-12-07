@@ -24,6 +24,26 @@ three decision types through the public portal. The test waits up to six minutes
 for a portal response in this mode. Set `XDP_DBUS_TIMEOUT` in milliseconds to
 change the client timeout. The daemon has a separate startup limit.
 
+## Portal latency
+
+Open the **Portal latency** check on a pull request to compare its proposed
+merge with its base. The client times each `StreamResponse` call until it
+receives the first nonempty `TokenReceived` signal and the final response.
+Both revisions run on the same machine. The first call in each fresh stack
+includes CPU stub startup. The next five calls reuse the session.
+The summary shows the median and range for cold and warm calls separately.
+A positive percentage means the proposed merge was slower. Timing differences
+do not fail the check.
+
+To compare two local builds, use the same prerequisites as `stack.py`:
+
+```sh
+python3 tests/portal/portal_latency.py \
+  --base BASE_FRONTEND_BUILD BASE_BIN_DIR \
+  --merge NEW_FRONTEND_BUILD NEW_BIN_DIR \
+  --summary report.md
+```
+
 ## Coverage
 
 `run_frontend.py` executes the existing `test_model_portals.py` suite,

@@ -91,6 +91,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--latency-json", type=Path, metavar="FILE",
+                        help="only measure cold and warm public streaming requests against the stub")
     parser.add_argument(
         "--check-cancellation",
         action="store_true",
@@ -99,6 +101,8 @@ def main():
     parser.add_argument("--systemone", nargs=2, type=Path, metavar=("MODEL_DIR", "ROOTFS"),
                         help="also install and exercise the real CPU classifier using local artifacts")
     args = parser.parse_args()
+    if args.latency_json and (args.systemone or args.check_cancellation):
+        parser.error("--latency-json runs only the CPU stub benchmark")
     build = args.build_dir.resolve()
     binaries = args.bin_dir.resolve()
     source = Path(__file__).resolve().parents[2] / "xdg-desktop-portal"
@@ -244,7 +248,7 @@ def main():
             (data / "models").mkdir()
             (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
             (rootfs.parent / "localhost_systemone_cpu").symlink_to(classifier_rootfs)
-        else:
+        elif not args.latency_json:
             def get_info_response(interfaces):
                 reply = json.dumps({"parameters": {
                     "vendor": "Test",
@@ -338,6 +342,22 @@ def main():
             if args.systemone:
                 installation = management("aileron.Models.InstallManifest", profile_id="elephant-1-q4-k-m", timeout=600)
                 assert installation["auto_assigned"] == ["language.classify"], installation
+            if args.latency_json:
+                from portal_latency import measure
+
+                management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                           capability="language.generate", allowed=True)
+                created = create_session(bus, "latency")
+                assert created.response == 0, created
+                session = xdp.Session.from_response(bus, created)
+                daemon_log = root / "daemon.log"
+                ready_event = 'event="runtime_ready"'
+                assert ready_event not in daemon_log.read_text(), "stub already warm before first request"
+                samples = measure(bus, interface, session, xdp, dbus)
+                assert daemon_log.read_text().count(ready_event) == 1, "expected one stub startup across all requests"
+                session.session_interface.Close(timeout=5)
+                args.latency_json.write_text(json.dumps(samples) + "\n")
+                return
             for task in [*generation_tasks, "language.classify"]:
                 denied = create_session(bus, task.replace(".", "_"), task=task)
                 assert denied is not None and denied.response == 2, denied
