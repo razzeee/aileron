@@ -22,7 +22,7 @@ use crate::container::{
 use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
 use crate::request_execution::{self, ActiveContainerRequest, RequestCancellation};
-use crate::state::{AdmissionError, PromptInput, SharedState};
+use crate::state::{AdmissionError, ParentRequest, PromptInput, SharedState};
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects.
 use aileron_varlink::aileron_Inference::{
     AudioChunk, Call_CancelActiveRequest, Call_CreateSession, Call_EndSession,
@@ -209,6 +209,11 @@ impl VarlinkInterface for InferenceHandler {
     ) -> varlink::Result<()> {
         if !guided && (!fields.is_empty() || !tools.is_empty()) {
             return call.reply_invalid_input("fields and tools require guided=true".into());
+        }
+        if !guided && options.response_schema.is_some() {
+            return call.reply_invalid_generation_options(
+                "response_schema requires guided generation".into(),
+            );
         }
         match self.rt.block_on(generation::measure(
             &self.state,
@@ -444,11 +449,43 @@ impl VarlinkInterface for InferenceHandler {
         instructions: String,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            match create_session_record(&self.state, app_id, use_case, instructions).await {
+            match create_session_record(&self.state, app_id, use_case, instructions, None).await {
                 Ok((session_id, profile_id)) => {
                     let result = call.reply(session_id.clone(), profile_id, Some(true));
                     if result.is_err() {
                         self.state.0.lock().await.remove_session(&session_id);
+                    }
+                    result
+                }
+                Err(error) => error.reply(call),
+            }
+        })
+    }
+
+    fn create_spoken_reply(
+        &self,
+        call: &mut dyn aileron_varlink::inference::Call_CreateSpokenReply,
+        app_id: String,
+        language_session_id: String,
+        request_number: i64,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            match create_session_record(
+                &self.state,
+                app_id,
+                "speech.synthesize".into(),
+                String::new(),
+                Some(ParentRequest {
+                    session_id: language_session_id,
+                    request_number,
+                }),
+            )
+            .await
+            {
+                Ok((id, _)) => {
+                    let result = call.reply(id.clone());
+                    if result.is_err() {
+                        self.state.0.lock().await.remove_session(&id);
                     }
                     result
                 }
@@ -837,10 +874,9 @@ impl VarlinkInterface for InferenceHandler {
         }
         self.rt.block_on(async {
             let mut guard = self.state.0.lock().await;
-            let Some(session) = guard.sessions.get_mut(&session_id) else {
+            if !guard.cancel_request(&session_id, request_number) {
                 return call.reply_session_not_found(session_id);
-            };
-            session.numbered_requests.cancel(request_number);
+            }
             drop(guard);
             call.reply()
         })
@@ -970,8 +1006,27 @@ async fn create_session_record(
     app_id: String,
     use_case: String,
     instructions: String,
+    spoken_parent: Option<ParentRequest>,
 ) -> Result<(String, String), SessionAdmissionError> {
     let mut guard = state.0.lock().await;
+    if let Some(link) = &spoken_parent {
+        let parent = guard
+            .sessions
+            .get(&link.session_id)
+            .filter(|s| s.app_id == app_id)
+            .ok_or_else(|| SessionAdmissionError::SessionNotFound(link.session_id.clone()))?;
+        if !is_language_generation_use_case(&parent.use_case)
+            || !parent.numbered_requests.can_link(link.request_number)
+            || guard
+                .sessions
+                .values()
+                .any(|s| s.spoken_parent == spoken_parent)
+        {
+            return Err(SessionAdmissionError::InvalidInput(
+                "invalid spoken reply request".into(),
+            ));
+        }
+    }
 
     if app_id.trim().is_empty() {
         return Err(SessionAdmissionError::InvalidInput(
@@ -1004,6 +1059,7 @@ async fn create_session_record(
 
     let session_id = Uuid::new_v4().to_string();
     let session = crate::state::Session {
+        spoken_parent,
         prompt_grants: Default::default(),
         numbered_requests: Default::default(),
         cancellation: Default::default(),

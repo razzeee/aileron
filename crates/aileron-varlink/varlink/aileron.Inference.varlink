@@ -158,6 +158,7 @@ method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability
 
 # Create an inference session with stable system instructions.
 method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
+method CreateSpokenReply(app_id: string, language_session_id: string, request_number: int) -> (session_id: string)
 
 # Optionally start the container for the session's assigned profile before the
 # first user-visible response. First inference also starts it on demand; Prewarm
@@ -173,6 +174,7 @@ method EnableAudioInput(session_id: string, input_json: string, media_count: int
 # input_json is either content-part shorthand or a role-message array. A role-message
 # array is [{"role":"user|assistant|system|tool","content":[parts...]}].
 # media_paths contains readable request-scoped media paths referenced by fd_index.
+# With response_schema, stream structured snapshots without starting or replacing a guided tool turn.
 method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 
 # Stream schema-valid guided output snapshots and tool calls as generation events.

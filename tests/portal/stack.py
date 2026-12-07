@@ -8,6 +8,7 @@ import argparse
 import base64
 import wave
 from contextlib import ExitStack
+import itertools
 import json
 import os
 from pathlib import Path
@@ -150,6 +151,7 @@ def main():
             XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="Language1,SpokenLanguage1,Vision1",
             XDG_DESKTOP_PORTAL_TEST_APP_INFO_KIND="host",
             XDG_DESKTOP_PORTAL_TEST_HOST_APPID=app_id,
+            XDP_VALIDATE_ICON=str(build / "desktop-portal/xdg-desktop-portal-validate-icon"),
         )
         processes = []
 
@@ -231,6 +233,24 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        mixed_rootfs = runtime_rootfs("aileron_mixed_ci")
+        copy_trusted_executable(stub, mixed_rootfs, "stub")
+        copy_trusted_executable(Path("/bin/bash"), mixed_rootfs, "bin/bash")
+        entrypoint = mixed_rootfs / "entrypoint"
+        entrypoint.write_text("#!/bin/bash\n"
+                              """echo '[aileron-runtime-metadata] {"image_prompts":true,"audio_prompts":true}' >&2\n"""
+                              "exec /stub\n")
+        entrypoint.chmod(0o755)
+        mixed_profile = dict(profile, profile_id="ci-mixed", use_cases=["language.analyze"],
+                             runtime_images=[dict(variant="cpu", image_ref="aileron/mixed:ci")])
+        (data / "profiles/ci-mixed.json").write_text(json.dumps(mixed_profile))
+        assignments["language.analyze"] = "ci-mixed"
+        speech_rootfs = runtime_rootfs("aileron_speech_ci")
+        copy_trusted_executable(stub, speech_rootfs, "entrypoint")
+        speech_profile = dict(profile, profile_id="ci-speech", runtime_id="tts-vits", use_cases=["speech.synthesize"],
+                              runtime_images=[dict(variant="cpu", image_ref="aileron/speech:ci")])
+        (data / "profiles/ci-speech.json").write_text(json.dumps(speech_profile))
+        assignments["speech.synthesize"] = "ci-speech"
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
@@ -534,6 +554,80 @@ def main():
             ), tokens
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
 
+            images = []
+            match = bus.add_signal_receiver(
+                lambda *event: images.append(event), signal_name="ImageReceived",
+                dbus_interface=interface.dbus_interface, bus_name="org.freedesktop.portal.Desktop",
+                path="/org/freedesktop/portal/desktop",
+            )
+            stack.callback(match.remove)
+            opened = create_session(bus, "mixed", task="language.analyze")
+            assert opened.response == 0, opened
+            mixed_session = xdp.Session.from_response(bus, opened)
+            def mixed_request(request, method):
+                parts = [{"type": "input_audio", "fd_index": 0, "mime_type": "audio/wav"},
+                         {"type": "input_text", "text": "compare"},
+                         {"type": "input_image", "fd_index": 1, "mime_type": "Image/PnG"}]
+                with ExitStack() as media:
+                    fds = dbus.Array([], signature="h")
+                    for path in (wav, image):
+                        fd = os.memfd_create(path.name, os.MFD_ALLOW_SEALING)
+                        media.callback(os.close, fd)
+                        os.write(fd, path.read_bytes())
+                        fds.append(dbus.types.UnixFd(fd))
+                    return request.call(method, session_handle=mixed_session.handle, input_json=json.dumps(parts),
+                                        media_fds=fds, options={})
+            annotation = xdp.Request(bus, interface)
+            reply = mixed_request(annotation, "StreamAnnotate")
+            assert reply is not None and reply.response == 0, reply
+            assert tuple(tokens[-1]) == (annotation.handle, mixed_session.handle, "stub", True), tokens[-1]
+            [(handle, owner, mime, output)] = images
+            assert (handle, owner, mime) == (annotation.handle, mixed_session.handle, "image/svg+xml")
+            with os.fdopen(output.take(), "rb") as document:
+                svg = document.read()
+                assert base64.b64encode(image.read_bytes()) in svg and b"<rect " in svg
+            print("PASS: one Language1 request returns text and an annotated screenshot")
+
+            management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                       capability="speech.synthesize", allowed=True)
+            chunks = []
+            match = bus.add_signal_receiver(
+                lambda *event: chunks.append(event), signal_name="AudioReceived",
+                dbus_interface=interface.dbus_interface, bus_name="org.freedesktop.portal.Desktop",
+                path="/org/freedesktop/portal/desktop",
+            )
+            stack.callback(match.remove)
+            spoken = xdp.Request(bus, interface)
+            reply = mixed_request(spoken, "StreamSpokenResponse")
+            assert reply is not None and reply.response == 0, reply
+            answer = [event for event in tokens if event[0] == spoken.handle]
+            assert answer[-1][3] and "[audio] compare [image]" in "".join(event[2] for event in answer)
+            assert chunks and all(event[:2] == (spoken.handle, mixed_session.handle) for event in chunks)
+            assert chunks[0][2] and not chunks[-1][2] and chunks[-1][-1]
+            mixed_session.session_interface.Close(timeout=5)
+            print("PASS: one Language1 request returns answer text and synthesized PCM")
+            if args.check_cancellation:
+                with ExitStack() as stopped:
+                    pid, pidfd = stop_stub(stopped, daemon.pid, speech_rootfs / "entrypoint")
+                    cancelled = xdp.Request(bus, interface)
+                    handle = interface.StreamSpokenResponse(
+                        session.handle, '[{"type":"input_text","text":"stop speaking"}]',
+                        dbus.Array([], signature="h"), {"handle_token": cancelled.handle_token},
+                    )
+                    assert handle == cancelled.handle
+                    wait_for(lambda: runtime_has_input(pid))
+                    cancelled.request_interface.Close(timeout=5)
+                    exited = select.poll()
+                    exited.register(pidfd, select.POLLIN)
+                    assert exited.poll(5000), "closing the spoken reply did not stop synthesis"
+                retry = xdp.Request(bus, interface)
+                reply = retry.call("StreamSpokenResponse", session_handle=session.handle,
+                                   input_json='[{"type":"input_text","text":"speak again"}]',
+                                   media_fds=dbus.Array([], signature="h"), options={})
+                assert reply is not None and reply.response == 0 and chunks[-1][0] == retry.handle
+                assert chunks[-1][-1] and not any(event[0] == cancelled.handle for event in chunks)
+                print("PASS: closing a spoken reply stops synthesis; the same session speaks again")
+
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
                 events = guided_events[name] = []
@@ -591,6 +685,34 @@ def main():
                     assert "summary" in json.loads(str(events[-1][2])), events
                     assert not guided_events["GuidedToolCallsReceived"], guided_events
             print("PASS: guided snapshots, terminal tool calls and tool-result continuation through the real stub")
+
+            turn = dict(session_handle=session.handle, prompt="Summarize the lookup result",
+                        media_fds=dbus.Array([], signature="h"))
+            request = xdp.Request(bus, interface)
+            reply = request.call("StreamRespondGuided", **turn, fields=fields, tools=tools, options={})
+            assert reply is not None and reply.response == 0, reply
+            handle, owner, calls, done = guided_events["GuidedToolCallsReceived"][-1]
+            assert (handle, owner, done) == (request.handle, session.handle, True)
+            [(call_id, name, _)] = calls
+            assert name == "lookup", calls
+            with os.fdopen(os.memfd_create("screenshot", os.MFD_ALLOW_SEALING), "wb", buffering=0) as png:
+                png.write(image.read_bytes())
+                annotation = xdp.Request(bus, interface)
+                reply = annotation.call("StreamAnnotate", session_handle=session.handle, input_json=image_input,
+                                        media_fds=dbus.Array([dbus.types.UnixFd(png.fileno())], signature="h"),
+                                        options={})
+            assert reply is not None and reply.response == 0, reply
+            assert images[-1][:3] == (annotation.handle, session.handle, "image/svg+xml")
+            os.close(images[-1][3].take())
+            request = xdp.Request(bus, interface)
+            reply = request.call("StreamSubmitToolResultsGuided", **turn,
+                                 results=dbus.Array([(call_id, "lookup complete", '{"ok":true}')], signature="(sss)"),
+                                 fields=fields, tools=tools, options={})
+            assert reply is not None and reply.response == 0, reply
+            handle, owner, snapshot, done = guided_events["GuidedSnapshotReceived"][-1]
+            assert (handle, owner, done) == (request.handle, session.handle, True)
+            assert "summary" in json.loads(snapshot), snapshot
+            print("PASS: annotation preserves a pending tool call on the same language session")
 
             for portal, task, method, signal_name, fd_key, contents, expected in (
                 ("experimental.SpokenLanguage1", "speech.transcribe", "StreamTranscribe",
@@ -924,6 +1046,42 @@ def main():
                 "PASS: persisted revocation invalidates existing sessions; "
                 "regrant permits new sessions but does not revive old handles"
             )
+            if args.check_cancellation:
+                for capability, runtime in itertools.product(
+                    ("speech.synthesize", "language.generate"), (rootfs, speech_rootfs)
+                ):
+                    response = create_session(bus, "spoken_revocation")
+                    assert response.response == 0, response
+                    owner_session = xdp.Session.from_response(bus, response)
+                    params = dict(session_handle=owner_session.handle,
+                                  input_json='[{"type":"input_text","text":"read aloud"}]',
+                                  media_fds=dbus.Array([], signature="h"))
+                    reply = xdp.Request(bus, interface).call("StreamSpokenResponse", **params, options={})
+                    assert reply.response == 0, reply
+                    with ExitStack() as stopped:
+                        pid, pidfd = stop_stub(stopped, daemon.pid, runtime / "entrypoint")
+                        pending = [xdp.Request(bus, interface) for _ in range(2)]
+                        for request in pending:
+                            handle = interface.StreamSpokenResponse(
+                                owner_session.handle, params["input_json"], params["media_fds"],
+                                {"handle_token": request.handle_token},
+                            )
+                            assert handle == request.handle
+                        wait_for(lambda: runtime_has_input(pid))
+                        management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                                   capability=capability, allowed=False)
+                        exited = select.poll()
+                        exited.register(pidfd, select.POLLIN)
+                        assert exited.poll(5000), f"{capability} revocation left the other phase running"
+                        xdp.wait_for(lambda: all(req.response is not None for req in pending))
+                        assert all(req.response.response != 0 for req in pending)
+                        assert not any(event[0] == pending[1].handle for event in tokens + chunks)
+                    management("aileron.Permissions.SetAppPermission", app_id=app_id,
+                               capability=capability, allowed=True)
+                    reply = xdp.Request(bus, interface).call("StreamSpokenResponse", **params, options={})
+                    assert reply.response != 0 and "SessionNotFound" in str(reply.results), reply
+                    owner_session.session_interface.Close(timeout=5)
+                print("PASS: either grant stops the other phase and rejects queued spoken replies")
             response = create_session(bus, "shutdown")
             assert response.response == 0
             frontend.send_signal(signal.SIGHUP)

@@ -148,6 +148,23 @@ pub enum TextEvent {
     Token { text: String, done: bool },
 }
 
+pub enum SpokenReplyEvent {
+    Text(TextEvent),
+    /// Interleaved signed 16-bit little-endian PCM. The terminal chunk is empty.
+    Audio {
+        pcm: Vec<u8>,
+        sample_rate: u32,
+        channels: u32,
+        done: bool,
+    },
+}
+
+pub struct AnnotatedReply {
+    pub answer: String,
+    /// A sealed, self-contained SVG document.
+    pub image: File,
+}
+
 #[derive(Default)]
 pub struct GuidedInput<'a> {
     pub prompt: &'a str,
@@ -162,13 +179,11 @@ pub enum GuidedOutput {
     ToolCalls(Vec<ToolCall>),
 }
 
-impl GuidedInput<'_> {
-    fn media_fds(&self) -> Result<Vec<Fd<'static>>> {
-        self.media
-            .iter()
-            .map(|file| Ok(Fd::from(file).try_to_owned()?))
-            .collect()
-    }
+fn media_fds(media: &[File]) -> Result<Vec<Fd<'static>>> {
+    media
+        .iter()
+        .map(|file| Ok(Fd::from(file).try_to_owned()?))
+        .collect()
 }
 
 pub struct ReasoningCapabilities {
@@ -246,6 +261,20 @@ impl Session {
             .try_into()?)
     }
 
+    async fn generation_request(
+        &self,
+        method: &'static str,
+        input_json: &str,
+        media: &[File],
+        options: Options,
+    ) -> Result<Request> {
+        let files = media_fds(media)?;
+        self.request(method, options, |o| {
+            (self.handle.path.clone(), input_json.to_owned(), files, o)
+        })
+        .await
+    }
+
     pub async fn respond(
         &self,
         input_json: &str,
@@ -253,16 +282,54 @@ impl Session {
         options: Options,
         receive: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<Options> {
-        let files = media
-            .iter()
-            .map(|file| Fd::from(file).try_to_owned())
-            .collect::<Result<Vec<_>, _>>()?;
         let request = self
-            .request("StreamResponse", options, |o| {
-                (self.handle.path.clone(), input_json.to_owned(), files, o)
-            })
+            .generation_request("StreamResponse", input_json, media, options)
             .await?;
         self.text(request, "TokenReceived", receive).await
+    }
+
+    /// Answer a question and highlight regions of the prompt's PNG screenshot.
+    /// Requires Language1 version 4.
+    pub async fn annotate(
+        &self,
+        input_json: &str,
+        media: &[File],
+        options: Options,
+    ) -> Result<AnnotatedReply> {
+        let request = self
+            .generation_request("StreamAnnotate", input_json, media, options)
+            .await?;
+        let mut image = None;
+        let (reply, _) = request
+            .stream(Some(Duration::from_secs(10)), |member, msg, request| {
+                if member == "ImageReceived" {
+                    let (id, session, mime, fd): (
+                        OwnedObjectPath,
+                        OwnedObjectPath,
+                        String,
+                        zbus::OwnedFd,
+                    ) = msg.body().deserialize()?;
+                    if id == *request && session == self.handle.path {
+                        anyhow::ensure!(
+                            mime == "image/svg+xml" && image.is_none(),
+                            "unexpected annotation image"
+                        );
+                        image = Some(File::from(std::os::fd::OwnedFd::from(fd)));
+                    }
+                } else if member == "TokenReceived"
+                    && let Some((answer, true)) = self.chunk::<String>(msg, request)?
+                {
+                    return Ok(Some(AnnotatedReply {
+                        answer,
+                        image: image
+                            .take()
+                            .context("annotation answer arrived without an image")?,
+                    }));
+                }
+                Ok(None)
+            })
+            .await?;
+        Ok(reply)
     }
 
     pub async fn transcribe(
@@ -280,6 +347,53 @@ impl Session {
         self.text(request, "TranscriptionReceived", receive).await
     }
 
+    /// Stream a text answer followed by its speech synthesis in one Language1 v5 request.
+    pub async fn respond_spoken(
+        &self,
+        input_json: &str,
+        media: &[File],
+        options: Options,
+        mut receive: impl FnMut(SpokenReplyEvent) -> Result<()>,
+    ) -> Result<Options> {
+        let request = self
+            .generation_request("StreamSpokenResponse", input_json, media, options)
+            .await?;
+        let (_, values) = request
+            .stream(Some(Duration::from_secs(10)), |member, msg, request| {
+                if member == "AudioReceived" {
+                    let (id, session, pcm, sample_rate, channels, format, done): (
+                        OwnedObjectPath,
+                        OwnedObjectPath,
+                        Vec<u8>,
+                        u32,
+                        u32,
+                        String,
+                        bool,
+                    ) = msg.body().deserialize()?;
+                    if id == *request && session == self.handle.path {
+                        anyhow::ensure!(
+                            format == "s16le",
+                            "unsupported spoken reply sample format"
+                        );
+                        receive(SpokenReplyEvent::Audio {
+                            pcm,
+                            sample_rate,
+                            channels,
+                            done,
+                        })?;
+                        return Ok(done.then_some(()));
+                    }
+                } else if let Some(event) =
+                    self.text_event("TokenReceived", member, msg, request)?
+                {
+                    receive(SpokenReplyEvent::Text(event))?;
+                }
+                Ok(None)
+            })
+            .await?;
+        Ok(values)
+    }
+
     async fn text(
         &self,
         request: Request,
@@ -288,26 +402,41 @@ impl Session {
     ) -> Result<Options> {
         let (_, values) = request
             .stream(None, |member, msg, request| {
-                if member == signal {
-                    if let Some((text, done)) = self.chunk::<String>(msg, request)? {
-                        receive(TextEvent::Token { text, done })?;
-                        return Ok(done.then_some(()));
-                    }
-                } else if matches!(member, "ModelLoading" | "ReasoningReceived") {
-                    let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =
-                        msg.body().deserialize()?;
-                    if id == *request && session == self.handle.path {
-                        receive(if member == "ModelLoading" {
-                            TextEvent::Loading(text)
-                        } else {
-                            TextEvent::Reasoning(text)
-                        })?;
-                    }
+                if let Some(event) = self.text_event(signal, member, msg, request)? {
+                    let done = matches!(event, TextEvent::Token { done: true, .. });
+                    receive(event)?;
+                    return Ok(done.then_some(()));
                 }
                 Ok(None)
             })
             .await?;
         Ok(values)
+    }
+
+    fn text_event(
+        &self,
+        signal: &str,
+        member: &str,
+        msg: &Message,
+        request: &OwnedObjectPath,
+    ) -> Result<Option<TextEvent>> {
+        if member == signal {
+            return Ok(self
+                .chunk::<String>(msg, request)?
+                .map(|(text, done)| TextEvent::Token { text, done }));
+        }
+        if matches!(member, "ModelLoading" | "ReasoningReceived") {
+            let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =
+                msg.body().deserialize()?;
+            if id == *request && session == self.handle.path {
+                return Ok(Some(if member == "ModelLoading" {
+                    TextEvent::Loading(text)
+                } else {
+                    TextEvent::Reasoning(text)
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn chunk<T: for<'de> Deserialize<'de> + Type>(
@@ -330,7 +459,7 @@ impl Session {
             input.tool_results.is_none(),
             "cannot measure a tool continuation"
         );
-        let files = input.media_fds()?;
+        let files = media_fds(input.media)?;
         let mut result = self
             .request("MeasureRequest", options, |o| {
                 (
@@ -368,7 +497,7 @@ impl Session {
         options: Options,
         mut snapshot: impl FnMut(&str) -> Result<()>,
     ) -> Result<GuidedOutput> {
-        let files = input.media_fds()?;
+        let files = media_fds(input.media)?;
         let path = self.handle.path.clone();
         let request = if let Some(results) = input.tool_results {
             self.request("StreamSubmitToolResultsGuided", options, |o| {

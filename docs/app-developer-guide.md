@@ -121,6 +121,39 @@ Images accept `image/png` or `image/jpeg`. Use `{"type":"input_audio","fd_index"
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 
+### Return an annotated screenshot
+
+On Language1 version 4 or newer, call `StreamAnnotate` with the same arguments
+as `StreamResponse`. Pass one PNG screenshot as `input_image` and set `fd_index`
+to its position in `media_fds`.
+The PNG must fit both limits: 7 MiB and 33,554,432 pixels. Use text or audio
+to ask what to highlight. For example, "Which button opens preferences?
+Highlight it." The same image and audio grants apply as for `StreamResponse`.
+
+In Rust, `Session::annotate` returns the answer and an open image file together.
+On D-Bus, subscribe before calling and match both the request and session
+handles. `ImageReceived` delivers a self-contained `image/svg+xml` document
+in a sealed file descriptor.
+The final `TokenReceived` contains the text answer. Wait for a successful
+`Request::Response` before using the pair. The image contains the original PNG.
+The model selects the rectangles and can leave the screenshot unmarked.
+
+### Return a spoken answer
+
+On Language1 version 5 or newer, `StreamSpokenResponse` takes the same arguments
+as `StreamResponse`. The caller also needs SpokenLanguage1 access and the user's
+`speech.synthesize` grant. The portal checks speech access before generating
+the answer, then uses the assigned speech profile's default voice to read it.
+The voice reads only the answer text. The answer must fit within 16 KiB of UTF-8.
+
+Rust apps can call `Session::respond_spoken` and handle text and audio events.
+On D-Bus, listen for `TokenReceived` and `AudioReceived` on **Language1** for
+the same request and language session. The last text event ends the text stream.
+Audio chunks are interleaved signed 16-bit little-endian PCM with a sample rate
+and channel count. An empty final chunk ends the audio stream. Check
+`Request::Response` for success. Synthesis can fail after the text arrives.
+Closing the request cancels whichever phase is running.
+
 ## Guided output
 
 Use guided generation when the app needs structured data. The portal API accepts field guides and the daemon converts them to a JSON Schema used by the runtime protocol.

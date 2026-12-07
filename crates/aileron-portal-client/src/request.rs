@@ -242,7 +242,7 @@ impl Request {
             let message = if let Some(deadline) = deadline {
                 tokio::time::timeout_at(deadline, next)
                     .await
-                    .context("vision depth request completed without a depth signal")?
+                    .context("portal request completed without its output signal")?
             } else {
                 next.await
             }

@@ -151,6 +151,7 @@ mod tests {
 
     fn session(session_id: &str, profile_id: &str) -> Session {
         Session {
+            spoken_parent: None,
             prompt_grants: Default::default(),
             numbered_requests: Default::default(),
             cancellation: Default::default(),

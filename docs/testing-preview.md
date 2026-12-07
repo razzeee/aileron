@@ -4,7 +4,7 @@ Use a disposable GNOME login or a virtual machine. The RPM installs
 system-wide, but the patched portal runs only in the test login.
 
 Download the host RPM,
-`xdg-desktop-portal` and `aileron-demo.flatpak` from the
+`xdg-desktop-portal`, `xdg-desktop-portal-validate-icon` and `aileron-demo.flatpak` from the
 [same prerelease](https://github.com/razzeee/aileron/releases) into an empty
 directory. Run the commands from that directory.
 
@@ -23,8 +23,10 @@ system portal. Leave the preview portal running in this terminal.
 
 ```sh
 install -Dm755 ./xdg-desktop-portal ~/.local/libexec/aileron-preview/xdg-desktop-portal
+install -Dm755 ./xdg-desktop-portal-validate-icon ~/.local/libexec/aileron-preview/xdg-desktop-portal-validate-icon
 systemctl --user stop xdg-desktop-portal.service
-XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
+XDP_VALIDATE_ICON="$HOME/.local/libexec/aileron-preview/xdg-desktop-portal-validate-icon" \
+  XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL="${XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL:+$XDG_DESKTOP_PORTAL_ENABLE_EXPERIMENTAL,}Language1,SpokenLanguage1,Vision1" \
   ~/.local/libexec/aileron-preview/xdg-desktop-portal --replace
 ```
 
@@ -53,6 +55,7 @@ systemctl --user start xdg-desktop-portal.service
 systemctl --user stop aileron-daemon
 flatpak uninstall --user io.github.razzeee.aileron.Demo
 rm ~/.local/libexec/aileron-preview/xdg-desktop-portal
+rm ~/.local/libexec/aileron-preview/xdg-desktop-portal-validate-icon
 sudo dnf remove aileron
 ```
 

@@ -32,9 +32,11 @@ jobs:
         run: |
           meson setup target/xdp xdg-desktop-portal --prefix=/usr --buildtype=release \
             -Dtests=disabled -Dman-pages=disabled -Ddocumentation=disabled
-          meson compile -C target/xdp desktop-portal/xdg-desktop-portal:executable
+          meson compile -C target/xdp desktop-portal/xdg-desktop-portal:executable \
+            desktop-portal/xdg-desktop-portal-validate-icon:executable
           mkdir -p dist
           install -s target/xdp/desktop-portal/xdg-desktop-portal dist/
+          install -s target/xdp/desktop-portal/xdg-desktop-portal-validate-icon dist/
           dist/xdg-desktop-portal --version
           cp target/preview/rpmbuild/RPMS/x86_64/*.rpm dist/
       - uses: actions/upload-artifact@v7
@@ -94,6 +96,6 @@ jobs:
           guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/testing-preview.md"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --draft --prerelease --latest=false --title "Fedora 45 x86_64 preview ${tag#preview-}" \
-            --notes "Download all three files and follow the [Fedora tester guide]($guide)." \
-            dist/aileron-*.x86_64.rpm dist/xdg-desktop-portal dist/aileron-demo.flatpak
-          echo "Test the three draft attachments in a clean login using the [tester guide]($guide). After the summary succeeds and you restore the stock portal, select **Publish release** on the draft." >> "$GITHUB_STEP_SUMMARY"
+            --notes "Download all four files and follow the [Fedora tester guide]($guide)." \
+            dist/aileron-*.x86_64.rpm dist/xdg-desktop-portal dist/xdg-desktop-portal-validate-icon dist/aileron-demo.flatpak
+          echo "Test the draft attachments in a clean login using the [tester guide]($guide). After the summary succeeds and you restore the stock portal, select **Publish release** on the draft." >> "$GITHUB_STEP_SUMMARY"

@@ -134,24 +134,11 @@ async fn set_permission_with_sync(
         {
             return result;
         }
-        let mut removed = Vec::new();
-        if !allowed {
-            guard.sessions.retain(|_, session| {
-                if session.app_id == app_id
-                    && (crate::permissions::capability(&session.use_case) == capability
-                        || session
-                            .prompt_grants
-                            .iter()
-                            .any(|grant| grant.capability() == capability))
-                {
-                    session.cancellation.close();
-                    removed.push(session.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-        }
+        let removed = if allowed {
+            Vec::new()
+        } else {
+            guard.revoke_sessions(app_id, capability)
+        };
         (removed, result)
     };
     for session in removed {
@@ -283,6 +270,7 @@ mod tests {
             guard.sessions.insert(
                 id.into(),
                 crate::state::Session {
+                    spoken_parent: None,
                     prompt_grants: Default::default(),
                     numbered_requests: Default::default(),
                     cancellation: Default::default(),
@@ -296,6 +284,111 @@ mod tests {
                 },
             );
         }
+    }
+
+    fn link_speech_session(state: &mut crate::state::Inner) -> &mut crate::state::Session {
+        let speech = state.sessions.get_mut("queued").unwrap();
+        speech.use_case = "speech.synthesize".into();
+        speech.spoken_parent = Some(crate::state::ParentRequest {
+            session_id: "active".into(),
+            request_number: 1,
+        });
+        speech
+    }
+
+    #[tokio::test]
+    async fn stale_speech_revocation_does_not_cancel_newer_language_generation() {
+        use request_execution::RequestCancellation;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state();
+        populate_sessions(&state).await;
+        let mut guard = state.0.lock().await;
+        let language = guard.sessions.get_mut("active").unwrap();
+        let first = language.numbered_requests.admit(1).ok().unwrap();
+        let second = language.numbered_requests.admit(2).ok().unwrap();
+        let first = RequestCancellation::new(&language.cancellation, Some(first));
+        let second = RequestCancellation::new(&language.cancellation, Some(second));
+        link_speech_session(&mut guard);
+        drop(guard);
+
+        set_permission(
+            &state,
+            "app",
+            "speech.synthesize",
+            false,
+            &dir.path().join("permissions.json"),
+        )
+        .await
+        .unwrap();
+        let guard = state.0.lock().await;
+        assert!(first.is_cancelled());
+        assert!(!second.is_cancelled());
+        assert!(guard.sessions.contains_key("active"));
+        assert!(!guard.sessions.contains_key("queued"));
+    }
+
+    #[tokio::test]
+    async fn revoked_spoken_replies_stay_closed_after_regrant() {
+        use request_execution::RequestCancellation;
+
+        for (capability, generation_started) in [
+            ("speech.synthesize", false),
+            ("speech.synthesize", true),
+            ("language.generate", true),
+            ("language.audio_input", true),
+            ("vision.image_to_text", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("permissions.json");
+            let state = test_state();
+            populate_sessions(&state).await;
+            let mut guard = state.0.lock().await;
+            let language = guard.sessions.get_mut("active").unwrap();
+            language
+                .prompt_grants
+                .extend([PromptInput::Audio, PromptInput::Image]);
+            let scoped =
+                generation_started.then(|| language.numbered_requests.admit(1).ok().unwrap());
+            let generation = RequestCancellation::new(&language.cancellation, scoped);
+            let speech = link_speech_session(&mut guard);
+            let synthesis = RequestCancellation::new(&speech.cancellation, None);
+            drop(guard);
+
+            set_permission(&state, "app", capability, false, &path)
+                .await
+                .unwrap();
+            set_permission(&state, "app", capability, true, &path)
+                .await
+                .unwrap();
+            let guard = state.0.lock().await;
+            assert!(generation.is_cancelled() && synthesis.is_cancelled());
+            assert!(!guard.sessions.contains_key("active"));
+            assert!(!guard.sessions.contains_key("queued"));
+            assert!(!guard.sessions["other-app"].cancellation.is_closed());
+            assert!(!guard.sessions["other-case"].cancellation.is_closed());
+            assert_eq!(guard.permissions.check("app", capability), Some(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelling_spoken_reply_preserves_next_request_and_other_session() {
+        let state = test_state();
+        populate_sessions(&state).await;
+        let mut guard = state.0.lock().await;
+        let speech = link_speech_session(&mut guard);
+        let synthesis = speech.cancellation.clone();
+        assert!(guard.cancel_request("active", 1));
+        assert!(synthesis.is_closed());
+        assert!(!guard.sessions.contains_key("queued"));
+        let language = guard.sessions.get_mut("active").unwrap();
+        assert!(matches!(
+            language.numbered_requests.admit(1),
+            Err(crate::state::AdmissionError::Cancelled)
+        ));
+        assert!(language.numbered_requests.admit(2).is_ok());
+        assert!(!language.cancellation.is_closed());
+        assert!(!guard.sessions["cold"].cancellation.is_closed());
     }
 
     #[tokio::test]
@@ -454,6 +547,12 @@ mod tests {
 
     #[tokio::test]
     async fn denial_cancels_queued_work_before_it_can_cold_start() {
+        assert_denial_blocks_queued_runtime("language.generate", false).await;
+        assert_denial_blocks_queued_runtime("language.generate", true).await;
+        assert_denial_blocks_queued_runtime("speech.synthesize", true).await;
+    }
+
+    async fn assert_denial_blocks_queued_runtime(capability: &str, linked: bool) {
         use crate::profiles::RuntimeCandidate;
         use request_execution::RequestCancellation;
         use std::time::Duration;
@@ -462,6 +561,10 @@ mod tests {
         let path = dir.path().join("permissions.json");
         let state = test_state();
         populate_sessions(&state).await;
+        if linked {
+            let mut guard = state.0.lock().await;
+            link_speech_session(&mut guard);
+        }
         let mut pool = state.2.lock().await;
         pool.oci_store = dir.path().join("oci");
         pool.system_oci_store = dir.path().join("system-oci");
@@ -500,7 +603,7 @@ mod tests {
 
         tokio::time::timeout(
             Duration::from_secs(2),
-            set_permission(&state, "app", "language.generate", false, &path),
+            set_permission(&state, "app", capability, false, &path),
         )
         .await
         .unwrap()
