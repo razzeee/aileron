@@ -2469,26 +2469,24 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
             {
                 bail!("{path}: string length {} > maxLength {max}", s.len());
             }
-            check_enum(value, schema, path)?;
         }
         Some("number") | Some("integer") => {
-            let n = value.as_f64().with_context(|| {
+            let n = value.as_number().with_context(|| {
                 format!("{path}: expected number, got {}", value_type_name(value))
             })?;
-            if schema_type == Some("integer") && value.as_i64().is_none() {
+            if schema_type == Some("integer") && n.as_i128().is_none() {
                 bail!("{path}: expected integer, got non-integer number {n}");
             }
-            if let Some(min) = schema.get("minimum").and_then(|v| v.as_f64())
-                && n < min
+            if let Some(min) = schema.get("minimum").and_then(Value::as_number)
+                && compare_numbers(n, min).is_lt()
             {
                 bail!("{path}: {n} < minimum {min}");
             }
-            if let Some(max) = schema.get("maximum").and_then(|v| v.as_f64())
-                && n > max
+            if let Some(max) = schema.get("maximum").and_then(Value::as_number)
+                && compare_numbers(n, max).is_gt()
             {
                 bail!("{path}: {n} > maximum {max}");
             }
-            check_enum(value, schema, path)?;
         }
         Some("boolean") => {
             if !value.is_boolean() {
@@ -2501,17 +2499,46 @@ fn validate_value(value: &Value, schema: &Value, path: &str) -> Result<()> {
             }
         }
         Some(other) => bail!("{path}: unsupported schema type '{other}'"),
-        None => {
-            check_enum(value, schema, path)?;
-        }
+        None => {}
     }
 
     check_enum(value, schema, path)
 }
 
+pub(crate) fn compare_numbers(
+    a: &serde_json::Number,
+    b: &serde_json::Number,
+) -> std::cmp::Ordering {
+    fn compare_integer_to_float(integer: i128, float: f64) -> std::cmp::Ordering {
+        integer.cmp(&(float.floor() as i128)).then_with(|| {
+            if float.fract() == 0.0 {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Less
+            }
+        })
+    }
+
+    match (a.as_i128(), b.as_i128()) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), None) => compare_integer_to_float(a, b.as_f64().unwrap()),
+        (None, Some(b)) => compare_integer_to_float(b, a.as_f64().unwrap()).reverse(),
+        (None, None) => a
+            .as_f64()
+            .unwrap()
+            .partial_cmp(&b.as_f64().unwrap())
+            .unwrap(),
+    }
+}
+
 fn check_enum(value: &Value, schema: &Value, path: &str) -> Result<()> {
     if let Some(variants) = schema.get("enum").and_then(|v| v.as_array())
-        && !variants.contains(value)
+        && !variants
+            .iter()
+            .any(|variant| match (value.as_number(), variant.as_number()) {
+                (Some(value), Some(variant)) => compare_numbers(value, variant).is_eq(),
+                _ => variant == value,
+            })
     {
         bail!("{path}: value {:?} is not in enum {:?}", value, variants);
     }
@@ -3153,7 +3180,6 @@ impl ContainerPool {
         }
     }
 
-    /// Kill all containers.
     pub fn kill_all(&mut self) {
         for startup in self.startups.values().filter_map(|entry| entry.upgrade()) {
             startup.cancelled.store(true, Ordering::SeqCst);

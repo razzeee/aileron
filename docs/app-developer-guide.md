@@ -53,7 +53,7 @@ request sequence:
 
 1. Call `GetUseCaseAvailability` for each use case your app needs.
 2. Create a session with stable instructions and read `session_handle` from the returned request's `Response` signal.
-3. Optionally prewarm the session before the first visible operation to move model startup latency earlier.
+3. If you want to start loading the model before the first request, call `Prewarm`.
 4. Send task input through the appropriate method and correlate stream signals by `request_handle`.
 5. Close the returned `org.freedesktop.portal.Session` handle when the user-visible task is complete.
 
@@ -126,7 +126,9 @@ Use guided generation when the app needs structured data. The portal API accepts
 
 Validate the returned values before using them in the app. A schema can check the type of an extracted date without checking whether the date is correct.
 
-Use `StreamRespondGuided` for structured updates. It accepts guided fields and tool definitions, then emits JSON snapshots or tool-call requests instead of token deltas; each snapshot is validated against the same guided schema before the daemon forwards it.
+Use `StreamRespondGuided` for structured updates. Pass guided fields and tool
+definitions. The daemon checks each JSON snapshot against the schema before
+sending it to your app. The model can also request a tool call.
 
 The Language interface accepts a `response_schema` string in the
 options of `StreamRespondGuided` and `StreamSubmitToolResultsGuided`. Pass an empty
@@ -158,10 +160,16 @@ Every schema node requires one scalar `type` name. The root must be an object;
 objects require `properties`, arrays require `items`. Supported constraints are
 `required`, boolean `additionalProperties`, scalar `enum`, `minimum`/`maximum`,
 `minLength`/`maxLength` (Unicode code points), and `minItems`/`maxItems`.
-`description` is optional. Unsupported keywords (including `$ref`, composition,
-and `pattern`), invalid bounds, schemas over 64 KiB, and nesting deeper than 16
-are rejected before generation. Schema validity does not guarantee factual
-accuracy. Send the same schema again when submitting tool results.
+`integer` accepts signed and unsigned 64-bit integers. Write integer zero as
+`0`. The JSON decoder treats `-0`, decimals and numbers in exponential
+notation as double-precision floating-point values. Use `number` for those
+forms.
+
+`description` is optional. The daemon rejects unsupported keywords such as
+`$ref`, composition keywords and `pattern`. It also rejects invalid bounds,
+schemas over 64 KiB and nesting deeper than 16 before generation. A response
+can match the schema and still contain incorrect facts. Send the same schema
+again when submitting tool results.
 
 ## Measuring request size
 
@@ -201,11 +209,15 @@ trimming.
 
 ## Tool calls
 
-Use guided tool calls when the model should ask the app for app-local data or actions. Pass tool definitions to `StreamRespondGuided`, execute or reject any streamed `ToolCall` objects in the app, then send results back with `StreamSubmitToolResultsGuided` using the same guided fields.
+Pass tool definitions to `StreamRespondGuided` when the model needs data or
+actions that your app provides. Each definition has a `schema_json` string
+with the JSON Schema for its arguments.
 
-In each tool definition, `schema_json` is a JSON Schema object serialized as a string. It describes the expected JSON object in `ToolCall.arguments_json`; keep it narrow and validate model-supplied arguments against the app's registered schema before executing the tool.
-
-The daemon and runtime never execute tools. Tool execution stays app-mediated so sandbox policy, user confirmation, and app-specific authorization remain under the app's control.
+Your app decides whether to execute each `ToolCall`. Check
+`ToolCall.arguments_json` against the registered schema, enforce the app's
+permissions and ask for confirmation before running the tool. Return the
+result or denial with `StreamSubmitToolResultsGuided`. Pass the same guided
+fields as in the original request. The daemon and runtime never execute tools.
 
 See [Tool calls and approval](tool-calling.md) for argument checks and the demo's confirmation dialog.
 
@@ -231,7 +243,17 @@ Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one st
 
 Keep playback and phrase queues bounded. Closing the active request cancels that phrase; closing the speech session cancels active work. On language cancellation, stop accepting tokens, close active speech requests, clear queued phrases, stop playback, and delete incomplete recordings unless the user explicitly requested partial output.
 
-Use `vision.describe` with `StreamDescribe`, `vision.ocr` with `StreamOcr`, `vision.detect` with `StreamDetect`, mask-capable `vision.segment` with `StreamSegment`, and `vision.depth` with `StreamDepth`. Description and OCR stream text; detection emits normalized rectangular boxes; segmentation emits masks selected by point/box prompts; depth emits dense nonnegative estimated distances with `unit: "meter"`. Depth values are not normalized: smaller values are nearer, and `minimum`/`maximum` describe the emitted row-major array. Images are passed to the portal as readable, sealable memfds containing PNG or JPEG bytes. Each Vision stream method also accepts an `instructions` string for per-image guidance; pass an empty string when unspecified.
+Pass PNG or JPEG bytes in a readable, sealable memfd. Each vision method
+accepts an `instructions` string for the image. Pass an empty string if you
+have no instructions.
+
+| Task | Method | Result |
+|---|---|---|
+| `vision.describe` | `StreamDescribe` | A description streamed as text. |
+| `vision.ocr` | `StreamOcr` | Recognized text as it becomes available. |
+| `vision.detect` | `StreamDetect` | Rectangular boxes with normalized coordinates. |
+| `vision.segment` | `StreamSegment` | Masks selected by point or box prompts. Requires a mask-capable profile. |
+| `vision.depth` | `StreamDepth` | A row-major array of nonnegative distance estimates with `unit: "meter"`. Smaller values are nearer. `minimum` and `maximum` are the smallest and largest values in the array. |
 
 Passing a file descriptor avoids copying media into a message, but the runtime still has to process the file. Resize large images or split long recordings before submitting them. Let the user start the request, see its progress and cancel it.
 

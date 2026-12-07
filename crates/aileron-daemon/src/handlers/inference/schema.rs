@@ -86,8 +86,8 @@ fn validate(schema: &Value, depth: usize) -> Result<(), String> {
                 return Err(format!("invalid {key}"));
             }
         }
-        if let (Some(min), Some(max)) = (schema[min].as_f64(), schema[max].as_f64())
-            && min > max
+        if let (Some(min), Some(max)) = (schema[min].as_number(), schema[max].as_number())
+            && crate::container::compare_numbers(min, max).is_gt()
         {
             return Err("schema minimum exceeds maximum".into());
         }
@@ -110,6 +110,28 @@ fn validate(schema: &Value, depth: usize) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_constraints_preserve_integer_precision() {
+        let schema = serde_json::json!({"type": "integer", "maximum": 9007199254740992_u64});
+        assert!(crate::container::validate_json_schema("9007199254740993", &schema).is_err());
+        assert!(crate::container::validate_json_schema("9007199254740992.5", &schema).is_err());
+        let schema = serde_json::json!({"type": "number", "maximum": 9007199254740992.0});
+        assert!(crate::container::validate_json_schema("9007199254740993", &schema).is_err());
+        let schema = serde_json::json!({"type": "number", "minimum": 9007199254740993_u64});
+        assert!(crate::container::validate_json_schema("9007199254740992.0", &schema).is_err());
+        let schema = serde_json::json!({"type": "integer", "minimum": -0.5});
+        assert!(crate::container::validate_json_schema("0", &schema).is_ok());
+        assert!(crate::container::validate_json_schema("-0", &schema).is_err());
+        assert!(crate::container::validate_json_schema("-1", &schema).is_err());
+        assert!(crate::container::validate_json_schema("18446744073709551615", &schema).is_ok());
+        let schema = serde_json::json!({"type": "number", "enum": [1]});
+        assert!(crate::container::validate_json_schema("1.0", &schema).is_ok());
+        let reversed = serde_json::json!({
+            "type": "integer", "minimum": 9007199254740993_u64, "maximum": 9007199254740992_u64
+        });
+        assert!(validate(&reversed, 0).is_err());
+    }
 
     #[test]
     fn nested_constraints_validate_outputs_and_reject_unsupported_schemas() {
