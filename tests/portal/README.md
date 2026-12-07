@@ -129,9 +129,9 @@ python3 -B -m unittest discover -s tests/portal -p 'test_*.py'
 python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
 
-CI always passes `--check-cancellation`. The test finds the stub under its own
-daemon, checks the executable inode, and uses a pidfd to pause the stub before
-it can emit tokens. Once bytes reach the stub's input pipe, the test closes the
-public request. It checks the stub's pidfd to confirm that the payload exited.
-Cleanup resumes the stub even on failure.
+CI always passes `--check-cancellation`. The check finds the stub among the test
+daemon's descendants, verifies its executable inode, and pauses it through a
+pidfd before it can emit tokens. Once the request reaches the stub's input socket,
+the check closes the public request. It uses the pidfd to confirm that the stub
+itself exited. Cleanup resumes a paused stub even if the check fails.
 Omitting the flag runs the other lifecycle checks and reports cancellation as not run.
