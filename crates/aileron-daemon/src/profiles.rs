@@ -87,6 +87,7 @@ impl ProfileStore {
                 .with_context(|| format!("parse profile {}", path.display()))?;
             profile.retain_compatible_use_cases();
             if profile.supports_use_case("speech.translate")
+                && crate::manifests::validate_profile_id(&profile.profile_id).is_ok()
                 && let Some(manifest_path) =
                     crate::manifests::find_model_manifest(&profile.profile_id)?
             {
