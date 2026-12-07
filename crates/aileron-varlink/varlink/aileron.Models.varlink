@@ -181,6 +181,8 @@ method AssignUseCase(profile_id: string, use_case: string) -> ()
 
 error ProfileNotFound(profile_id: string)
 error ProfileInUse(profile_id: string)
+error ProfileRemovalFailed(profile_id: string, reason: string)
+error AssignmentFailed(profile_id: string, use_case: string, reason: string)
 error InstallFailed(profile_id: string, reason: string)
 error RuntimeImageRemovalFailed(image_id: string, reason: string)
 error UnsupportedUseCase(profile_id: string, use_case: string)

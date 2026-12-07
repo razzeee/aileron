@@ -181,12 +181,17 @@ $XDG_DATA_HOME/aileron/oci/rootfs/<store-key>/
 /usr/lib/aileron/oci/rootfs/<store-key>/
 ```
 
-Model artifact lookup order:
+For model weights, the daemon checks `$XDG_DATA_HOME/aileron/models/`
+before `/usr/lib/aileron/models/<model-id>/`. A model ID such as
+`publisher/model` can name a nested directory in a package. When the daemon
+needs a new directory for those weights, it creates one directly under the
+user's model store.
 
-```text
-$XDG_DATA_HOME/aileron/models/<model-id>/
-/usr/lib/aileron/models/<model-id>/
-```
+Profiles can share a directory when their required files match. If two
+profiles use the same model ID but need different weights, each records its
+own directory. When installing a user profile from packaged weights, the
+daemon copies the matching files into the user's store and verifies them.
+A later package update cannot change that profile's weights.
 
 `<store-key>` is derived from the image reference by keeping ASCII letters, digits, `.`, `-`, and `_`, and replacing every other character with `_`. For example, `ghcr.io/razzeee/aileron-runtime-llm-vision-whisper:cpu` becomes `ghcr.io_razzeee_aileron-runtime-llm-vision-whisper_cpu`.
 
@@ -280,7 +285,9 @@ The generated OCI bundle exposes only the hardware needed by the selected varian
 | `rocm` | `/dev/kfd`, `/dev/dri`, `/sys`, `/dev/shm` |
 | `cuda` | `/sys`, existing `/dev/nvidia*`, optional `/proc/driver/nvidia`, discovered NVIDIA driver libraries, `/dev/shm` |
 
-Actual device bind mounts must not use `nodev`; GPU runtimes need functional device nodes, not only visible paths. Non-device mounts such as `/tmp`, `/dev/shm`, and `/sys` keep restrictive flags where possible.
+Omit `nodev` from device bind mounts so GPU runtimes can open the device nodes.
+Keep restrictive flags on non-device mounts such as `/tmp`, `/dev/shm`, and `/sys`
+where possible.
 
 Distro packages should not add broad device permissions themselves. Device access should follow the distro's normal GPU stack policy, udev rules, and user group configuration.
 

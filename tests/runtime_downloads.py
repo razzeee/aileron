@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -150,7 +151,6 @@ def shared_manifest(root, registry, profile_id, filename, content):
 
 
 def check_shared_weights(root, registry, request, call):
-    weights = root / "aileron/models/shared-weights/model.gguf"
     packaged = root / "system/models/shared-weights/model.gguf"
     updated = packaged.read_bytes()
     Registry.blobs["updated.gguf"] = updated
@@ -162,40 +162,352 @@ def check_shared_weights(root, registry, request, call):
         try:
             assert Registry.weight_requested.wait(15)
             second = pool.submit(request, "InstallManifest", profile_id="packaged")
-            wait_for(lambda: {"first", "packaged"} <= {
-                row["profile_id"] for row in call("ListInstalls")["installs"]
-            })
+            assert "error" not in second.result(timeout=15)
         finally:
             Registry.release_weight.set()
         first.result()
-        result = second.result()
-    assert "shared with profile first" in result["parameters"]["reason"], result
-    assert weights.read_bytes() == b"held weight"
-    assert packaged.read_bytes() == updated
 
-    license_path = weights.with_name("LICENSE")
-    license_path.write_text("model license")
-    inode = weights.stat().st_ino
-    shared_manifest(root, registry, "packaged", "held.gguf", b"held weight")
-    call("InstallManifest", profile_id="packaged")
-    assert weights.stat().st_ino == inode and license_path.read_text() == "model license"
-    def sources():
-        return {p["profile_id"]: p["source"] for p in call("List")["profiles"]}
+    def installed(profile_id):
+        path = root / "aileron/profiles" / f"{profile_id}.json"
+        return Path(json.loads(path.read_text())["artifact_path"]) / "model.gguf"
 
-    assert sources()["packaged"] == "user"
-    license_path.unlink()
+    assert installed("first").read_bytes() == b"held weight"
+    assert installed("packaged").read_bytes() == updated
+    assert not installed("packaged").samefile(packaged)
     shared_manifest(root, registry, "first", "updated.gguf", updated)
-    result = request("InstallManifest", profile_id="first")
-    assert "shared with profile packaged" in result["parameters"]["reason"], result
-    assert weights.read_bytes() == b"held weight"
-    call("DeleteProfile", profile_id="packaged", force=True)
-    assert sources()["packaged"] == "system"
     call("InstallManifest", profile_id="first")
-    assert weights.read_bytes() == updated and not weights.samefile(packaged)
+    assert installed("first").samefile(installed("packaged"))
+    call("DeleteProfile", profile_id="packaged", force=True)
+    assert installed("first").read_bytes() == updated
     call("DeleteProfile", profile_id="first", force=True)
-    assert not weights.exists() and packaged.read_bytes() == updated
+    assert packaged.read_bytes() == updated
     for profile_id in ["first", "packaged"]:
         (root / "models" / f"{profile_id}.json").unlink()
+
+
+def check_shared_model_installs(root, registry, request, call):
+    models = root / "models"
+    profiles = root / "aileron/profiles"
+    template = json.loads((models / "llama-cpp.json").read_text())
+    base = root / "aileron/models" / template["model_id"]
+    packaged = root / "system/models" / template["model_id"]
+    packaged.mkdir(parents=True)
+    original = (base / "model.gguf").read_bytes()
+    (packaged / "model.gguf").write_bytes(original)
+
+    def install(profile_id, content, url, companions=(), model_id=template["model_id"], failure=False):
+        artifact = dict(template["artifacts"][0], url=url, size_bytes=len(content),
+                        sha256=hashlib.sha256(content).hexdigest())
+        manifest = dict(template, profile_id=profile_id, model_id=model_id, artifacts=[artifact, *companions])
+        (models / f"{profile_id}.json").write_text(json.dumps(manifest))
+        if failure:
+            reply = request("InstallManifest", profile_id=profile_id)
+            assert reply.get("error") == "aileron.Models.InstallFailed", reply
+            return reply["parameters"]["reason"]
+        call("InstallManifest", profile_id=profile_id)
+        return Path(json.loads((profiles / f"{profile_id}.json").read_text())["artifact_path"])
+
+    offline = "http://127.0.0.1:1/unreachable"
+    partial_name = "-".join(hashlib.sha256(value).hexdigest() for value in
+                            (base.name.encode(), b"model.gguf", original))
+    partial = base.with_name(f".aileron-{partial_name}.part")
+    partial.write_bytes(original[:4])
+    assert install("same-user", original, offline) == base
+    assert not partial.exists()
+    legacy_bytes = b"previously saved download"
+    legacy_name = "-".join(hashlib.sha256(value).hexdigest() for value in
+                           (base.name.encode(), b"model.gguf", legacy_bytes))
+    legacy_partial = base.with_name(f".aileron-{legacy_name}.part")
+    legacy_partial.write_bytes(legacy_bytes)
+    install("same-user", original, offline)
+    assert legacy_partial.read_bytes() == legacy_bytes
+    recovered = install("legacy-partial", legacy_bytes, offline)
+    assert not legacy_partial.exists() and (recovered / "model.gguf").read_bytes() == legacy_bytes
+    call("DeleteProfile", profile_id="legacy-partial", force=True)
+    assert not recovered.exists()
+
+    publisher = root / "aileron/models/old-publisher"
+    publisher.mkdir()
+    nested_partial = publisher / f".aileron-{legacy_name}.part"
+    nested_partial.write_bytes(legacy_bytes)
+    orphan = publisher / "unused"
+    orphan.mkdir()
+    assert "old-publisher/unused" in call("PruneUnusedModels")["removed"]
+    assert nested_partial.read_bytes() == legacy_bytes and not orphan.exists()
+    recovered = install("nested-retry", legacy_bytes, offline, model_id=f"old-publisher/{base.name}")
+    assert (recovered / "model.gguf").read_bytes() == legacy_bytes and not nested_partial.exists()
+    call("DeleteProfile", profile_id="nested-retry", force=True)
+    assert "old-publisher" in call("PruneUnusedModels")["removed"]
+
+    (packaged / "model.gguf").write_bytes(b"packaged")
+    pinned = install("same-package", b"packaged", offline)
+    assert pinned.is_relative_to(root / "aileron/models") and pinned != base
+    (packaged / "model.gguf").write_bytes(b"upgraded")
+    assert (pinned / "model.gguf").read_bytes() == b"packaged"
+    call("DeleteProfile", profile_id="same-package", force=True)
+    assert not pinned.exists() and (packaged / "model.gguf").read_bytes() == b"upgraded"
+
+    Registry.weight_requested.clear()
+    Registry.release_weight.clear()
+    shared_id = "parallel-revisions"
+    shared_package = root / "system/models" / shared_id
+    shared_package.mkdir()
+    (shared_package / "model.gguf").write_bytes(b"packaged revision")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        online = pool.submit(install, "held-revision", b"held weight",
+                             f"http://{registry}/held.gguf", model_id=shared_id)
+        try:
+            assert Registry.weight_requested.wait(10)
+            cached = pool.submit(install, "cached-revision", b"packaged revision", offline,
+                                 model_id=shared_id).result(timeout=10)
+            assert (cached / "model.gguf").read_bytes() == b"packaged revision"
+            call("PruneUnusedModels")
+        finally:
+            Registry.release_weight.set()
+        downloaded = online.result()
+    assert cached == root / "aileron/models" / shared_id
+    assert (cached / "model.gguf").read_bytes() == b"packaged revision"
+    assert cached != downloaded and (downloaded / "model.gguf").read_bytes() == b"held weight"
+    for profile in ["cached-revision", "held-revision"]:
+        call("DeleteProfile", profile_id=profile, force=True)
+        (models / f"{profile}.json").unlink()
+
+    Registry.blobs["resumable"] = b"saved before disconnect"
+    saved_content = Registry.blobs["resumable"]
+    missing = dict(role="config", filename="config", url=offline, size_bytes=1,
+                   sha256=hashlib.sha256(b"x").hexdigest())
+    install("interrupted-profile", saved_content, f"http://{registry}/resumable", [missing], failure=True)
+    del Registry.blobs["resumable"]
+    install("same-user", original, offline)
+    (packaged / "config").write_bytes(b"x")
+    resumed = install("interrupted-profile", saved_content, offline, [missing])
+    assert (resumed / "model.gguf").read_bytes() == saved_content
+    call("DeleteProfile", profile_id="interrupted-profile", force=True)
+    assert not resumed.exists()
+
+    parent_files = set(base.iterdir())
+    child_model = template["model_id"] + "/child"
+    Registry.blobs["nested"] = b"nested"
+    nested_url = f"http://{registry}/nested"
+    child = install("nested-child", b"nested", nested_url, model_id=child_model)
+    assert not child.is_relative_to(base) and set(base.iterdir()) == parent_files
+    call("DeleteProfile", profile_id="nested-child", force=True)
+    assert not child.exists() and set(base.iterdir()) == parent_files
+
+    Registry.weight_requested.clear()
+    Registry.release_weight.clear()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        parent = pool.submit(install, "parallel-parent", b"held weight",
+                             f"http://{registry}/held.gguf", (), "new-publisher/model")
+        try:
+            assert Registry.weight_requested.wait(15)
+            child = install("parallel-child", b"nested", nested_url, model_id="new-publisher/model/child")
+        finally:
+            Registry.release_weight.set()
+        parent_dir = parent.result()
+    assert not child.is_relative_to(parent_dir)
+    assert {p.name for p in parent_dir.iterdir()} == {"model.gguf"}
+    call("DeleteProfile", profile_id="parallel-child", force=True)
+    assert not child.exists() and (parent_dir / "model.gguf").read_bytes() == b"held weight"
+    call("DeleteProfile", profile_id="parallel-parent", force=True)
+    assert not parent_dir.exists()
+
+    external = root / "outside-model-store"
+    external.mkdir()
+    alias = root / "aileron/models/external-publisher"
+    alias.symlink_to(external, target_is_directory=True)
+    reason = install("external-child", b"nested", nested_url, model_id="external-publisher/absent/child", failure=True)
+    assert "outside the user store" in reason and not list(external.iterdir())
+    alias.unlink()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {}
+        for key in ["revision-a", "revision-b"]:
+            Registry.blobs[key] = key.encode()
+            jobs[key] = pool.submit(install, key, key.encode(), f"http://{registry}/{key}")
+        revisions = {key: job.result() for key, job in jobs.items()}
+    for key, directory in revisions.items():
+        assert (directory / "model.gguf").read_bytes() == key.encode()
+        assert install(key + "-copy", key.encode(), offline) == directory
+        if key == "revision-a":
+            (directory / "model.gguf").write_bytes(b"damaged")
+            repaired = install(key, key.encode(), f"http://{registry}/{key}")
+            assert repaired != directory and (repaired / "model.gguf").read_bytes() == key.encode()
+            assert (directory / "model.gguf").read_bytes() == b"damaged"
+            call("DeleteProfile", profile_id=key, force=True)
+            assert not repaired.exists()
+        else:
+            call("DeleteProfile", profile_id=key, force=True)
+            assert (directory / "model.gguf").read_bytes() == key.encode()
+        call("DeleteProfile", profile_id=key + "-copy", force=True)
+        assert not directory.exists()
+
+    Registry.blobs["with-projector"] = b"vision"
+    weights_url = f"http://{registry}/with-projector"
+    projector = dict(role="mmproj", filename="mmproj.gguf", url=weights_url,
+                     sha256=hashlib.sha256(b"vision").hexdigest())
+    with_projector = install("image-model", b"vision", weights_url, [projector])
+    text_only = install("text-model", b"vision", offline)
+    assert with_projector != text_only and not (text_only / "mmproj.gguf").exists()
+    assert install("image-model", b"vision", offline, [projector]) == with_projector
+    call("DeleteProfile", profile_id="text-model", force=True)
+    assert (with_projector / "mmproj.gguf").read_bytes() == b"vision"
+    call("DeleteProfile", profile_id="image-model", force=True)
+
+    call("AssignUseCase", profile_id="same-user", use_case="language.summarize")
+    assignments = root / "aileron/assignments.json"
+    saved = assignments.with_suffix(".saved")
+    assignments.rename(saved)
+    assignments.mkdir()
+    try:
+        failed = request("AssignUseCase", profile_id="llama-cpp", use_case="language.summarize")
+        assert failed["error"] == "aileron.Models.AssignmentFailed", failed
+        assert failed["parameters"]["profile_id"] == "llama-cpp"
+        assert request("DeleteProfile", profile_id="same-user", force=True)["error"] == "aileron.Models.ProfileRemovalFailed"
+        assert (profiles / "same-user.json").is_file()
+        assert "ProfileInUse" in request("DeleteProfile", profile_id="same-user", force=False)["error"]
+    finally:
+        assignments.rmdir()
+        saved.rename(assignments)
+    call("DeleteProfile", profile_id="same-user", force=True)
+    assert "same-user" not in json.loads(assignments.read_text()).values()
+    assert (base / "model.gguf").read_bytes() == original
+    assert (packaged / "model.gguf").read_bytes() == b"upgraded"
+    call("AssignUseCase", profile_id="llama-cpp", use_case="language.summarize")
+
+
+def check_registration(root, request, call):
+    stale = next(p for p in call("List")["profiles"] if p["profile_id"] == "old-whisper")
+    assert stale["use_cases"] == [] and stale["assigned_use_cases"] == []
+    models = root / "models"
+    profiles = root / "aileron/profiles"
+    assignments = root / "aileron/assignments.json"
+    template = json.loads((models / "llama-cpp.json").read_text())
+    model = models / "llama-cpp.json"
+    original_manifest = model.read_bytes()
+    old_profile = (profiles / model.name).read_bytes()
+    updated = dict(template, use_cases=["language.extract", "language.analyze"])
+    model.write_text(json.dumps(updated))
+    new = "registration-check"
+    (models / f"{new}.json").write_text(json.dumps(dict(updated, profile_id=new)))
+    old_assignments = json.loads(assignments.read_text())
+    saved = assignments.with_suffix(".before-registration")
+    assignments.rename(saved)
+    assignments.mkdir()
+    try:
+        for profile_id in ["llama-cpp", new]:
+            assert "InstallFailed" in request("InstallManifest", profile_id=profile_id)["error"]
+        installed = {p["profile_id"]: p for p in call("List")["profiles"]}
+        assert installed["llama-cpp"]["use_cases"] == template["use_cases"]
+        assert (profiles / model.name).read_bytes() == old_profile
+        assert new not in installed and not (profiles / f"{new}.json").exists()
+    finally:
+        assignments.rmdir()
+        saved.rename(assignments)
+        model.write_bytes(original_manifest)
+    call("InstallManifest", profile_id="llama-cpp")
+    blocked = profiles / f"{new}.json"
+    blocked.mkdir()
+    try:
+        assert "InstallFailed" in request("InstallManifest", profile_id=new)["error"]
+        assert json.loads(assignments.read_text()) == old_assignments
+    finally:
+        blocked.rmdir()
+    assert call("InstallManifest", profile_id=new)["auto_assigned"] == updated["use_cases"]
+    assigned = json.loads(assignments.read_text())
+    old = blocked.with_suffix(".before-delete")
+    blocked.rename(old)
+    blocked.mkdir()
+    try:
+        assert "ProfileRemovalFailed" in request("DeleteProfile", profile_id=new, force=True)["error"]
+        installed = next(p for p in call("List")["profiles"] if p["profile_id"] == new)
+        assert installed["assigned_use_cases"] == sorted(updated["use_cases"])
+        assert json.loads(assignments.read_text()) == assigned
+    finally:
+        blocked.rmdir()
+        old.rename(blocked)
+    remaining = ["language.analyze"]
+    (models / f"{new}.json").write_text(json.dumps(dict(updated, profile_id=new, use_cases=remaining)))
+    call("InstallManifest", profile_id=new)
+    installed = next(p for p in call("List")["profiles"] if p["profile_id"] == new)
+    assert installed["assigned_use_cases"] == remaining
+    assert "language.extract" not in json.loads(assignments.read_text())
+    call("DeleteProfile", profile_id=new, force=True)
+    (models / f"{new}.json").unlink()
+
+    classifier = "registration-classifier"
+    runtimes = root / "runtimes"
+    runtime = json.loads((runtimes / "llama-cpp.json").read_text())
+    (runtimes / "systemone.json").write_text(json.dumps(dict(runtime, runtime_id="systemone")))
+    (models / f"{classifier}.json").write_text(json.dumps(dict(
+        template, profile_id=classifier, runtime_id="systemone", use_cases=["language.classify"]
+    )))
+    installed = call("InstallManifest", profile_id=classifier)
+    assert installed["auto_assigned"] == ["language.classify"] and not installed["conflicts"]
+    assert json.loads(assignments.read_text())["language.classify"] == classifier
+    (models / f"{classifier}.json").write_text(json.dumps(dict(template, profile_id=classifier)))
+    call("InstallManifest", profile_id=classifier)
+    row = next(p for p in call("List")["profiles"] if p["profile_id"] == classifier)
+    assert not row["assigned_use_cases"]
+    call("DeleteProfile", profile_id=classifier, force=False)
+    assert "language.classify" not in json.loads(assignments.read_text())
+    (models / f"{classifier}.json").unlink()
+    (runtimes / "systemone.json").unlink()
+
+
+def check_profile_recovery(root, env, daemon, call):
+    profile_id = "llama-cpp"
+    original = json.loads((root / "aileron/profiles/llama-cpp.json").read_text())
+    replacement = dict(original, runtime_id="llama-cpp", installed_at="replacement")
+    old_assignments = {"language.summarize": profile_id}
+    new_assignments = {**old_assignments, "language.analyze": profile_id}
+    replacement["use_cases"] = list(new_assignments)
+    home = root / "recovery"
+    data = home / "aileron"
+    (data / "profiles").mkdir(parents=True)
+    package = home / "system/models" / original["model_id"]
+    shutil.copytree(original["artifact_path"], package)
+    env = dict(env, AILERON_DATA_HOME=str(home), AILERON_SYSTEM_DATA_DIR=str(home / "system"))
+    profile = data / "profiles/llama-cpp.json"
+    assignments = data / "assignments.json"
+    journal = data / "pending-profile-change.json"
+    endpoint = root / "aileron.socket"
+
+    def store(path, value):
+        if value is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(json.dumps(value))
+
+    for before, after, old, new in [
+        (None, replacement, None, new_assignments),
+        (original, replacement, old_assignments, new_assignments),
+        (original, None, old_assignments, {}),
+    ]:
+        for boundary in ["journal", "assignments", "profile", "committed"]:
+            committed = boundary == "committed"
+            store(profile, after if boundary in ["profile", "committed"] else before)
+            store(assignments, old if boundary == "journal" else new)
+            store(journal, None if committed else {
+                "profile_id": profile_id,
+                "previous_user_profile": json.dumps(before) if before is not None else None,
+                "previous_assignments": json.dumps(old) if old is not None else None,
+            })
+            process = subprocess.Popen([daemon], env=env, cwd=root)
+            try:
+                wait_for(endpoint.exists)
+                recovered = next(p for p in call("List")["profiles"] if p["profile_id"] == profile_id)
+                expected = after if committed else before
+                expected_assignments = new if committed else old
+                assert recovered["source"] == ("system" if expected is None else "user")
+                assert recovered["assigned_use_cases"] == sorted(expected_assignments or {})
+                assert (json.loads(profile.read_text()) if profile.exists() else None) == expected
+                assert (json.loads(assignments.read_text()) if assignments.exists() else None) == expected_assignments
+                assert not journal.exists()
+            finally:
+                process.terminate()
+                process.wait(timeout=10)
+                endpoint.unlink(missing_ok=True)
 
 
 def check(root, registry, daemon):
@@ -303,6 +615,15 @@ def check(root, registry, daemon):
         )
     )
 
+    stale = json.loads((data / "profiles/whisper-cpp.json").read_text())
+    stale.update(profile_id="old-whisper", runtime_id="whisper-cpp", use_cases=["language.analyze"])
+    (data / "profiles/old-whisper.json").write_text(json.dumps(stale))
+    (data / "assignments.json").write_text(json.dumps({
+        "language.classify": "llama-cpp",
+        "language.extract": legacy_id,
+        "language.analyze": "old-whisper",
+    }))
+
     def request(method, **params):
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(30)
@@ -356,6 +677,7 @@ exec "$REAL_SKOPEO" "$@"
         AILERON_SYSTEM_DATA_DIR=str(root / "system"),
         AILERON_MANIFEST_DIRS=str(root),
     )
+    check_profile_recovery(root, env, daemon, call)
     process = subprocess.Popen([daemon], env=env, cwd=root)
     try:
         wait_for(endpoint.exists)
@@ -367,14 +689,6 @@ exec "$REAL_SKOPEO" "$@"
         assert catalog["limited"]["fit_level"] == "too_large", catalog["limited"]
         assert catalog["limited"]["memory_available_gb"] <= 1
         nested_manifest = json.loads((root / "models/llama-cpp.json").read_text())
-        for model_id in ["publisher", "publisher/llama-cpp/child"]:
-            profile_id = "overlapping-model"
-            nested_manifest.update(profile_id=profile_id, model_id=model_id)
-            (root / "models" / f"{profile_id}.json").write_text(json.dumps(nested_manifest))
-            result = request("InstallManifest", profile_id=profile_id)
-            assert "overlaps" in result["parameters"]["reason"], result
-            assert not (data / "profiles" / f"{profile_id}.json").exists()
-        (root / "models/overlapping-model.json").unlink()
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
         publish("whisper-cpp", [base, ("entrypoint", b"moved tag")])
@@ -422,45 +736,44 @@ exec "$REAL_SKOPEO" "$@"
                                      url=f"http://{registry}/held.gguf", sha256=held_digest,
                                      size_bytes=len(b"held weight"))]
         (root / "models/old-weights.json").write_text(json.dumps(renamed))
-        refused = request("InstallManifest", profile_id="old-weights")
-        assert "unrelated entries" in refused["parameters"]["reason"], refused
-        assert (old_weights / "notes").read_bytes() == contents
-        (old_weights / "notes").unlink()
         call("InstallManifest", profile_id="old-weights")
-        assert (old_weights / "new.gguf").read_bytes() == b"held weight"
-        assert not (old_weights / "mmproj.gguf").exists()
+        new_dir = Path(json.loads((data / "profiles/old-weights.json").read_text())["artifact_path"])
+        assert (new_dir / "new.gguf").read_bytes() == b"held weight"
+        assert (old_weights / "notes").read_bytes() == contents
         call("DeleteProfile", profile_id="old-weights", force=True)
         (root / "models/old-weights.json").unlink()
-        with tempfile.TemporaryDirectory(dir=data / "models") as workspace:
-            namespace = Path(workspace)
-            parent = namespace / "Publisher"
-            moved = namespace / "Moved"
-            manifest = dict(nested_manifest, profile_id="moving-model", model_id=f"{namespace.name}/Publisher/Model")
-            manifest["artifacts"][0].update(url=f"http://{registry}/held.gguf", sha256=held_digest, size_bytes=len(b"held weight"))
-            manifest_path = root / "models/moving-model.json"
-            manifest_path.write_text(json.dumps(manifest))
-            Registry.weight_requested.clear()
-            Registry.release_weight.clear()
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                install = pool.submit(request, "InstallManifest", profile_id="moving-model")
-                try:
-                    assert Registry.weight_requested.wait(15)
-                    parent.rename(moved)
-                    parent.symlink_to(moved, target_is_directory=True)
-                finally:
-                    Registry.release_weight.set()
-                result = install.result()
-            assert "directory changed" in result["parameters"]["reason"], result
-            assert not (data / "profiles/moving-model.json").exists()
-            assert (parent / "Model").samefile(moved / "Model")
-            parent.unlink()
-            moved.rename(parent)
-            call("InstallManifest", profile_id="moving-model")
-            assert (parent / "Model/model.gguf").read_bytes() == b"held weight"
-            call("DeleteProfile", profile_id="moving-model", force=True)
-            manifest_path.unlink()
+        parent = data / "models"
+        moved = data / "moved-models"
+        manifest = dict(nested_manifest, profile_id="moving-model", model_id="Publisher/Model")
+        manifest["artifacts"][0].update(url=f"http://{registry}/held.gguf", sha256=held_digest, size_bytes=len(b"held weight"))
+        manifest_path = root / "models/moving-model.json"
+        manifest_path.write_text(json.dumps(manifest))
+        Registry.weight_requested.clear()
+        Registry.release_weight.clear()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            install = pool.submit(request, "InstallManifest", profile_id="moving-model")
+            try:
+                assert Registry.weight_requested.wait(15)
+                parent.rename(moved)
+                parent.mkdir()
+            finally:
+                Registry.release_weight.set()
+            result = install.result()
+        assert "directory changed" in result["parameters"]["reason"], result
+        assert not (data / "profiles/moving-model.json").exists()
+        assert not list(parent.iterdir())
+        parent.rmdir()
+        moved.rename(parent)
+        call("InstallManifest", profile_id="moving-model")
+        installed = json.loads((data / "profiles/moving-model.json").read_text())
+        assert (Path(installed["artifact_path"]) / "model.gguf").read_bytes() == b"held weight"
+        call("DeleteProfile", profile_id="moving-model", force=True)
+        manifest_path.unlink()
         transferred(initial)
         call("InstallManifest", profile_id="llama-cpp")
+        check_registration(root, request, call)
+        call("DeleteProfile", profile_id="old-whisper", force=False)
+        check_shared_model_installs(root, registry, request, call)
         call("DeleteProfile", profile_id=held_id, force=True)
         assert not (data / "models" / held_id).exists()
         legacy_key = whisper_pin.partition("@")[0].translate(str.maketrans(":/", "__"))
@@ -619,6 +932,65 @@ exec "$REAL_SKOPEO" "$@"
         call("InstallManifest", profile_id="redirected-set")
         call("DeleteProfile", profile_id="redirected-set", force=True)
         assert not partial.with_suffix(".source").exists()
+        Registry.redirects["/part1"] = "/A-00001-of-00002.gguf"
+        mixed = root / "models/mixed-shards.json"
+        packaged = root / "system/models/mixed-shards"
+        packaged.mkdir()
+        first = packaged / artifacts[0]["filename"]
+        first.write_bytes(shard)
+        try:
+            os.setxattr(first, "user.aileron.shard-source", b"{}")
+            os.removexattr(first, "user.aileron.shard-source")
+            saved_source = True
+        except OSError as error:
+            if error.errno != errno.ENOTSUP:
+                raise
+            saved_source = False
+        for with_metadata in ([True, False] if saved_source else [False]):
+            profile_id = "mixed-recorded" if with_metadata else "mixed-legacy"
+            (root / "models" / f"{profile_id}.json").write_text(json.dumps({
+                "profile_id": profile_id, "model_id": "mixed-shards",
+                "runtime_id": "llama-cpp", "artifacts": artifacts,
+            }))
+            if with_metadata:
+                os.setxattr(first, "user.aileron.shard-source", b'{"stem":"A","quantization":null}')
+                user_first = data / "models/mixed-shards" / first.name
+                user_first.parent.mkdir()
+                user_first.write_bytes(shard)
+            before = Registry.transfers.count("A-00001-of-00002.gguf")
+            reply = request("InstallManifest", profile_id=profile_id)
+            assert "different source models" in reply["parameters"]["reason"], reply
+            fetched = Registry.transfers.count("A-00001-of-00002.gguf") - before
+            assert fetched == (0 if with_metadata else 1)
+            Registry.blobs["A-00002-of-00002.gguf"] = second
+            Registry.redirects["/part2"] = "/A-00002-of-00002.gguf"
+            call("InstallManifest", profile_id=profile_id)
+            installed = json.loads((data / "profiles" / f"{profile_id}.json").read_text())
+            copied = Path(installed["artifact_path"]) / first.name
+            assert copied.read_bytes() == shard
+            if saved_source:
+                assert json.loads(os.getxattr(copied, "user.aileron.shard-source"))["stem"] == "A"
+            call("DeleteProfile", profile_id=profile_id, force=True)
+            Registry.redirects["/part2"] = "/B-00002-of-00002.gguf"
+            if with_metadata:
+                os.removexattr(first, "user.aileron.shard-source")
+                user_first.unlink()
+                user_first.parent.rmdir()
+        offline_shards = [dict(a, url=f"http://127.0.0.1:1/part{i}") for i, a in enumerate(artifacts)]
+        mixed.write_text(json.dumps({"runtime_id": "llama-cpp", "artifacts": offline_shards}))
+        legacy_name = "-".join(hashlib.sha256(value).hexdigest() for value in
+                               (b"mixed-shards", artifacts[1]["filename"].encode(), second))
+        checkpoint = data / "models" / f".aileron-{legacy_name}.part"
+        checkpoint.write_bytes(second)
+        call("InstallManifest", profile_id="mixed-shards")
+        assert not checkpoint.exists()
+        call("DeleteProfile", profile_id="mixed-shards", force=True)
+        (packaged / artifacts[1]["filename"]).write_bytes(second)
+        call("InstallManifest", profile_id="mixed-shards")
+        call("DeleteProfile", profile_id="mixed-shards", force=True)
+        for file in packaged.iterdir():
+            file.unlink()
+        packaged.rmdir()
         Registry.blobs["A-00002-of-00002.gguf"] = gguf_part(1)
         for part, artifact in enumerate(artifacts, 1):
             alias = f"alias-{part:05}-of-00002.gguf"

@@ -6,12 +6,37 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::assignments::Published;
 use crate::hardware::Variant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeImage {
     pub variant: String,
     pub image_ref: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum RuntimeImageSource {
+    #[default]
+    LegacyHints,
+    Recorded,
+}
+
+impl From<bool> for RuntimeImageSource {
+    fn from(resolved: bool) -> Self {
+        if resolved {
+            Self::Recorded
+        } else {
+            Self::LegacyHints
+        }
+    }
+}
+
+impl From<RuntimeImageSource> for bool {
+    fn from(source: RuntimeImageSource) -> Self {
+        source == RuntimeImageSource::Recorded
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,8 +67,8 @@ pub struct Profile {
     pub artifact_path: PathBuf,
     #[serde(default)]
     pub runtime_images: Vec<RuntimeImage>,
-    #[serde(default)]
-    pub runtime_images_resolved: bool,
+    #[serde(default, rename = "runtime_images_resolved")]
+    pub runtime_image_source: RuntimeImageSource,
     pub use_cases: Vec<String>,
     #[serde(default)]
     pub specializations: Vec<String>,
@@ -121,30 +146,71 @@ impl ProfileStore {
             .or_else(|| self.system_profiles.get(profile_id))
     }
 
-    pub fn insert(&mut self, profile: Profile) -> Result<()> {
+    pub(crate) fn insert(
+        &mut self,
+        profile: Profile,
+        assignments: &mut crate::assignments::Assignments,
+        auto_assigned: &[String],
+    ) -> Result<Published> {
         validate_profile(&profile)?;
-        std::fs::create_dir_all(profiles_dir())?;
         let path = profile_path(&profile.profile_id)?;
-        let mut staged = tempfile::NamedTempFile::new_in(profiles_dir())?;
-        serde_json::to_writer_pretty(&mut staged, &profile)?;
-        staged
-            .persist(&path)
-            .with_context(|| format!("write profile {}", path.display()))?;
+        let publication = assignments.with_profile_change(
+            &data_dir(),
+            &profile.profile_id,
+            |next| {
+                next.0.retain(|task, assigned| {
+                    assigned != &profile.profile_id || profile.supports_use_case(task)
+                });
+                for use_case in auto_assigned {
+                    next.assign_in_memory(use_case.clone(), profile.profile_id.clone());
+                }
+            },
+            || {
+                crate::assignments::write_atomic(&path, |file| {
+                    Ok(serde_json::to_writer_pretty(file, &profile)?)
+                })
+                .with_context(|| format!("write profile {}", path.display()))
+            },
+        )?;
         self.profiles.insert(profile.profile_id.clone(), profile);
-        Ok(())
+        Ok(publication)
     }
 
-    pub fn remove(&mut self, profile_id: &str) -> Result<Option<Profile>> {
+    pub(crate) fn remove(
+        &mut self,
+        profile_id: &str,
+        assignments: &mut crate::assignments::Assignments,
+    ) -> Result<(Option<Profile>, Published)> {
         if !self.profiles.contains_key(profile_id) && self.system_profiles.contains_key(profile_id)
         {
             bail!("system-backed profile cannot be deleted: {profile_id}");
         }
         let path = profile_path(profile_id)?;
-        if path.exists() {
-            std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-        }
-        Ok(self.profiles.remove(profile_id))
+        let publication = assignments.with_profile_change(
+            &data_dir(),
+            profile_id,
+            |next| next.remove_profile_in_memory(profile_id),
+            || {
+                crate::assignments::remove_atomic(&path)
+                    .with_context(|| format!("remove {}", path.display()))
+            },
+        )?;
+        let removed = self.profiles.remove(profile_id);
+        Ok((removed, publication))
     }
+}
+
+// Before reclaiming files, make sure a crash cannot restore either the old
+// profile name or an unlinked undo journal that references them.
+pub(crate) fn sync_profile_directories() -> std::io::Result<()> {
+    for path in [profiles_dir(), data_dir()] {
+        match std::fs::File::open(path) {
+            Ok(directory) => directory.sync_all()?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 impl Profile {
@@ -330,8 +396,12 @@ fn profiles_dir() -> PathBuf {
 }
 
 fn profile_path(profile_id: &str) -> Result<PathBuf> {
+    profile_path_in(&data_dir(), profile_id)
+}
+
+pub(crate) fn profile_path_in(dir: &Path, profile_id: &str) -> Result<PathBuf> {
     crate::manifests::validate_profile_id(profile_id)?;
-    Ok(profiles_dir().join(format!("{profile_id}.json")))
+    Ok(dir.join("profiles").join(format!("{profile_id}.json")))
 }
 
 fn validate_profile(profile: &Profile) -> Result<()> {
@@ -429,12 +499,39 @@ mod tests {
             runtime_options: HashMap::new(),
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images,
-            runtime_images_resolved: false,
+            runtime_image_source: RuntimeImageSource::LegacyHints,
             use_cases: vec!["speech.transcribe".to_string()],
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),
             installed_at: "2026-06-14T00:00:00Z".to_string(),
             source: "user".to_string(),
+        }
+    }
+
+    #[test]
+    fn runtime_image_source_preserves_profile_format() {
+        let profile = profile_with_runtime_images(vec![RuntimeImage {
+            variant: "cpu".into(),
+            image_ref: "local:cpu".into(),
+        }]);
+        let original = serde_json::to_value(profile).unwrap();
+        for (flag, source) in [
+            (None, RuntimeImageSource::LegacyHints),
+            (Some(false), RuntimeImageSource::LegacyHints),
+            (Some(true), RuntimeImageSource::Recorded),
+        ] {
+            let mut stored = original.clone();
+            stored
+                .as_object_mut()
+                .unwrap()
+                .remove("runtime_images_resolved");
+            if let Some(flag) = flag {
+                stored["runtime_images_resolved"] = flag.into();
+            }
+            let loaded: Profile = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(loaded.runtime_image_source, source);
+            stored["runtime_images_resolved"] = flag.unwrap_or(false).into();
+            assert_eq!(serde_json::to_value(loaded).unwrap(), stored);
         }
     }
 
@@ -764,10 +861,30 @@ mod tests {
         };
 
         let err = store
-            .remove("profile")
+            .remove("profile", &mut Default::default())
             .expect_err("system profile deletion should fail");
 
         assert!(err.to_string().contains("system-backed profile"));
+    }
+
+    #[test]
+    fn profile_ids_are_single_filename_components() {
+        for id in [
+            "",
+            ".",
+            "..",
+            "publisher/model",
+            "model/",
+            "line\nbreak",
+            "\\",
+        ] {
+            assert!(profile_path(id).is_err());
+        }
+        let id = "Legacy MODEL_v1.2+Q4-K";
+        assert_eq!(
+            profile_path(id).unwrap(),
+            profiles_dir().join(format!("{id}.json"))
+        );
     }
 
     fn test_dir(name: &str) -> std::path::PathBuf {

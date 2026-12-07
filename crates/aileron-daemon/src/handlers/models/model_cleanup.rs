@@ -10,6 +10,7 @@ pub(super) async fn prune(state: &SharedState, only: Option<PathBuf>) -> io::Res
     let cleanup = MODEL_CLEANUP.lock().await;
     let paths = {
         let state = state.0.lock().await;
+        profiles::sync_profile_directories()?;
         state
             .profiles
             .all()
@@ -18,8 +19,7 @@ pub(super) async fn prune(state: &SharedState, only: Option<PathBuf>) -> io::Res
                 state
                     .installing_profiles
                     .values()
-                    .filter_map(|i| i.model_id.as_deref())
-                    .map(profiles::model_dir),
+                    .flat_map(|i| i.artifact_paths.iter().cloned()),
             )
             .collect::<Vec<_>>()
     };
@@ -44,7 +44,10 @@ fn prune_unused(paths: Vec<PathBuf>, only: Option<&Path>) -> io::Result<Vec<Stri
         return Ok(Vec::new());
     }
     let mut protected = model_references(paths)?;
-    let system = resolve_links(&profiles::system_data_dir().join("models"), &mut protected)?;
+    let system = resolve_links(
+        &profiles::system_data_dir().join("models"),
+        &mut protected.traversed,
+    )?;
     protected.artifacts.insert(system);
     let mut removed = Vec::new();
     if let Some(path) = only {
@@ -58,10 +61,10 @@ fn prune_unused(paths: Vec<PathBuf>, only: Option<&Path>) -> io::Result<Vec<Stri
                 continue;
             }
             let target = root.join(relative);
-            prune_directories(&root, &root, Some(&target), &protected, &mut removed)?;
+            prune_directories(&root, &root, Some(&target), &protected, None, &mut removed)?;
         }
     } else {
-        prune_directories(&root, &root, None, &protected, &mut removed)?;
+        prune_directories(&root, &root, None, &protected, None, &mut removed)?;
     }
     Ok(removed)
 }
@@ -70,7 +73,7 @@ fn model_references(paths: Vec<PathBuf>) -> io::Result<ModelReferences> {
     let mut protected = ModelReferences::default();
     let mut visited = HashSet::new();
     for path in paths {
-        let directory = resolve_links(&path, &mut protected)?;
+        let directory = resolve_links(&path, &mut protected.traversed)?;
         protected.artifacts.insert(directory.clone());
         let mut pending = vec![directory];
         while let Some(dir) = pending.pop() {
@@ -87,7 +90,7 @@ fn model_references(paths: Vec<PathBuf>) -> io::Result<ModelReferences> {
                 if kind.is_dir() {
                     pending.push(entry.path());
                 } else if kind.is_symlink() {
-                    let target = resolve_links(&entry.path(), &mut protected)?;
+                    let target = resolve_links(&entry.path(), &mut protected.traversed)?;
                     if target.is_dir() {
                         pending.push(target.clone());
                     }
@@ -105,7 +108,7 @@ struct ModelReferences {
     traversed: HashSet<PathBuf>,
 }
 
-fn resolve_links(path: &Path, protected: &mut ModelReferences) -> io::Result<PathBuf> {
+pub(super) fn resolve_links(path: &Path, traversed: &mut HashSet<PathBuf>) -> io::Result<PathBuf> {
     let mut resolved = PathBuf::new();
     let mut remaining: VecDeque<_> = std::path::absolute(path)?
         .iter()
@@ -114,7 +117,7 @@ fn resolve_links(path: &Path, protected: &mut ModelReferences) -> io::Result<Pat
     let mut links = 0;
     while let Some(part) = remaining.pop_front() {
         if part == ".." {
-            protected.traversed.insert(resolved.clone());
+            traversed.insert(resolved.clone());
             resolved.pop();
             continue;
         }
@@ -128,7 +131,7 @@ fn resolve_links(path: &Path, protected: &mut ModelReferences) -> io::Result<Pat
                         path.display()
                     )));
                 }
-                protected.traversed.insert(resolved.clone());
+                traversed.insert(resolved.clone());
                 resolved.pop();
                 for part in target.iter().rev() {
                     remaining.push_front(part.to_owned());
@@ -145,21 +148,61 @@ fn resolve_links(path: &Path, protected: &mut ModelReferences) -> io::Result<Pat
     Ok(resolved)
 }
 
+fn legacy_partial_directories(directory: &Path) -> io::Result<HashSet<PathBuf>> {
+    let mut ancestors = HashSet::new();
+    let mut pending = vec![directory.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in dir.read_dir()? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file()
+                && let Some(keys) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.strip_prefix(".aileron-")?.strip_suffix(".part"))
+                && let Some((target, rest)) = keys.split_once('-')
+                && let Some((filename, digest)) = rest.split_once('-')
+                && [target, filename, digest]
+                    .iter()
+                    .all(|key| crate::manifests::validate_sha256(key).is_ok())
+            {
+                for ancestor in dir.ancestors() {
+                    if !ancestors.insert(ancestor.to_owned()) || ancestor == directory {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(ancestors)
+}
+
 fn prune_directories(
     root: &Path,
     parent: &Path,
     only: Option<&Path>,
     protected: &ModelReferences,
+    partial_directories: Option<&HashSet<PathBuf>>,
     removed: &mut Vec<String>,
 ) -> io::Result<()> {
     for entry in parent.read_dir()? {
         let entry = entry?;
         let path = entry.path();
+        let name = entry.file_name();
+        let managed_weights = parent == root
+            && name
+                .to_str()
+                .and_then(|s| s.strip_prefix(".aileron-weights-"))
+                .is_some_and(|s| {
+                    let (digest, repair) =
+                        s.split_once('.').map_or((s, None), |(d, r)| (d, Some(r)));
+                    crate::manifests::validate_sha256(digest).is_ok()
+                        && repair.is_none_or(|r| r.parse::<u64>().is_ok())
+                });
         if only.is_some_and(|target| !target.starts_with(&path) && !path.starts_with(target))
-            || entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b".aileron-")
+            || (name.as_encoded_bytes().starts_with(b".aileron-") && !managed_weights)
         {
             continue;
         }
@@ -179,11 +222,30 @@ fn prune_directories(
                 .any(|p| p.starts_with(&resolved))
         {
             if kind.is_dir() {
-                prune_directories(root, &path, only, protected, removed)?;
+                prune_directories(root, &path, only, protected, partial_directories, removed)?;
             }
             continue;
         }
         if kind.is_dir() {
+            let discovered;
+            let partial_directories = match partial_directories {
+                Some(known) => known,
+                None => {
+                    discovered = legacy_partial_directories(&path)?;
+                    &discovered
+                }
+            };
+            if partial_directories.contains(&path) {
+                prune_directories(
+                    root,
+                    &path,
+                    only,
+                    protected,
+                    Some(partial_directories),
+                    removed,
+                )?;
+                continue;
+            }
             std::fs::remove_dir_all(&path)?;
         } else {
             std::fs::remove_file(&path)?;
@@ -196,4 +258,40 @@ fn prune_directories(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_partials_preserve_ancestors_and_report_only_removed_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let digest = "a".repeat(64);
+        let partial = format!(".aileron-{digest}-{digest}-{digest}.part");
+        for keep in ["a/b/c", "a/b/d", "a/e/.aileron-hidden"] {
+            let directory = root.join(keep);
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(&partial), []).unwrap();
+        }
+        for orphan in ["a/b/c/orphan", "a/b/unneeded", "a/useless"] {
+            std::fs::create_dir_all(root.join(orphan).join("nested")).unwrap();
+        }
+        let mut removed = Vec::new();
+        prune_directories(
+            root,
+            root,
+            None,
+            &ModelReferences::default(),
+            None,
+            &mut removed,
+        )
+        .unwrap();
+        removed.sort();
+        assert_eq!(removed, ["a/b/c/orphan", "a/b/unneeded", "a/useless"]);
+        for keep in ["a/b/c", "a/b/d", "a/e/.aileron-hidden"] {
+            assert!(root.join(keep).join(&partial).is_file());
+        }
+    }
 }
