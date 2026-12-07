@@ -5,6 +5,11 @@ For example, a feed reader asks the desktop portal for `language.summarize`
 when the user selects "Summarize article". The user can grant the feed reader
 permission to generate text. They choose the model for summaries separately.
 
+The consent dialog shows "Summarize text" as the requested task. It asks for
+the `language.generate` permission because the feed reader can include other
+instructions in the article text. Give a new task its own permission only if
+the portal can enforce the restriction that permission promises.
+
 ## What the app can rely on
 
 The feed reader can check whether summarization is available before opening a
