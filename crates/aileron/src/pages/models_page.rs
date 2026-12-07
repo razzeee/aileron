@@ -1079,30 +1079,6 @@ fn format_size(gb: f64) -> String {
     }
 }
 
-fn format_profile_size(bytes: i64) -> String {
-    if bytes <= 0 {
-        return "unknown size".to_string();
-    }
-
-    let bytes = bytes as f64;
-    let kib = bytes / 1024.0;
-    if kib < 1.0 {
-        return format!("{} B", bytes as i64);
-    }
-
-    let mib = kib / 1024.0;
-    if mib < 1.0 {
-        return format!("{kib:.0} KB");
-    }
-
-    let gib = mib / 1024.0;
-    if gib < 1.0 {
-        return format!("{mib:.0} MB");
-    }
-
-    format!("{gib:.1} GB")
-}
-
 fn assignment_count(use_cases: &[String]) -> String {
     match use_cases.len() {
         0 => "Unassigned".to_string(),
@@ -1127,18 +1103,14 @@ fn selected_use_cases(checks: &[(CheckButton, &str)]) -> Vec<String> {
         .collect()
 }
 
-fn profile_availability(use_cases: &[String]) -> String {
-    if use_cases.is_empty() {
-        return "Unassigned".to_string();
-    }
-
+fn profile_availability(use_case: &str) -> String {
     use aileron_varlink::aileron_Inference::VarlinkClientInterface;
     let Ok(conn) = aileron_ipc::client::connect() else {
         return "Unavailable: daemon not reachable".to_string();
     };
     let mut client = aileron_varlink::aileron_Inference::VarlinkClient::new(conn);
     match client
-        .get_use_case_availability(crate::APP_ID.to_string(), use_cases[0].clone())
+        .get_use_case_availability(crate::APP_ID.to_string(), use_case.to_owned())
         .call()
     {
         Ok(reply) if reply.availability.is_available => "Available".to_string(),
@@ -2206,15 +2178,17 @@ fn refresh_model_list(lists: &ModelLists) {
             for model in &reply.profiles {
                 let row = ActionRow::new();
                 row.set_title(&model.profile_id);
-                let availability = profile_availability(&model.assigned_use_cases);
-                row.set_subtitle(&format!(
-                    "{} · {} · {} · {} · {}",
-                    availability,
-                    model_kind(&model.runtime_id, &model.use_cases),
-                    source_label(&model.source),
+                let mut summary = Vec::new();
+                if let Some(task) = model.assigned_use_cases.first() {
+                    summary.push(profile_availability(task));
+                }
+                summary.extend([
+                    model_kind(&model.runtime_id, &model.use_cases).to_string(),
+                    source_label(&model.source).to_string(),
                     assignment_count(&model.assigned_use_cases),
-                    format_profile_size(model.size_bytes)
-                ));
+                    super::installed_size(model.size_bytes),
+                ]);
+                row.set_subtitle(&summary.join(" · "));
 
                 let details_btn = Button::with_label("Details");
                 details_btn.set_valign(gtk4::Align::Center);
@@ -2618,10 +2592,13 @@ mod tests {
 
     #[test]
     fn formats_installed_profile_sizes_from_bytes() {
-        assert_eq!(format_profile_size(0), "unknown size");
-        assert_eq!(format_profile_size(512), "512 B");
-        assert_eq!(format_profile_size(18 * 1024 * 1024), "18 MB");
-        assert_eq!(format_profile_size(2 * 1024 * 1024 * 1024), "2.0 GB");
+        assert_eq!(crate::pages::installed_size(0), "unknown size");
+        assert_eq!(crate::pages::installed_size(512), "512 B");
+        assert_eq!(crate::pages::installed_size(18 * 1024 * 1024), "18.9 MB");
+        assert_eq!(
+            crate::pages::installed_size(2 * 1024 * 1024 * 1024),
+            "2.1 GB"
+        );
     }
 
     #[test]
@@ -2785,7 +2762,7 @@ mod tests {
     fn formats_generated_non_positive_profile_sizes_as_unknown(tc: TestCase) {
         let bytes = tc.draw(gs::integers::<i64>().max_value(0));
 
-        assert_eq!(format_profile_size(bytes), "unknown size");
+        assert_eq!(crate::pages::installed_size(bytes), "unknown size");
     }
 
     #[test]

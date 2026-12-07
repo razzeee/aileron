@@ -10,7 +10,8 @@ use libadwaita::{AlertDialog, ApplicationWindow, Breakpoint};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
 use super::{
-    LiveList, RefreshGeneration, format_duration, format_speed, install_is_terminal_status,
+    LiveList, RefreshGeneration, format_bytes, format_duration, format_speed,
+    install_is_terminal_status,
 };
 
 pub struct DownloadsPage {
@@ -670,19 +671,6 @@ fn measurable_bytes(install: &InstallStatus) -> Option<(f64, f64)> {
 
 fn progress_fraction(install: &InstallStatus) -> Option<f64> {
     measurable_bytes(install).map(|(copied, total)| copied / total)
-}
-
-fn format_bytes(bytes: i64) -> String {
-    let bytes = bytes.max(0);
-    if bytes >= 1_000_000_000 {
-        format!("{:.1} GB", bytes as f64 / 1_000_000_000.0)
-    } else if bytes >= 1_000_000 {
-        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
-    } else if bytes >= 1_000 {
-        format!("{:.1} KB", bytes as f64 / 1_000.0)
-    } else {
-        format!("{bytes} B")
-    }
 }
 
 fn runtime_progress_text(install: &InstallStatus) -> Option<String> {
