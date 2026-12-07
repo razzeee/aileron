@@ -3909,6 +3909,9 @@ async fn install_model_files(
                         "model directory is shared with profile {}",
                         profile.profile_id
                     );
+                    if profile.artifact_hashes.is_empty() {
+                        allowed.extend(["model.gguf".into(), "mmproj.gguf".into()]);
+                    }
                     allowed.extend(
                         profile
                             .artifact_hashes

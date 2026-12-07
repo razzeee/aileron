@@ -268,6 +268,17 @@ def check(root, registry, daemon):
                 }
             )
         )
+    old_speech = json.loads((data / "profiles/whisper-cpp.json").read_text())
+    old_speech.update(profile_id=r"speech\en", model_id="old-speech", runtime_id="whisper-cpp",
+                      artifact_path=str(data / "models/old-speech"), use_cases=["speech.translate"])
+    (data / "profiles/old-speech.json").write_text(json.dumps(old_speech))
+    old_weights = data / "models/old-weights"
+    old_weights.mkdir()
+    for filename in ["model.gguf", "mmproj.gguf", "notes"]:
+        (old_weights / filename).write_bytes(contents)
+    old_profile = json.loads((data / "profiles/llama-cpp.json").read_text())
+    old_profile.update(profile_id="old-weights", model_id="old-weights", artifact_path=str(old_weights))
+    (data / "profiles/old-weights.json").write_text(json.dumps(old_profile))
     invalid = json.loads((root / "models/whisper-cpp.json").read_text())
     invalid.update(profile_id="wrong-engine", use_cases=["language.summarize"])
     (root / "models/wrong-engine.json").write_text(json.dumps(invalid))
@@ -348,6 +359,7 @@ exec "$REAL_SKOPEO" "$@"
     process = subprocess.Popen([daemon], env=env, cwd=root)
     try:
         wait_for(endpoint.exists)
+        assert {r"speech\en", "llama-cpp"} <= {row["profile_id"] for row in call("List")["profiles"]}
         catalog = {
             profile["profile_id"]: profile for profile in call("ListCatalog")["profiles"]
         }
@@ -405,6 +417,20 @@ exec "$REAL_SKOPEO" "$@"
                 Registry.release_weight.set()
             held_id = install.result()["progress"]["profile_id"]
         check_shared_weights(root, registry, request, call)
+        renamed = dict(nested_manifest, profile_id="old-weights", model_id="old-weights")
+        renamed["artifacts"] = [dict(nested_manifest["artifacts"][0], filename="new.gguf",
+                                     url=f"http://{registry}/held.gguf", sha256=held_digest,
+                                     size_bytes=len(b"held weight"))]
+        (root / "models/old-weights.json").write_text(json.dumps(renamed))
+        refused = request("InstallManifest", profile_id="old-weights")
+        assert "unrelated entries" in refused["parameters"]["reason"], refused
+        assert (old_weights / "notes").read_bytes() == contents
+        (old_weights / "notes").unlink()
+        call("InstallManifest", profile_id="old-weights")
+        assert (old_weights / "new.gguf").read_bytes() == b"held weight"
+        assert not (old_weights / "mmproj.gguf").exists()
+        call("DeleteProfile", profile_id="old-weights", force=True)
+        (root / "models/old-weights.json").unlink()
         with tempfile.TemporaryDirectory(dir=data / "models") as workspace:
             namespace = Path(workspace)
             parent = namespace / "Publisher"
