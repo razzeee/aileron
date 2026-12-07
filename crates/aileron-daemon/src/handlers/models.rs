@@ -4846,6 +4846,7 @@ mod tests {
             gpus: Vec::new(),
             cluster_mode: false,
             cluster_node_count: 1,
+            cluster_node_gpu_counts: Vec::new(),
         }
     }
 
