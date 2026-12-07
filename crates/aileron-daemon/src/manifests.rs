@@ -247,7 +247,9 @@ fn is_artifact_quant(label: &str) -> bool {
 pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
     let mut parts = filename.rsplit('/');
     let filename = parts.next()?;
-    let stem = aileron_runtime::gguf::ShardName::model_stem(filename)?.to_ascii_uppercase();
+    let stem = aileron_runtime::gguf::ShardName::model_stem(filename)
+        .unwrap_or_default()
+        .to_ascii_uppercase();
     for (start, _) in stem.char_indices() {
         if start > 0 && !matches!(stem.as_bytes()[start - 1], b'_' | b'-' | b'.') {
             continue;
@@ -688,7 +690,7 @@ pub(crate) fn generated_llmfit_model_manifest(
     Ok(manifest)
 }
 
-#[derive(Default, Deserialize, serde::Serialize)]
+#[derive(Clone, Default, Deserialize, serde::Serialize)]
 pub(crate) struct ShardSource {
     stem: Option<String>,
     quantization: Option<String>,
@@ -722,6 +724,27 @@ impl ShardSource {
         }
         Ok(())
     }
+
+    pub(crate) fn declared_quantization(url: &reqwest::Url) -> Self {
+        let declared =
+            Self::from_path(&percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy());
+        Self {
+            stem: None,
+            ..declared
+        }
+    }
+}
+
+fn container_path(p: &str) -> PathBuf {
+    let mut path = PathBuf::from("/");
+    for component in std::path::Path::new(p).components() {
+        if component == std::path::Component::ParentDir {
+            path.pop();
+        } else {
+            path.push(component);
+        }
+    }
+    path
 }
 
 fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
@@ -777,15 +800,8 @@ fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
                         .runtime_options
                         .get("MMPROJ_PATH")
                         .is_some_and(|p| {
-                            let mut path = PathBuf::from("/");
-                            for component in std::path::Path::new(p).components() {
-                                if component == std::path::Component::ParentDir {
-                                    path.pop();
-                                } else {
-                                    path.push(component);
-                                }
-                            }
-                            path == std::path::Path::new("/model").join(&artifact.filename)
+                            container_path(p)
+                                == std::path::Path::new("/model").join(&artifact.filename)
                         }))
             {
                 bail!("split GGUF projectors are not supported");
@@ -794,6 +810,14 @@ fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
                 || (artifact.role == "model" && shard.part != 1)
             {
                 bail!("invalid GGUF shard number: {}", artifact.filename);
+            }
+            if llama
+                && artifact.role == "model"
+                && manifest.runtime_options.get("MODEL_PATH").is_some_and(|p| {
+                    container_path(p) != PathBuf::from("/model").join(&artifact.filename)
+                })
+            {
+                bail!("MODEL_PATH must select the first GGUF model shard");
             }
             if llama && (shard.prefix.is_empty() || artifact.filename != shard.filename(shard.part))
             {
@@ -977,9 +1001,10 @@ fn normalize_model_manifest(
     if matches!(
         runtime_id.as_str(),
         LLAMA_RUNTIME_ID | SYSTEMONE_RUNTIME_ID | COMBINED_RUNTIME_ID
-    ) && let Some(model) = artifacts.iter().find(|a| {
-        a.role == "model" && aileron_runtime::gguf::ShardName::requires_siblings(&a.filename)
-    }) {
+    ) && let Some(model) = artifacts
+        .iter()
+        .find(|a| a.role == "model" && a.filename != "model.gguf")
+    {
         raw.runtime_options
             .entry("MODEL_PATH".into())
             .or_insert_with(|| format!("/model/{}", model.filename));
@@ -1779,6 +1804,22 @@ mod tests {
     }
 
     #[test]
+    fn standalone_model_path_respects_the_packaged_filename_and_override() {
+        let mut manifest = serde_json::json!({"runtime_id":"llama-cpp","artifacts":[{
+            "role":"model","filename":"weights.gguf","url":"https://example.org/weights.gguf","sha256":"a".repeat(64)
+        }]});
+        for expected in ["/model/weights.gguf", "/model/override.gguf"] {
+            assert_eq!(
+                parse_model_manifest_json(&manifest.to_string())
+                    .unwrap()
+                    .runtime_options["MODEL_PATH"],
+                expected
+            );
+            manifest["runtime_options"] = serde_json::json!({"MODEL_PATH":"/model/override.gguf"});
+        }
+    }
+
+    #[test]
     fn manifest_requires_all_shards_and_starts_with_part_one() {
         let first = serde_json::json!({
             "role": "model",
@@ -1802,6 +1843,10 @@ mod tests {
                 "sha256": "b".repeat(64),
             }));
         let parsed = parse_model_manifest_json(&manifest.to_string()).unwrap();
+        let mut overridden = manifest.clone();
+        overridden["runtime_options"] =
+            serde_json::json!({"MODEL_PATH":"model/M-00002-of-00002.gguf"});
+        assert!(parse_model_manifest_json(&overridden.to_string()).is_err());
         assert_eq!(
             parsed.runtime_options["MODEL_PATH"],
             "/model/M-00001-of-00002.gguf"

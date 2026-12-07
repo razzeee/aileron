@@ -2404,8 +2404,26 @@ fn select_hf_model_files<'a>(
         .into_iter()
         .filter_map(|((prefix, total), mut parts)| {
             parts.sort_unstable_by_key(|(part, _)| *part);
-            (parts.len() == total && parts.iter().zip(1..).all(|((part, _), n)| *part == n))
-                .then_some(((hf_file_score(prefix), total, prefix), parts))
+            let complete = |parts: &[(usize, &HfSibling)]| {
+                parts.len() == total && parts.iter().zip(1..).all(|((part, _), n)| *part == n)
+            };
+            if !complete(&parts) {
+                let mut spellings = HashMap::new();
+                for (part, file) in parts {
+                    let name = aileron_runtime::gguf::ShardName::parse(&file.rfilename)?;
+                    spellings
+                        .entry(name.installed_filename(1))
+                        .or_insert_with(Vec::new)
+                        .push((part, file));
+                }
+                let canonical = format!("{prefix}-00001-of-{total:05}.gguf");
+                parts = spellings
+                    .into_iter()
+                    .filter(|(_, group)| complete(group))
+                    .min_by(|(a, _), (b, _)| (a != &canonical, a).cmp(&(b != &canonical, b)))?
+                    .1;
+            }
+            Some(((hf_file_score(prefix), total, prefix), parts))
         })
         .min_by(|a, b| a.0.cmp(&b.0))
     {
@@ -3846,6 +3864,54 @@ struct WeightPartial<'a> {
     pending_companion_bytes: u64,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ShardCheckpoint {
+    request_hash: String,
+    source: manifests::ShardSource,
+}
+
+impl WeightPartial<'_> {
+    fn request_hash(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(self.artifact.sha256.to_ascii_lowercase());
+        hash.update(self.artifact.url.as_bytes());
+        hex_digest(&hash.finalize())
+    }
+
+    fn load_source(&self) -> Option<manifests::ShardSource> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            )
+            .open(self.path.with_extension("source"))
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let checkpoint: ShardCheckpoint =
+            serde_json::from_reader(std::io::BufReader::new(file.take(65536))).ok()?;
+        (checkpoint.request_hash == self.request_hash()).then_some(checkpoint.source)
+    }
+
+    fn save_source(&self, source: manifests::ShardSource) -> anyhow::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(
+            self.path.parent().context("missing model directory")?,
+        )?;
+        serde_json::to_writer(
+            &mut file,
+            &ShardCheckpoint {
+                request_hash: self.request_hash(),
+                source,
+            },
+        )?;
+        file.persist(self.path.with_extension("source"))?;
+        Ok(())
+    }
+}
+
 async fn validate_weight_shard(path: PathBuf, artifact: &ManifestArtifact) -> anyhow::Result<()> {
     let name = artifact.shard_name().into_owned();
     tokio::task::spawn_blocking(move || aileron_runtime::gguf::validate_shard(&path, &name)).await?
@@ -3883,14 +3949,20 @@ fn prepare_weight_partials<'a>(
         let Some((name_key, digest)) = name
             .to_str()
             .and_then(|s| s.strip_prefix(&prefix))
-            .and_then(|s| s.strip_suffix(".part"))
+            .and_then(|s| {
+                s.strip_suffix(".part")
+                    .or_else(|| s.strip_suffix(".source"))
+            })
             .and_then(|s| s.split_once('-'))
         else {
             continue;
         };
         if manifests::validate_sha256(name_key).is_ok()
             && manifests::validate_sha256(digest).is_ok()
-            && !partials.iter().any(|p| p.path.file_name() == Some(&name))
+            && !partials.iter().any(|p| {
+                p.path.file_name() == Some(&name)
+                    || p.path.with_extension("source").file_name() == Some(&name)
+            })
             && entry.file_type()?.is_file()
         {
             std::fs::remove_file(entry.path())?;
@@ -3906,6 +3978,7 @@ async fn download_artifacts_to_temp(
     partials: &[WeightPartial<'_>],
 ) -> anyhow::Result<()> {
     let client = reqwest::Client::builder().build()?;
+    let mut sources = HashMap::new();
     for weight in partials {
         let artifact = weight.artifact;
         let partial = &weight.path;
@@ -3914,8 +3987,18 @@ async fn download_artifacts_to_temp(
             tokio::fs::create_dir_all(parent).await?;
         }
         match partial.symlink_metadata() {
-            Ok(meta) if meta.is_file() && meta.nlink() == 1 => std::fs::rename(partial, &dest)?,
+            Ok(meta) if meta.is_file() && meta.nlink() == 1 => {
+                std::fs::rename(partial, &dest)?;
+                if let Some(source) = weight.load_source() {
+                    sources.insert(&weight.path, source);
+                }
+            }
             Ok(_) => anyhow::bail!("invalid saved weight: {}", partial.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match std::fs::remove_file(weight.path.with_extension("source")) {
+            Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -3933,16 +4016,44 @@ async fn download_artifacts_to_temp(
         .await;
         let dest = temp_dir.join(&artifact.filename);
         let transfer = async {
-            let (bytes, resolved) =
-                download_weight(&client, state, profile_id, weight, &dest, completed_bytes).await?;
+            let cached = sources.remove(&weight.path);
+            let (bytes, resolved, reused) = download_weight(
+                &client,
+                state,
+                profile_id,
+                weight,
+                &dest,
+                completed_bytes,
+                cached,
+            )
+            .await?;
             validate_weight_shard(dest, artifact).await?;
             if let Some(resolved) = resolved
                 && let Some(shard) = aileron_runtime::gguf::ShardName::parse(&artifact.shard_name())
             {
-                shard_sources
+                let (identity, group) = shard_sources
                     .entry((shard.prefix.to_owned(), shard.total))
-                    .or_insert_with(manifests::ShardSource::default)
-                    .check(resolved)?;
+                    .or_insert_with(|| (manifests::ShardSource::default(), Vec::new()));
+                group.push((weight, reused));
+                sources.insert(&weight.path, resolved);
+                if let Err(conflict) =
+                    check_download_source(identity, artifact, &sources[&weight.path])
+                {
+                    if !group.iter().any(|(_, cached)| *cached) {
+                        return Err(conflict);
+                    }
+                    for (saved, cached) in group.iter_mut() {
+                        if *cached {
+                            let refreshed = refresh_shard_source(&client, saved.artifact).await?;
+                            sources.insert(&saved.path, refreshed);
+                            *cached = false;
+                        }
+                    }
+                    *identity = manifests::ShardSource::default();
+                    for (saved, _) in group.iter() {
+                        check_download_source(identity, saved.artifact, &sources[&saved.path])?;
+                    }
+                }
             }
             Ok(bytes)
         };
@@ -3961,6 +4072,9 @@ async fn download_artifacts_to_temp(
                     let path = temp_dir.join(&saved.artifact.filename);
                     if path.metadata().is_ok_and(|meta| meta.len() > 0) {
                         std::fs::rename(path, &saved.path)?;
+                        if let Some(source) = sources.remove(&saved.path) {
+                            saved.save_source(source)?;
+                        }
                     }
                 }
                 return Err(error);
@@ -3968,6 +4082,47 @@ async fn download_artifacts_to_temp(
         }
     }
     Ok(())
+}
+
+fn check_download_source(
+    identity: &mut manifests::ShardSource,
+    artifact: &ManifestArtifact,
+    resolved: &manifests::ShardSource,
+) -> anyhow::Result<()> {
+    identity.check(manifests::ShardSource::declared_quantization(
+        &reqwest::Url::parse(&artifact.url)?,
+    ))?;
+    identity.check(resolved.clone())
+}
+
+async fn refresh_shard_source(
+    client: &reqwest::Client,
+    artifact: &ManifestArtifact,
+) -> anyhow::Result<manifests::ShardSource> {
+    use sha2::{Digest, Sha256};
+    let mut response = client
+        .get(&artifact.url)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await?
+        .error_for_status()?;
+    let path = percent_encoding::percent_decode_str(response.url().path())
+        .decode_utf8_lossy()
+        .into_owned();
+    anyhow::ensure!(
+        aileron_runtime::gguf::ShardName::numbering_matches(&path, &artifact.shard_name()),
+        "redirected GGUF shard number changed"
+    );
+    let mut hash = Sha256::new();
+    while let Some(bytes) = response.chunk().await? {
+        hash.update(&bytes);
+    }
+    anyhow::ensure!(
+        hex_digest(&hash.finalize()).eq_ignore_ascii_case(&artifact.sha256),
+        "checksum mismatch for {}",
+        artifact.filename
+    );
+    Ok(manifests::ShardSource::from_path(&path))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -4018,7 +4173,8 @@ async fn download_weight(
     weight: &WeightPartial<'_>,
     dest: &Path,
     completed_bytes: u64,
-) -> anyhow::Result<(u64, Option<manifests::ShardSource>)> {
+    cached: Option<manifests::ShardSource>,
+) -> anyhow::Result<(u64, Option<manifests::ShardSource>, bool)> {
     use reqwest::{StatusCode, header};
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -4040,7 +4196,6 @@ async fn download_weight(
     );
     let mut offset = metadata.len();
     let mut hasher = Sha256::new();
-    const SOURCE_ATTR: &str = "user.aileron.shard-source";
     let split = aileron_runtime::gguf::ShardName::requires_siblings(&artifact.shard_name());
     if offset > 0 && (size == 0 || offset <= size) {
         hasher = hash_file_contents(&mut file).await?;
@@ -4049,13 +4204,10 @@ async fn download_weight(
         {
             set_install_bytes(state, profile_id, completed_bytes + offset).await?;
             if !split {
-                return Ok((offset, None));
+                return Ok((offset, None, false));
             }
-            let mut buffer = vec![0u8; 65536];
-            if let Ok(len) = rustix::fs::fgetxattr(&file, SOURCE_ATTR, &mut buffer[..])
-                && let Ok(source) = serde_json::from_slice(&buffer[..len])
-            {
-                return Ok((offset, Some(source)));
+            if cached.is_some() {
+                return Ok((offset, cached, true));
             }
             offset = 0;
         }
@@ -4161,15 +4313,7 @@ async fn download_weight(
                         .decode_utf8_lossy(),
                 )
             });
-            if let Some(source) = &source {
-                let _ = rustix::fs::fsetxattr(
-                    &file,
-                    SOURCE_ATTR,
-                    &serde_json::to_vec(source)?,
-                    rustix::fs::XattrFlags::empty(),
-                );
-            }
-            return Ok((downloaded, source));
+            return Ok((downloaded, source, false));
         }
         anyhow::ensure!(
             offset > 0,
@@ -6904,6 +7048,14 @@ mod tests {
             artifacts,
         )
         .unwrap();
+        let mut alternates = info.siblings.clone();
+        alternates.push(hf_sibling(
+            "Q4_K_M/MyModel-00001-of-00002.gguf",
+            &"f".repeat(64),
+            3,
+        ));
+        let selected = select_hf_model_files("Q4_K_M", &alternates).unwrap();
+        assert_eq!(selected[0].rfilename, "Q4_K_M/MyModel-00001-of-00002.gguf");
         let mut incomplete = manifest.artifacts.clone();
         incomplete[1].size_bytes = 0;
         let download = manifests::GgufDownload::from_artifacts(&incomplete).unwrap();

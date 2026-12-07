@@ -88,7 +88,10 @@ fn model_weight_bytes(path: &Path) -> Result<u64> {
         return Ok(path.metadata()?.len());
     };
     (1..=shard.total).try_fold(0_u64, |bytes, part| {
-        let size = path.with_file_name(shard.filename(part)).metadata()?.len();
+        let size = path
+            .with_file_name(shard.installed_filename(part))
+            .metadata()?
+            .len();
         bytes.checked_add(size).context("GGUF shard sizes overflow")
     })
 }
@@ -329,6 +332,10 @@ mod tests {
         let standalone = dir.path().join("model-00001-OF-00001.GGUF");
         std::fs::write(&standalone, [0; 7]).unwrap();
         assert_eq!(model_weight_bytes(&standalone).unwrap(), 7);
+        let legacy = dir.path().join("model-00001-OF-00002.GGUF");
+        std::fs::write(&legacy, [0; 2]).unwrap();
+        std::fs::write(dir.path().join("model-00002-OF-00002.GGUF"), [0; 4]).unwrap();
+        assert_eq!(model_weight_bytes(&legacy).unwrap(), 6);
         let first = dir.path().join("model-00001-of-00002.gguf");
         std::fs::write(&first, [0; 2]).unwrap();
         assert!(model_weight_bytes(&first).is_err());

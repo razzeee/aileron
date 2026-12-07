@@ -467,18 +467,25 @@ exec "$REAL_SKOPEO" "$@"
         reply = request("InstallManifest", profile_id="redirected-set")
         assert "404" in reply["parameters"]["reason"], reply
         partial, = (p for p in data.rglob("*.part") if p.read_bytes() == shard)
-        saved_source = "user.aileron.shard-source" in os.listxattr(partial)
+        assert partial.with_suffix(".source").is_file()
+        partial.with_suffix(".source").unlink()
+        reply = request("InstallManifest", profile_id="redirected-set")
+        assert "B-00002-of-00002.gguf" in reply["parameters"]["reason"], reply
+        assert Registry.transfers.count("A-00001-of-00002.gguf") == 2
+        first = Registry.blobs.pop("A-00001-of-00002.gguf")
+        reply = request("InstallManifest", profile_id="redirected-set")
+        assert "B-00002-of-00002.gguf" in reply["parameters"]["reason"], reply
+        Registry.blobs["A-00001-of-00002.gguf"] = first
         Registry.blobs["B-00002-of-00002.gguf"] = second
         reply = request("InstallManifest", profile_id="redirected-set")
         assert "different source models" in reply["parameters"]["reason"], reply
         assert partial.read_bytes() == shard
-        assert Registry.transfers.count("A-00001-of-00002.gguf") == (1 if saved_source else 2)
-        if saved_source:
-            os.removexattr(partial, "user.aileron.shard-source")
-            reply = request("InstallManifest", profile_id="redirected-set")
-            assert "different source models" in reply["parameters"]["reason"], reply
-            assert Registry.transfers.count("A-00001-of-00002.gguf") == 2
-        partial.unlink()
+        assert Registry.transfers.count("A-00001-of-00002.gguf") == 3
+        Registry.blobs["B-00001-of-00002.gguf"] = first
+        Registry.redirects["/part1"] = "/B-00001-of-00002.gguf"
+        call("InstallManifest", profile_id="redirected-set")
+        call("DeleteProfile", profile_id="redirected-set", force=True)
+        assert not partial.with_suffix(".source").exists()
         Registry.blobs["A-00002-of-00002.gguf"] = gguf_part(1)
         for part, artifact in enumerate(artifacts, 1):
             alias = f"alias-{part:05}-of-00002.gguf"
@@ -489,6 +496,15 @@ exec "$REAL_SKOPEO" "$@"
         }))
         call("InstallManifest", profile_id="redirected-set")
         call("DeleteProfile", profile_id="redirected-set", force=True)
+        artifacts[0]["url"] = f"http://{registry}/Q4_K_M/part1"
+        Registry.redirects["/Q4_K_M/part1"] = "/opaque"
+        Registry.redirects["/part2"] = "/Q8_0/A-00002-of-00002.gguf"
+        artifacts[1]["url"] = f"http://{registry}/part2"
+        (root / "models/mixed-quant.json").write_text(json.dumps({
+            "runtime_id": "llama-cpp", "artifacts": artifacts,
+        }))
+        reply = request("InstallManifest", profile_id="mixed-quant")
+        assert "different quantizations" in reply["parameters"]["reason"], reply
         pause = root / "pause-copy"
         pause.touch()
         try:
