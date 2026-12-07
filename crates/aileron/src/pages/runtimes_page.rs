@@ -152,7 +152,7 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                 items.push((
                     RuntimeKey::Message("cache"),
                     RuntimeItem::Message(
-                        format!("Shared download cache: {}", format_bytes(bytes)),
+                        format!("Shared download cache: {}", super::format_bytes(bytes)),
                         String::new(),
                     ),
                 ));
@@ -410,7 +410,7 @@ fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> S
 
     format!(
         "{} · {} · {usage} · {status}",
-        format_bytes(image.size_bytes),
+        super::installed_size(image.size_bytes),
         source_label(&image.source),
     )
 }
@@ -626,31 +626,10 @@ fn append_message(list_box: &Rc<RuntimeView>, message: &str) {
     )]);
 }
 
-fn format_bytes(bytes: i64) -> String {
-    if bytes <= 0 {
-        return "unknown size".to_string();
-    }
-    let bytes = bytes as f64;
-    let units = ["B", "KB", "MB", "GB", "TB"];
-    let mut value = bytes;
-    let mut unit = units[0];
-    for next_unit in units.iter().skip(1) {
-        if value < 1024.0 {
-            break;
-        }
-        value /= 1024.0;
-        unit = next_unit;
-    }
-    if unit == "B" {
-        format!("{} {unit}", value as i64)
-    } else {
-        format!("{value:.1} {unit}")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pages::installed_size;
     use hegel::TestCase;
     use hegel::generators as gs;
 
@@ -658,13 +637,13 @@ mod tests {
     fn formats_non_positive_runtime_image_sizes_as_unknown(tc: TestCase) {
         let bytes = tc.draw(gs::integers::<i64>().max_value(0));
 
-        assert_eq!(format_bytes(bytes), "unknown size");
+        assert_eq!(installed_size(bytes), "unknown size");
     }
 
     #[hegel::test]
     fn formats_runtime_image_sizes_with_expected_units(tc: TestCase) {
         let bytes = tc.draw(gs::integers::<i64>().min_value(1).max_value(i64::MAX / 2));
-        let formatted = format_bytes(bytes);
+        let formatted = installed_size(bytes);
 
         assert!(
             [" B", " KB", " MB", " GB", " TB"]
@@ -677,8 +656,8 @@ mod tests {
 
     #[test]
     fn formats_runtime_image_size_boundaries() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+        assert_eq!(installed_size(512), "512 B");
+        assert_eq!(installed_size(1_000_000), "1.0 MB");
     }
 
     fn unchecked_image() -> OciRuntimeImage {

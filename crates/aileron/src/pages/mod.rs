@@ -102,6 +102,28 @@ pub(super) fn source_label(source: &str) -> &'static str {
     }
 }
 
+fn format_bytes(bytes: i64) -> String {
+    let bytes = bytes.max(0);
+    for (unit, divisor) in [
+        ("TB", 1_000_000_000_000),
+        ("GB", 1_000_000_000),
+        ("MB", 1_000_000),
+        ("KB", 1_000),
+    ] {
+        if bytes >= divisor {
+            return format!("{:.1} {unit}", bytes as f64 / divisor as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
+fn installed_size(bytes: i64) -> String {
+    if bytes <= 0 {
+        return "unknown size".to_string();
+    }
+    format_bytes(bytes)
+}
+
 pub(super) fn format_speed(bytes_per_second: i64) -> String {
     let bytes_per_second = bytes_per_second as f64;
     if bytes_per_second >= 1_000_000_000.0 {
