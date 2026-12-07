@@ -53,13 +53,14 @@ request sequence:
 
 1. Call `GetUseCaseAvailability` for each use case your app needs.
 2. Create a session with stable instructions and read `session_handle` from the returned request's `Response` signal.
-3. If you want to start loading the model before the first request, call `Prewarm`.
+3. To start the container before the first inference request, call `Prewarm`.
 4. Send task input through the appropriate method and correlate stream signals by `request_handle`.
 5. Close the returned `org.freedesktop.portal.Session` handle when the user-visible task is complete.
 
 Use `handle_token` to predict the request path and subscribe before the call. A fast request can emit its first signal before the method returns. If you also need to predict the session path, pass `session_handle_token` to `CreateSession`. Both tokens are caller-chosen path suffixes. Choose unique, hard-to-guess strings and check the returned paths. The portal may append a suffix if a path is in use.
 
 `Prewarm` starts the container for the assigned profile. Other sessions that use that profile can reuse the container. If you skip `Prewarm`, the first inference request starts it.
+The runtime decides when to load the model. For example, the vision foundation runtime loads it on the first valid inference request.
 
 To cancel, close the request. The portal removes its handle, so do not wait for a later `Response`. Runtime preparation already in progress may finish in the background.
 
@@ -215,8 +216,10 @@ with the JSON Schema for its arguments.
 
 Your app decides whether to execute each `ToolCall`. Check
 `ToolCall.arguments_json` against the registered schema, enforce the app's
-permissions and ask for confirmation before running the tool. Return the
-result or denial with `StreamSubmitToolResultsGuided`. Pass the same guided
+permissions and ask for confirmation before running the tool. Submit all
+pending results together in one `StreamSubmitToolResultsGuided` request.
+Include a result with the original call ID for every call, even if the user
+declined it or the tool failed. Pass the same guided
 fields as in the original request. The daemon and runtime never execute tools.
 
 See [Tool calls and approval](tool-calling.md) for argument checks and the demo's confirmation dialog.
