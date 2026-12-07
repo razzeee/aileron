@@ -7,7 +7,7 @@ use llmfit_core::{Capability, LlmModel, ModelFormat, UseCase};
 use serde::Deserialize;
 
 use crate::hardware::Variant;
-use crate::profiles::{RuntimeCandidate, RuntimeImage};
+use crate::profiles::{RuntimeCandidate, RuntimeImage, RuntimeImageSource};
 
 pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
 pub(crate) const SYSTEMONE_RUNTIME_ID: &str = "systemone";
@@ -131,7 +131,7 @@ impl ModelManifest {
             runtime_options: self.runtime_options,
             artifact_path,
             runtime_images: self.runtime_images,
-            runtime_images_resolved: false,
+            runtime_image_source: RuntimeImageSource::LegacyHints,
             use_cases: self.use_cases,
             specializations: self.specializations,
             artifact_hashes: self
@@ -438,7 +438,7 @@ impl RuntimeManifestStore {
                 .runtime_images
                 .extend(self.images_for(&profile.runtime_id));
         }
-        profile.runtime_images_resolved = true;
+        profile.runtime_image_source = RuntimeImageSource::Recorded;
     }
 
     pub(crate) fn local_candidates_for_profile(
@@ -446,7 +446,7 @@ impl RuntimeManifestStore {
         profile: &crate::profiles::Profile,
         detected: Variant,
     ) -> Vec<RuntimeCandidate> {
-        if profile.runtime_images_resolved {
+        if profile.runtime_image_source == RuntimeImageSource::Recorded {
             return profile.runtime_candidates(detected);
         }
         self.legacy_local_candidates(profile, detected)
@@ -1321,19 +1321,19 @@ fn validate_artifact(artifact: &ManifestArtifact) -> Result<()> {
         validate_artifact_role(&artifact.role)?;
     }
     validate_non_empty("artifacts[].url", &artifact.url)?;
-    validate_non_empty("artifacts[].filename", &artifact.filename)?;
-    if artifact.filename == "."
-        || artifact.filename == ".."
-        || artifact.filename.contains('/')
-        || artifact.filename.contains('\\')
-        || artifact.filename.chars().any(char::is_control)
-    {
-        bail!(
-            "artifact filename must not contain path separators: {}",
-            artifact.filename
-        );
-    }
+    validate_filename_component("artifact filename", &artifact.filename)?;
     validate_sha256(&artifact.sha256)
+}
+
+pub(crate) fn validate_filename_component(field: &str, value: &str) -> Result<()> {
+    validate_non_empty(field, value)?;
+    if matches!(value, "." | "..")
+        || value.contains(['/', '\\'])
+        || value.chars().any(char::is_control)
+    {
+        bail!("{field} must not contain path separators: {value}");
+    }
+    Ok(())
 }
 
 fn validate_runtime_option(key: &str, value: &str) -> Result<()> {
@@ -2230,7 +2230,7 @@ mod tests {
         let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
         assert_eq!(selected(&candidates).image_ref, legacy);
 
-        profile.runtime_images_resolved = true;
+        profile.runtime_image_source = RuntimeImageSource::Recorded;
         install(user.path(), &previous);
         install(system.path(), &cuda.image_ref);
         let candidates = manifests.local_candidates_for_profile(&profile, Variant::Cuda);
@@ -2630,6 +2630,21 @@ mod tests {
         let err = parse_model_manifest_json(data).expect_err("path traversal should fail");
 
         assert!(err.to_string().contains("path separators"));
+    }
+
+    #[test]
+    fn model_directory_allows_nested_relative_names() {
+        assert!(validate_model_id("group/model").is_ok());
+        for id in ["", ".", "..", "group/../model", "/model"] {
+            assert!(validate_model_id(id).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_non_component_profile_id_before_install() {
+        let manifest = r#"{"profile_id":"group/model","model_id":"group/model","runtime_id":"stub","use_cases":["language.summarize"],"artifacts":[]}"#;
+        let error = parse_model_manifest_json(manifest).unwrap_err();
+        assert!(error.to_string().contains("profile_id"));
     }
 
     #[test]

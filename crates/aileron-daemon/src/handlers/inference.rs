@@ -1057,28 +1057,35 @@ fn authorize_capability(
     }
 }
 
-fn assigned_profile_id_for_use_case(guard: &crate::state::Inner, use_case: &str) -> Option<String> {
-    if let Some(profile_id) = guard.assignments.get(use_case) {
-        if use_case == "language.classify"
-            && !guard
-                .profiles
-                .get(profile_id)
-                .is_some_and(|profile| profile.supports_use_case(use_case))
-        {
-            return None;
-        }
-        return Some(profile_id.to_string());
+pub(super) fn assigned_profile_id_for_use_case(
+    guard: &crate::state::Inner,
+    use_case: &str,
+) -> Option<String> {
+    if let Some(profile_id) = explicit_profile_for_use_case(guard, use_case) {
+        return Some(profile_id.to_owned());
     }
 
     if use_case == "speech.translate" {
-        let profile_id = guard.assignments.get("speech.transcribe")?;
+        let profile_id = explicit_profile_for_use_case(guard, "speech.transcribe")?;
         let profile = guard.profiles.get(profile_id)?;
-        if profile.supports_use_case("speech.translate") {
+        if super::models::profile_supports_use_case(profile, "speech.translate") {
             return Some(profile_id.to_string());
         }
     }
 
     None
+}
+
+pub(super) fn explicit_profile_for_use_case<'a>(
+    guard: &'a crate::state::Inner,
+    use_case: &str,
+) -> Option<&'a str> {
+    guard.assignments.get(use_case).filter(|id| {
+        guard
+            .profiles
+            .get(id)
+            .is_some_and(|profile| super::models::profile_supports_use_case(profile, use_case))
+    })
 }
 
 enum TranscriptionInput {
@@ -3068,17 +3075,7 @@ fn validate_runtime_profile_compatibility(
             profile.runtime_id
         ));
     }
-    if profile.runtime_id != "vision-foundation" {
-        return Ok(());
-    }
-
-    if matches!(
-        use_case,
-        "vision.detect" | "vision.segment" | "vision.depth"
-    ) && (profile.artifact_hashes.len() != 1
-        || profile.artifact_hashes[0].role != "model"
-        || profile.artifact_hashes[0].filename != "model.pt")
-    {
+    if !super::models::artifacts_support_use_case(profile, use_case) {
         return Err(format!(
             "profile {} is incompatible with vision-foundation {use_case}: exactly one model artifact named model.pt is required",
             profile.profile_id
@@ -3962,7 +3959,7 @@ mod tests {
             runtime_options: std::collections::HashMap::new(),
             artifact_path: PathBuf::from("/tmp/test-model.gguf"),
             runtime_images: Vec::new(),
-            runtime_images_resolved: false,
+            runtime_image_source: crate::profiles::RuntimeImageSource::LegacyHints,
             use_cases: vec!["language.generate".to_string()],
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),
@@ -4119,7 +4116,7 @@ mod tests {
             runtime_options: std::collections::HashMap::new(),
             artifact_path: PathBuf::from("/tmp/test-model"),
             runtime_images: Vec::new(),
-            runtime_images_resolved: false,
+            runtime_image_source: crate::profiles::RuntimeImageSource::LegacyHints,
             use_cases: Vec::new(),
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),

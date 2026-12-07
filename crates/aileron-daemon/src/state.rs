@@ -35,7 +35,7 @@ pub type SharedProfileExecutionStates = Arc<StdMutex<ProfileExecutionStates>>;
 
 #[derive(Debug, Clone)]
 pub struct InstallRecord {
-    pub model_id: Option<String>,
+    pub artifact_paths: Vec<std::path::PathBuf>,
     pub runtime_refs: Vec<String>,
     pub bytes_pulled: u64,
     pub total_bytes: u64,
@@ -202,22 +202,11 @@ pub struct SharedState(
     pub SharedProfileExecutionStates,
 );
 
-fn remove_unsupported_classify_assignment(assignments: &mut Assignments, profiles: &ProfileStore) {
-    if assignments
-        .get("language.classify")
-        .and_then(|id| profiles.get(id))
-        .is_none_or(|profile| !profile.supports_use_case("language.classify"))
-    {
-        assignments.0.remove("language.classify");
-    }
-}
-
 impl SharedState {
     pub async fn load(config: Config) -> anyhow::Result<Self> {
         let permissions = PermissionStore::load()?;
-        let mut assignments = Assignments::load()?;
+        let assignments = Assignments::load()?;
         let profiles = ProfileStore::load()?;
-        remove_unsupported_classify_assignment(&mut assignments, &profiles);
         let runtimes = RuntimeManifestStore::load()?;
         let mut containers = ContainerPool::new();
         containers.idle_timeout_secs = config.idle_timeout_secs;
