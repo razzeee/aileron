@@ -75,7 +75,7 @@ pub(crate) struct StartupFitInputs {
 
 impl StartupFitInputs {
     pub fn from_profile(profile: &crate::profiles::Profile, memory_limit: &str) -> Option<Self> {
-        let id = profile.fit_model_id();
+        let (id, quant) = profile.fit_metadata();
         if id.is_empty() {
             return None;
         }
@@ -88,7 +88,7 @@ impl StartupFitInputs {
             model,
             download: GgufDownload {
                 bytes,
-                quant: profile.gguf_quantization.clone(),
+                quant,
                 ..Default::default()
             },
             system: detect_system(memory_limit),

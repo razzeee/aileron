@@ -321,27 +321,25 @@ impl VarlinkInterface for ModelsHandler {
     }
 
     fn list_catalog(&self, call: &mut dyn Call_ListCatalog) -> varlink::Result<()> {
-        let (variant, runtimes, config, installed, memory_gb, installing_profiles) =
-            self.rt.block_on(async {
-                let guard = self.state.0.lock().await;
-                (
-                    guard.variant,
-                    guard.runtimes.clone(),
-                    guard.config.clone(),
-                    guard
-                        .profiles
-                        .all()
-                        .cloned()
-                        .map(|p| (p.profile_id.clone(), p))
-                        .collect::<HashMap<_, _>>(),
-                    crate::hardware::total_memory_gb(),
-                    guard
-                        .installing_profiles
-                        .keys()
-                        .cloned()
-                        .collect::<Vec<_>>(),
-                )
-            });
+        let (variant, runtimes, config, installed, installing_profiles) = self.rt.block_on(async {
+            let guard = self.state.0.lock().await;
+            (
+                guard.variant,
+                guard.runtimes.clone(),
+                guard.config.clone(),
+                guard
+                    .profiles
+                    .all()
+                    .cloned()
+                    .map(|p| (p.profile_id.clone(), p))
+                    .collect::<HashMap<_, _>>(),
+                guard
+                    .installing_profiles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        });
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
         let mut profiles = manifests::list_catalog_profiles().unwrap_or_default();
         for profile in &mut profiles {
@@ -364,13 +362,7 @@ impl VarlinkInterface for ModelsHandler {
             profile.specializations.clone_from(&saved.specializations);
             if let Some(bytes) = saved.gguf_bytes() {
                 let download = profile.gguf.get_or_insert_with(Default::default);
-                let model = saved.gguf_model_hash();
-                let matches_digest = saved.matches_model_digest(download);
-                download.quant = saved
-                    .gguf_quantization
-                    .clone()
-                    .or_else(|| model.and_then(|a| manifests::gguf_quantization(&a.filename)))
-                    .or_else(|| matches_digest.then(|| download.quant.clone()).flatten());
+                download.quant = saved.installed_quant(Some(download));
                 download.bytes = Some(bytes);
             }
         }
@@ -440,13 +432,12 @@ impl VarlinkInterface for ModelsHandler {
                                 &profile.runtime_options,
                             )?
                         };
-                        let speed = fit.speed(model, download, &llmfit_system, variant);
-                        Some((fit, download, speed))
+                        Some((fit, download))
                     },
                 );
                 let adjust = |mut fit: llmfit_core::ModelFit| {
-                    if let Some((artifact, download, speed)) = &artifact {
-                        artifact.apply(&mut fit, download, *speed);
+                    if let Some((artifact, download)) = &artifact {
+                        artifact.apply(&mut fit, download);
                     }
                     fit
                 };
@@ -486,17 +477,9 @@ impl VarlinkInterface for ModelsHandler {
                         .use_cases
                         .iter()
                         .any(|task| task == "speech.synthesize");
-                let memory_gb = if speech_memory_fit {
-                    Some(llmfit_system.available_ram_gb)
-                } else {
-                    memory_gb
-                };
-                let has_enough_memory = memory_gb
-                    .map(|gb| min_ram_gb <= 0.0 || gb >= min_ram_gb)
-                    .unwrap_or(min_ram_gb <= 0.0);
-                let has_recommended_memory = memory_gb
-                    .map(|gb| recommended_ram_gb <= 0.0 || gb >= recommended_ram_gb)
-                    .unwrap_or(recommended_ram_gb <= 0.0);
+                let memory_gb = llmfit_system.available_ram_gb;
+                let has_enough_memory = memory_gb >= min_ram_gb;
+                let has_recommended_memory = memory_gb >= recommended_ram_gb;
                 let fit_level = if loaded.is_some()
                     && fit_analysis
                         .as_ref()
@@ -525,7 +508,7 @@ impl VarlinkInterface for ModelsHandler {
                             &profile.use_cases,
                             artifact
                                 .as_ref()
-                                .is_some_and(|(_, _, speed)| speed.is_none()),
+                                .is_some_and(|(fit, _)| fit.estimated_tps.is_none()),
                         )
                     })
                     .unwrap_or_default();
@@ -606,8 +589,10 @@ impl VarlinkInterface for ModelsHandler {
                     memory_required_gb: fit_analysis
                         .as_ref()
                         .map(|fit| finite_or_zero(fit.memory_required_gb)),
-                    memory_available_gb: if speech_memory_fit {
-                        memory_gb
+                    memory_available_gb: if speech_memory_fit
+                        || metadata.is_none() && has_fit_metadata
+                    {
+                        Some(memory_gb)
                     } else {
                         fit_analysis
                             .as_ref()
@@ -1139,7 +1124,7 @@ struct CatalogFit<'a> {
     has_fit_metadata: bool,
     has_llmfit_metadata: bool,
     tier: &'a str,
-    memory_gb: Option<f64>,
+    memory_gb: f64,
     min_ram_gb: f64,
     recommended_ram_gb: f64,
     min_vram_gb: Option<f64>,
@@ -1147,10 +1132,7 @@ struct CatalogFit<'a> {
 }
 
 fn recommendation_reason(fit: CatalogFit<'_>) -> String {
-    let memory = fit
-        .memory_gb
-        .map(|gb| format!("{gb:.1} GB RAM detected"))
-        .unwrap_or_else(|| "RAM amount could not be detected".to_string());
+    let memory = format!("{:.1} GB RAM available", fit.memory_gb);
     let source = if fit.has_llmfit_metadata {
         "model metadata"
     } else {
@@ -2023,15 +2005,14 @@ fn runtime_support_error_string(guard: &crate::state::Inner, runtime_id: &str) -
 }
 
 fn filename_from_url(url: &str) -> anyhow::Result<String> {
-    let without_query = url.split(['?', '#']).next().unwrap_or(url);
-    let filename = without_query.rsplit('/').next().unwrap_or("").trim();
-    if filename.is_empty() {
-        anyhow::bail!("model file URL must end with a filename");
-    }
-    if matches!(filename, "." | "..")
-        || filename.contains('\\')
-        || filename.chars().any(char::is_control)
-    {
+    let parsed = reqwest::Url::parse(url).context("invalid model file URL")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "model file URL must use HTTP or HTTPS"
+    );
+    let filename = manifests::artifact_url_filename_ref(url)
+        .context("model file URL must end with a filename")?;
+    if filename.contains('\\') || filename.chars().any(char::is_control) {
         anyhow::bail!("invalid artifact filename");
     }
     let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
@@ -2411,23 +2392,24 @@ fn select_hf_model_files<'a>(
     {
         return Ok(vec![*single]);
     }
-    let by_name: HashMap<_, _> = candidates
-        .iter()
-        .map(|s| (s.rfilename.as_str(), *s))
-        .collect();
-    let mut starts: Vec<_> = candidates
-        .iter()
-        .filter_map(|s| aileron_runtime::gguf::ShardName::parse(&s.rfilename))
-        .filter(|shard| shard.part == 1 && (1..=by_name.len()).contains(&shard.total))
-        .collect();
-    starts.sort_by_key(|shard| hf_file_score(shard.prefix));
-    for shard in starts {
-        let files: Option<Vec<_>> = (1..=shard.total)
-            .map(|part| by_name.get(shard.filename(part).as_str()).copied())
-            .collect();
-        if let Some(files) = files {
-            return Ok(files);
+    let mut sets = HashMap::new();
+    for file in candidates {
+        if let Some(shard) = aileron_runtime::gguf::ShardName::parse(&file.rfilename) {
+            sets.entry((shard.prefix, shard.total))
+                .or_insert_with(Vec::new)
+                .push((shard.part, file));
         }
+    }
+    if let Some((_, parts)) = sets
+        .into_iter()
+        .filter_map(|((prefix, total), mut parts)| {
+            parts.sort_unstable_by_key(|(part, _)| *part);
+            (parts.len() == total && parts.iter().zip(1..).all(|((part, _), n)| *part == n))
+                .then_some(((hf_file_score(prefix), total, prefix), parts))
+        })
+        .min_by(|a, b| a.0.cmp(&b.0))
+    {
+        return Ok(parts.into_iter().map(|(_, file)| file).collect());
     }
     anyhow::bail!(
         "no GGUF file matches quantization {quantization} as a single file or complete shard set"
@@ -2523,11 +2505,12 @@ async fn install_manifest_data(
     manifest: ModelManifest,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let profile_id = manifest.profile_id.clone();
-    let total_bytes = manifest
-        .artifacts
-        .iter()
-        .map(|artifact| artifact.size_bytes)
-        .sum();
+    let total_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?;
+    let total_bytes = if manifest.artifacts.iter().any(|a| a.size_bytes == 0) {
+        0
+    } else {
+        total_bytes
+    };
     begin_model_install(state, &profile_id, &manifest.model_id, total_bytes).await?;
     let result = install_manifest_data_inner(state, manifest).await;
     finish_install(
@@ -3797,7 +3780,7 @@ async fn install_model_files(
                 std::fs::remove_file(path)?;
             }
         }
-        let existing_bytes: u64 = artifacts.iter().map(|artifact| artifact.size_bytes).sum();
+        let existing_bytes = manifests::artifact_size_bytes(artifacts)?;
         if existing_bytes > 0 {
             set_install_bytes(state, profile_id, existing_bytes).await?;
         }
@@ -3852,6 +3835,7 @@ async fn artifacts_match(
         if !actual.eq_ignore_ascii_case(&artifact.sha256) {
             return Ok(false);
         }
+        validate_weight_shard(path, artifact).await?;
     }
     Ok(true)
 }
@@ -3860,6 +3844,11 @@ struct WeightPartial<'a> {
     artifact: &'a ManifestArtifact,
     path: PathBuf,
     pending_companion_bytes: u64,
+}
+
+async fn validate_weight_shard(path: PathBuf, artifact: &ManifestArtifact) -> anyhow::Result<()> {
+    let name = artifact.shard_name().into_owned();
+    tokio::task::spawn_blocking(move || aileron_runtime::gguf::validate_shard(&path, &name)).await?
 }
 
 fn prepare_weight_partials<'a>(
@@ -3932,6 +3921,7 @@ async fn download_artifacts_to_temp(
         }
     }
     let mut completed_bytes = 0;
+    let mut shard_sources = HashMap::new();
     for weight in partials {
         let artifact = weight.artifact;
         ensure_install_not_cancelled(state, profile_id).await?;
@@ -3942,23 +3932,35 @@ async fn download_artifacts_to_temp(
         )
         .await;
         let dest = temp_dir.join(&artifact.filename);
-        let transfer = download_weight(&client, state, profile_id, weight, &dest, completed_bytes);
+        let transfer = async {
+            let (bytes, resolved) =
+                download_weight(&client, state, profile_id, weight, &dest, completed_bytes).await?;
+            validate_weight_shard(dest, artifact).await?;
+            if let Some(resolved) = resolved
+                && let Some(shard) = aileron_runtime::gguf::ShardName::parse(&artifact.shard_name())
+            {
+                shard_sources
+                    .entry((shard.prefix.to_owned(), shard.total))
+                    .or_insert_with(manifests::ShardSource::default)
+                    .check(resolved)?;
+            }
+            Ok(bytes)
+        };
         let result = during_install(state, profile_id, transfer).await;
         ensure_install_not_cancelled(state, profile_id).await?;
         match result {
             Ok(bytes) => completed_bytes += bytes,
             Err(error) => {
-                if error.is::<reqwest::Error>()
+                let resumable = error.is::<reqwest::Error>()
                     || error.is::<IncompleteWeight>()
-                    || error.is::<InsufficientWeightSpace>()
-                {
-                    for weight in partials {
-                        let artifact = weight.artifact;
-                        let partial = &weight.path;
-                        let path = temp_dir.join(&artifact.filename);
-                        if path.metadata().is_ok_and(|meta| meta.len() > 0) {
-                            std::fs::rename(path, partial)?;
-                        }
+                    || error.is::<InsufficientWeightSpace>();
+                for saved in partials {
+                    if saved.path == weight.path && !resumable {
+                        continue;
+                    }
+                    let path = temp_dir.join(&saved.artifact.filename);
+                    if path.metadata().is_ok_and(|meta| meta.len() > 0) {
+                        std::fs::rename(path, &saved.path)?;
                     }
                 }
                 return Err(error);
@@ -4016,7 +4018,7 @@ async fn download_weight(
     weight: &WeightPartial<'_>,
     dest: &Path,
     completed_bytes: u64,
-) -> anyhow::Result<u64> {
+) -> anyhow::Result<(u64, Option<manifests::ShardSource>)> {
     use reqwest::{StatusCode, header};
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
@@ -4038,16 +4040,28 @@ async fn download_weight(
     );
     let mut offset = metadata.len();
     let mut hasher = Sha256::new();
+    const SOURCE_ATTR: &str = "user.aileron.shard-source";
+    let split = aileron_runtime::gguf::ShardName::requires_siblings(&artifact.shard_name());
     if offset > 0 && (size == 0 || offset <= size) {
         hasher = hash_file_contents(&mut file).await?;
         if (size == 0 || size == offset)
             && hex_digest(&hasher.clone().finalize()).eq_ignore_ascii_case(&artifact.sha256)
         {
             set_install_bytes(state, profile_id, completed_bytes + offset).await?;
-            return Ok(offset);
+            if !split {
+                return Ok((offset, None));
+            }
+            let mut buffer = vec![0u8; 65536];
+            if let Ok(len) = rustix::fs::fgetxattr(&file, SOURCE_ATTR, &mut buffer[..])
+                && let Ok(source) = serde_json::from_slice(&buffer[..len])
+            {
+                return Ok((offset, Some(source)));
+            }
+            offset = 0;
         }
     }
     if size != 0 && offset >= size {
+        file.set_len(0).await?;
         offset = 0;
     }
 
@@ -4059,6 +4073,18 @@ async fn download_weight(
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
         let mut response = request.send().await?;
+        if response.status().is_success()
+            && let Some(name) = response
+                .url()
+                .path_segments()
+                .and_then(|mut segments| segments.next_back())
+        {
+            let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
+            anyhow::ensure!(
+                aileron_runtime::gguf::ShardName::numbering_matches(&name, &artifact.shard_name()),
+                "download points to a different GGUF shard than the installed filename"
+            );
+        }
         let expected = match response.status() {
             StatusCode::OK => {
                 offset = 0;
@@ -4129,7 +4155,21 @@ async fn download_weight(
         }
         let actual = hex_digest(&hasher.finalize_reset());
         if actual.eq_ignore_ascii_case(&artifact.sha256) {
-            return Ok(downloaded);
+            let source = split.then(|| {
+                manifests::ShardSource::from_path(
+                    &percent_encoding::percent_decode_str(response.url().path())
+                        .decode_utf8_lossy(),
+                )
+            });
+            if let Some(source) = &source {
+                let _ = rustix::fs::fsetxattr(
+                    &file,
+                    SOURCE_ATTR,
+                    &serde_json::to_vec(source)?,
+                    rustix::fs::XattrFlags::empty(),
+                );
+            }
+            return Ok((downloaded, source));
         }
         anyhow::ensure!(
             offset > 0,
@@ -4137,6 +4177,7 @@ async fn download_weight(
             artifact.filename,
             artifact.sha256
         );
+        file.set_len(0).await?;
         offset = 0;
     }
 }
@@ -4609,6 +4650,143 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checksum_failure_preserves_other_saved_weights_for_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("model");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = test_weight(&listener);
+        let files = [
+            model.clone(),
+            ManifestArtifact {
+                filename: "second".into(),
+                ..model.clone()
+            },
+            ManifestArtifact {
+                filename: "third".into(),
+                ..model
+            },
+        ];
+        let partials = prepare_weight_partials(&target, &files).unwrap();
+        for index in [0, 2] {
+            std::fs::write(&partials[index].path, b"abcdef").unwrap();
+        }
+        let state = install_test_state();
+        begin_install(&state, "model", 18).await.unwrap();
+        for (body, success) in [("broken", false), ("abcdef", true)] {
+            let reply =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\n{body}");
+            let result = tokio::time::timeout(Duration::from_secs(5), async {
+                let (install, _) = tokio::join!(
+                    install_artifacts(&state, "model", &target, &files),
+                    serve_weight_response(&listener, None, &reply)
+                );
+                install
+            })
+            .await
+            .unwrap();
+            if success {
+                result.unwrap();
+                for file in &files {
+                    assert_eq!(
+                        std::fs::read(target.join(&file.filename)).unwrap(),
+                        b"abcdef"
+                    );
+                }
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("checksum mismatch")
+                );
+                assert!(!target.exists());
+                assert!(partials[0].path.is_file());
+                assert!(!partials[1].path.exists());
+                assert!(partials[2].path.is_file());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_restart_does_not_save_known_corrupt_weight() {
+        for saved in [b"abc".as_slice(), b"broken"] {
+            let root = tempfile::tempdir().unwrap();
+            let target = root.path().join("model");
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let files = [test_weight(&listener)];
+            let partials = prepare_weight_partials(&target, &files).unwrap();
+            std::fs::write(&partials[0].path, saved).unwrap();
+            let state = install_test_state();
+            begin_install(&state, "model", 6).await.unwrap();
+            let server = async {
+                if saved.len() == 3 {
+                    drop(serve_weight_response(&listener, Some("bytes=3-"),
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\nbad").await);
+                }
+                drop(
+                    serve_weight_response(
+                        &listener,
+                        None,
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .await,
+                );
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(install_artifacts(&state, "model", &target, &files), server)
+            })
+            .await
+            .unwrap();
+            assert!(result.unwrap_err().to_string().contains("503"));
+            assert!(!partials[0].path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_restart_resumes_only_the_fresh_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("model");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let files = [test_weight(&listener)];
+        let partials = prepare_weight_partials(&target, &files).unwrap();
+        std::fs::write(&partials[0].path, b"broken").unwrap();
+        let state = install_test_state();
+        begin_install(&state, "model", 6).await.unwrap();
+        let scenario = async {
+            let interrupt = async {
+                let _socket = serve_weight_response(
+                    &listener,
+                    None,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nab",
+                )
+                .await;
+                while state.0.lock().await.installing_profiles["model"].bytes_pulled != 2 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            let (result, ()) = tokio::join!(
+                install_artifacts(&state, "model", &target, &files),
+                interrupt
+            );
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&partials[0].path).unwrap(), b"ab");
+            let (result, _) = tokio::join!(
+                install_artifacts(&state, "model", &target, &files),
+                serve_weight_response(
+                    &listener,
+                    Some("bytes=2-"),
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncdef"
+                )
+            );
+            result.unwrap();
+            assert_eq!(std::fs::read(target.join("weights")).unwrap(), b"abcdef");
+        };
+        tokio::time::timeout(Duration::from_secs(5), scenario)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn interrupted_weights_resume_or_restart_before_publish() {
         const FULL: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabcdef";
         for (reply, restart) in [
@@ -4965,7 +5143,7 @@ mod tests {
         );
         assert_eq!(runtime_options["N_CTX"], fit.usable_context.to_string());
         let mut catalog = llmfit_core::ModelFit::analyze(model, &system);
-        fit.apply(&mut catalog, &download, None);
+        fit.apply(&mut catalog, &download);
         assert_eq!(catalog.best_quant, "UD-Q4_K_XL");
         assert_eq!(catalog.usable_context, fit.usable_context);
 
@@ -6639,9 +6817,27 @@ mod tests {
     }
 
     #[test]
+    fn url_installs_require_a_downloadable_file_path() {
+        for url in [
+            "https://weights.example",
+            "https://weights.example?download=model.gguf",
+            "https://weights.example/models/",
+            "relative/model.gguf",
+            "ftp://weights.example/model.gguf",
+        ] {
+            assert!(filename_from_url(url).is_err(), "{url}");
+        }
+        assert_eq!(
+            filename_from_url("https://weights.example/Modèle%20Q4.gguf?download=true").unwrap(),
+            "Modèle%20Q4.gguf"
+        );
+    }
+
+    #[test]
     fn shard_urls_require_a_multi_file_install() {
         assert!(filename_from_url("https://example.org/mmproj-1-of-1.gguf").is_ok());
         assert!(filename_from_url("https://example.org/model-1-of-2.gguf").is_err());
+        assert!(filename_from_url("https://example.org/model-00001-OF-00002.GGUF").is_err());
         assert!(filename_from_url("https://example.org/model-00001%2Dof%2D00002.gguf").is_err());
         assert!(filename_from_url("https://example.org/mmproj-00001-of-00001.gguf").is_ok());
         assert!(
@@ -6690,7 +6886,7 @@ mod tests {
         };
         assert!(hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info).is_err());
         info.siblings.push(hf_sibling(
-            "Q4_K_M/MyModel-00001-of-00002.gguf",
+            "Q4_K_M/MyModel-00001-OF-00002.GGUF",
             &"a".repeat(64),
             3,
         ));
@@ -6701,13 +6897,27 @@ mod tests {
         assert!(
             artifacts[0]
                 .url
-                .ends_with("/revision/Q4_K_M/MyModel-00001-of-00002.gguf")
+                .ends_with("/revision/Q4_K_M/MyModel-00001-OF-00002.GGUF")
         );
         let manifest = manifests::generated_llmfit_model_manifest(
             "qwen_qwen2.5-7b-instruct-q4_k_m",
             artifacts,
         )
         .unwrap();
+        let mut incomplete = manifest.artifacts.clone();
+        incomplete[1].size_bytes = 0;
+        let download = manifests::GgufDownload::from_artifacts(&incomplete).unwrap();
+        let mut system = cpu_only_system_specs();
+        system.available_ram_gb = 2.0;
+        let fit = crate::llmfit_metadata::ArtifactFit::estimate(
+            crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap(),
+            &download,
+            &system,
+            crate::hardware::Variant::Cpu,
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert_eq!(fit.level, llmfit_core::FitLevel::TooTight);
         let dir = tempfile::tempdir().unwrap();
         for artifact in &manifest.artifacts {
             std::fs::write(

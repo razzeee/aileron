@@ -147,20 +147,46 @@ impl ProfileStore {
 }
 
 impl Profile {
-    pub(crate) fn fit_model_id(&self) -> String {
-        if !self.llmfit_model_id.trim().is_empty() {
-            return self.llmfit_model_id.clone();
+    pub(crate) fn installed_quant(
+        &self,
+        catalog: Option<&crate::manifests::GgufDownload>,
+    ) -> Option<String> {
+        self.gguf_quantization
+            .clone()
+            .or_else(|| {
+                self.gguf_model_hash()
+                    .and_then(|a| crate::manifests::gguf_quantization(&a.filename))
+            })
+            .or_else(|| {
+                catalog
+                    .filter(|d| self.matches_model_digest(d))
+                    .and_then(|d| d.quant.clone())
+            })
+    }
+
+    pub(crate) fn fit_metadata(&self) -> (String, Option<String>) {
+        let quant = self.installed_quant(None);
+        if !self.llmfit_model_id.trim().is_empty() && quant.is_some() {
+            return (self.llmfit_model_id.clone(), quant);
         }
-        crate::manifests::list_catalog_profiles()
+        let catalog = crate::manifests::list_catalog_profiles()
             .ok()
             .and_then(|profiles| {
                 profiles
                     .into_iter()
                     .find(|p| p.profile_id == self.profile_id)
-            })
-            .filter(|p| p.gguf.as_ref().is_none_or(|d| self.matches_model_digest(d)))
-            .map(|p| p.llmfit_model_id)
-            .unwrap_or_default()
+            });
+        let quant =
+            quant.or_else(|| self.installed_quant(catalog.as_ref().and_then(|p| p.gguf.as_ref())));
+        let id = if self.llmfit_model_id.trim().is_empty() {
+            catalog
+                .filter(|p| p.gguf.as_ref().is_none_or(|d| self.matches_model_digest(d)))
+                .map(|p| p.llmfit_model_id)
+                .unwrap_or_default()
+        } else {
+            self.llmfit_model_id.clone()
+        };
+        (id, quant)
     }
 
     fn retain_compatible_use_cases(&mut self) {
@@ -335,21 +361,7 @@ fn load_system_profiles(
 ) -> Result<HashMap<String, Profile>> {
     let mut profiles = HashMap::new();
     for dir in manifest_dirs {
-        let models_dir = dir.join("models");
-        if !models_dir.exists() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&models_dir)
-            .with_context(|| format!("read {}", models_dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(manifest) = crate::manifests::read_catalog_manifest(&path)? else {
-                continue;
-            };
+        for (_, manifest) in crate::manifests::catalog_manifests_in(dir)? {
             let artifact_dir = model_dir.join(&manifest.model_id);
             if !artifact_dir.is_dir()
                 || !system_artifacts_match(&artifact_dir, &manifest.artifacts)?
@@ -395,6 +407,9 @@ fn system_artifacts_match(
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
         if actual != artifact.sha256.to_lowercase() {
+            return Ok(false);
+        }
+        if aileron_runtime::gguf::validate_shard(&path, &artifact.shard_name()).is_err() {
             return Ok(false);
         }
     }
@@ -616,6 +631,26 @@ mod tests {
     }
 
     #[test]
+    fn legacy_fit_uses_catalog_quant_only_for_matching_weights() {
+        let manifest = crate::manifests::read_model_manifest_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+        )
+        .unwrap();
+        let download = crate::manifests::GgufDownload::from_artifacts(&manifest.artifacts).unwrap();
+        let mut profile = manifest.into_profile("/model".into());
+        profile.gguf_quantization = None;
+        assert_eq!(
+            profile.installed_quant(Some(&download)).as_deref(),
+            Some("Q4_K_M")
+        );
+        profile.artifact_hashes[0].sha256 = "f".repeat(64);
+        assert_eq!(profile.installed_quant(Some(&download)), None);
+        profile.artifact_hashes[0].filename = "codegemma-Q8_0.gguf".into();
+        assert_eq!(profile.fit_metadata().1.as_deref(), Some("Q8_0"));
+    }
+
+    #[test]
     fn system_profiles_only_advertise_tasks_the_runtime_can_serve() {
         let root = tempfile::tempdir().unwrap();
         let catalog = root.path().join("catalog");
@@ -639,6 +674,64 @@ mod tests {
         let profiles = load_system_profiles(&[catalog], &models).unwrap();
         assert_eq!(profiles["llama-cpp"].use_cases, ["language.summarize"]);
         assert_eq!(profiles["systemone"].use_cases, ["language.classify"]);
+    }
+
+    #[test]
+    fn packaged_shards_require_both_files_and_open_the_first() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = root.path().join("catalog");
+        let store = root.path().join("weights");
+        let model = store.join("split");
+        std::fs::create_dir_all(catalog.join("models")).unwrap();
+        std::fs::create_dir_all(&model).unwrap();
+        let mut artifacts = Vec::new();
+        for (part, role) in [(1, "model"), (2, "model_shard_00002")] {
+            let filename = format!("M-{part:05}-of-00002.gguf");
+            let mut bytes = b"GGUF".to_vec();
+            bytes.extend(3u32.to_le_bytes());
+            bytes.extend(0u64.to_le_bytes());
+            bytes.extend(2u64.to_le_bytes());
+            for (key, value) in [("split.no", part as u16 - 1), ("split.count", 2)] {
+                bytes.extend((key.len() as u64).to_le_bytes());
+                bytes.extend(key.as_bytes());
+                bytes.extend(2u32.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            std::fs::write(model.join(&filename), &bytes).unwrap();
+            artifacts.push(serde_json::json!({
+                "role": role,
+                "url": format!("https://example.org/{filename}"),
+                "sha256": Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            }));
+        }
+        std::fs::write(
+            catalog.join("models/split.json"),
+            serde_json::json!({
+                "runtime_id":"llama-cpp", "artifacts": artifacts
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let load = || load_system_profiles(std::slice::from_ref(&catalog), &store).unwrap();
+        let profiles = load();
+        assert_eq!(
+            profiles["split"].runtime_options["MODEL_PATH"],
+            "/model/M-00001-of-00002.gguf"
+        );
+        assert_eq!(profiles["split"].gguf_bytes(), Some(142));
+        std::fs::remove_file(model.join("M-00002-of-00002.gguf")).unwrap();
+        assert!(!load().contains_key("split"));
+        let path = catalog.join("models/split.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(model.join("M-00002-of-00002.gguf"), b"bad").unwrap();
+        manifest["artifacts"][1]["sha256"] = Sha256::digest(b"bad")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            .into();
+        std::fs::write(path, manifest.to_string()).unwrap();
+        assert!(!load().contains_key("split"));
     }
 
     #[test]

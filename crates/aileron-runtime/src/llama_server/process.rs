@@ -1,6 +1,6 @@
 use std::{
     env,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -83,6 +83,7 @@ fn model_weight_bytes(path: &Path) -> Result<u64> {
         .file_name()
         .and_then(|n| n.to_str())
         .and_then(crate::gguf::ShardName::parse)
+        .filter(|shard| shard.total > 1)
     else {
         return Ok(path.metadata()?.len());
     };
@@ -113,26 +114,22 @@ fn diagnostic(line: &str) -> String {
 }
 
 fn drain(input: impl std::io::Read + Send + 'static) -> JoinHandle<()> {
-    thread::spawn(move || {
-        let mut input = BufReader::new(input);
-        let mut line = Vec::new();
-        while let Ok(bytes) = input.fill_buf() {
-            if bytes.is_empty() {
-                break;
-            }
-            let n = bytes
-                .iter()
-                .position(|b| *b == b'\n')
-                .map_or(bytes.len(), |i| i + 1)
-                .min(8192 - line.len());
-            line.extend_from_slice(&bytes[..n]);
-            input.consume(n);
-            if line.last() == Some(&b'\n') || line.len() == 8192 {
-                eprintln!("{}", diagnostic(&String::from_utf8_lossy(&line)));
-                line.clear();
-            }
+    thread::spawn(move || forward_diagnostics(input, |line| eprintln!("{line}")))
+}
+
+fn forward_diagnostics(input: impl std::io::Read, mut emit: impl FnMut(String)) {
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    loop {
+        let result = input.by_ref().take(8192).read_until(b'\n', &mut line);
+        if !line.is_empty() {
+            emit(diagnostic(&String::from_utf8_lossy(&line)));
         }
-    })
+        if !matches!(result, Ok(n) if n > 0) {
+            break;
+        }
+        line.clear();
+    }
 }
 
 impl Server {
@@ -241,7 +238,7 @@ impl Server {
         // Identity lookup is independent of loading. Some GGUFs put their name
         // after a large vocabulary; do not serialize that scan with server startup.
         thread::scope(|scope| {
-            let identity = scope.spawn(|| super::gguf::model_name(&model).unwrap_or_default());
+            let identity = scope.spawn(|| crate::gguf::model_name(&model).unwrap_or_default());
             let mut server = Self::spawn(command, directory, &socket, Duration::from_secs(300))?;
             server.has_vision = has_vision;
             server.snapshot_directory = snapshot_directory;
@@ -329,6 +326,9 @@ mod tests {
     #[test]
     fn vulkan_batch_counts_all_model_shards() {
         let dir = tempfile::tempdir().unwrap();
+        let standalone = dir.path().join("model-00001-OF-00001.GGUF");
+        std::fs::write(&standalone, [0; 7]).unwrap();
+        assert_eq!(model_weight_bytes(&standalone).unwrap(), 7);
         let first = dir.path().join("model-00001-of-00002.gguf");
         std::fs::write(&first, [0; 2]).unwrap();
         assert!(model_weight_bytes(&first).is_err());
@@ -358,6 +358,21 @@ mod tests {
         ] {
             assert_eq!(diagnostic(line), format!("[llama-server] child: {line}"));
         }
+    }
+
+    #[test]
+    fn child_diagnostics_keep_the_final_unterminated_line() {
+        let mut output = Vec::new();
+        forward_diagnostics(&b"loading\nfailed to load weights"[..], |line| {
+            output.push(line)
+        });
+        assert_eq!(
+            output,
+            [
+                "[llama-server] child: loading",
+                "[llama-server] child: failed to load weights"
+            ]
+        );
     }
 
     #[test]

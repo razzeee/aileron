@@ -69,6 +69,27 @@ pub struct ManifestArtifact {
     pub size_bytes: u64,
 }
 
+pub(crate) fn artifact_size_bytes(artifacts: &[ManifestArtifact]) -> Result<u64> {
+    artifacts
+        .iter()
+        .try_fold(0u64, |sum, artifact| sum.checked_add(artifact.size_bytes))
+        .filter(|sum| i64::try_from(*sum).is_ok())
+        .context("combined artifact size exceeds the supported byte count")
+}
+
+impl ManifestArtifact {
+    pub(crate) fn shard_name(&self) -> std::borrow::Cow<'_, str> {
+        use aileron_runtime::gguf::ShardName;
+        if !ShardName::requires_siblings(&self.filename)
+            && let Some(source) = decoded_artifact_filename(&self.url)
+            && ShardName::requires_siblings(&source)
+        {
+            return source;
+        }
+        std::borrow::Cow::Borrowed(&self.filename)
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawModelManifest {
     #[serde(default)]
@@ -154,6 +175,7 @@ pub struct CatalogProfileInfo {
 pub struct GgufDownload {
     pub model_sha256: Option<String>,
     pub model_bytes: u64,
+    pub missing_model_bytes: bool,
     pub known_companion_bytes: u64,
     pub quant: Option<String>,
     pub bytes: Option<u64>,
@@ -167,21 +189,40 @@ impl GgufDownload {
         if !filename.to_ascii_lowercase().ends_with(".gguf") && !model.filename.ends_with(".gguf") {
             return None;
         }
-        let quant = gguf_quantization(url.path()).or_else(|| gguf_quantization(&model.filename));
+        let quant = gguf_quantization(
+            &percent_encoding::percent_decode_str(url.path()).decode_utf8_lossy(),
+        )
+        .or_else(|| gguf_quantization(&model.filename));
         let bytes = artifacts.iter().try_fold(0u64, |sum, artifact| {
             (artifact.size_bytes > 0)
                 .then(|| sum.checked_add(artifact.size_bytes))
                 .flatten()
         });
+        let model_shard = aileron_runtime::gguf::ShardName::parse(&model.filename);
+        let mut model_bytes = 0u64;
+        let mut missing_model_bytes = false;
+        let mut known_companion_bytes = 0u64;
+        for artifact in artifacts {
+            let is_model = artifact.filename == model.filename
+                || model_shard.as_ref().is_some_and(|first| {
+                    aileron_runtime::gguf::ShardName::parse(&artifact.filename).is_some_and(
+                        |part| part.prefix == first.prefix && part.total == first.total,
+                    )
+                });
+            if is_model {
+                model_bytes = model_bytes.checked_add(artifact.size_bytes)?;
+                missing_model_bytes |= artifact.size_bytes == 0;
+            } else {
+                known_companion_bytes = known_companion_bytes.checked_add(artifact.size_bytes)?;
+            }
+        }
         Some(Self {
             quant,
             bytes,
             model_sha256: Some(model.sha256.clone()),
-            model_bytes: model.size_bytes,
-            known_companion_bytes: artifacts
-                .iter()
-                .filter(|a| a.filename != model.filename)
-                .fold(0u64, |sum, a| sum.saturating_add(a.size_bytes)),
+            model_bytes,
+            missing_model_bytes,
+            known_companion_bytes,
         })
     }
 }
@@ -484,29 +525,9 @@ pub fn find_model_manifest(profile_id: &str) -> Result<Option<PathBuf>> {
 }
 
 fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<Option<PathBuf>> {
-    let filename = format!("{profile_id}.json");
-    for dir in &dirs {
-        let path = dir.join("models").join(&filename);
-        if path.exists()
-            && read_catalog_manifest(&path)?.is_some_and(|m| m.profile_id == profile_id)
-        {
-            return Ok(Some(path));
-        }
-    }
     for dir in dirs {
-        let models_dir = dir.join("models");
-        if !models_dir.exists() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&models_dir)
-            .with_context(|| format!("read {}", models_dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if read_catalog_manifest(&path)?.is_some_and(|m| m.profile_id == profile_id) {
+        for (path, manifest) in catalog_manifests_in(&dir)? {
+            if manifest.profile_id == profile_id {
                 return Ok(Some(path));
             }
         }
@@ -523,7 +544,36 @@ pub(crate) fn read_model_manifest_path(path: &std::path::Path) -> Result<ModelMa
     })
 }
 
-pub(crate) fn read_catalog_manifest(path: &std::path::Path) -> Result<Option<ModelManifest>> {
+pub(crate) fn catalog_manifests_in(dir: &std::path::Path) -> Result<Vec<(PathBuf, ModelManifest)>> {
+    let models = dir.join("models");
+    let mut manifests = Vec::new();
+    if models.is_dir() {
+        for entry in
+            std::fs::read_dir(&models).with_context(|| format!("read {}", models.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            match read_catalog_manifest(&path) {
+                Ok(Some(manifest)) => manifests.push((path, manifest)),
+                Ok(None) => (),
+                Err(error) => {
+                    tracing::warn!("Skipping catalog manifest {}: {error:#}", path.display())
+                }
+            }
+        }
+    }
+    manifests.sort_by_key(|(path, manifest)| {
+        (
+            path.file_stem() != Some(manifest.profile_id.as_ref()),
+            path.clone(),
+        )
+    });
+    Ok(manifests)
+}
+
+fn read_catalog_manifest(path: &std::path::Path) -> Result<Option<ModelManifest>> {
     let data = std::fs::read_to_string(path)
         .with_context(|| format!("read model manifest {}", path.display()))?;
     let profile_id_hint = path.file_stem().and_then(|stem| stem.to_str());
@@ -550,23 +600,11 @@ fn list_catalog_profiles_in_dirs(dirs: Vec<PathBuf>) -> Result<Vec<CatalogProfil
     let mut seen_profile_ids = HashSet::new();
     let mut seen_llmfit_model_ids = HashSet::new();
     for dir in dirs {
-        let models_dir = dir.join("models");
-        if !models_dir.exists() {
-            continue;
-        }
-        for entry in std::fs::read_dir(&models_dir)
-            .with_context(|| format!("read {}", models_dir.display()))?
-        {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+        for (_, manifest) in catalog_manifests_in(&dir)? {
+            if !seen_profile_ids.insert(manifest.profile_id.clone()) {
                 continue;
             }
-            let Some(manifest) = read_catalog_manifest(&path)? else {
-                continue;
-            };
             let disk_size_gb = manifest_disk_size_gb(&manifest);
-            seen_profile_ids.insert(manifest.profile_id.clone());
             if !manifest.llmfit_model_id.is_empty() {
                 seen_llmfit_model_ids.insert(manifest.llmfit_model_id.clone());
             }
@@ -622,13 +660,7 @@ pub(crate) fn generated_llmfit_model_manifest(
     if artifacts.is_empty() {
         bail!("generated catalog profile requires at least one artifact");
     }
-    let disk_size_gb = artifacts
-        .iter()
-        .map(|artifact| artifact.size_bytes)
-        .sum::<u64>() as f64
-        / 1024.0
-        / 1024.0
-        / 1024.0;
+    let disk_size_gb = artifact_size_bytes(&artifacts)? as f64 / 1_073_741_824.0;
     let mut runtime_options = generated_runtime_options(model);
     if let Some(first) = artifacts.iter().find(|a| {
         a.role == "model" && a.filename != "model.gguf" && model.format == ModelFormat::Gguf
@@ -652,13 +684,61 @@ pub(crate) fn generated_llmfit_model_manifest(
         artifacts,
     };
     validate_use_cases(&manifest.use_cases)?;
-    validate_artifacts(&manifest.artifacts)?;
+    validate_artifacts(&manifest)?;
     Ok(manifest)
 }
 
-fn validate_artifacts(artifacts: &[ManifestArtifact]) -> Result<()> {
+#[derive(Default, Deserialize, serde::Serialize)]
+pub(crate) struct ShardSource {
+    stem: Option<String>,
+    quantization: Option<String>,
+}
+
+impl ShardSource {
+    pub(crate) fn from_path(path: &str) -> Self {
+        Self {
+            stem: aileron_runtime::gguf::ShardName::parse(path)
+                .map(|s| s.prefix.rsplit('/').next().unwrap_or(s.prefix).to_owned()),
+            quantization: gguf_quantization(path),
+        }
+    }
+
+    pub(crate) fn check(&mut self, other: Self) -> Result<()> {
+        if let Some(stem) = other.stem {
+            if self.stem.as_ref().is_some_and(|known| known != &stem) {
+                bail!("different source models in GGUF shard set: {stem}");
+            }
+            self.stem = Some(stem);
+        }
+        if let Some(quant) = other.quantization {
+            if self
+                .quantization
+                .as_ref()
+                .is_some_and(|known| known != &quant)
+            {
+                bail!("different quantizations in GGUF shard set: {quant}");
+            }
+            self.quantization = Some(quant);
+        }
+        Ok(())
+    }
+}
+
+fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
+    use aileron_runtime::gguf::ShardName;
+
+    #[derive(Default)]
+    struct ShardSet {
+        parts: HashSet<usize>,
+        source: ShardSource,
+    }
+
+    let artifacts = &manifest.artifacts;
+    let llama = crate::container::runtime_supports_llama_runtime_options(&manifest.runtime_id);
+    artifact_size_bytes(artifacts)?;
     let mut artifact_roles = HashSet::new();
     let mut artifact_filenames = HashSet::new();
+    let mut shard_sets = HashMap::new();
     for artifact in artifacts {
         validate_artifact(artifact)?;
         if !artifact.role.is_empty() && !artifact_roles.insert(artifact.role.as_str()) {
@@ -666,6 +746,75 @@ fn validate_artifacts(artifacts: &[ManifestArtifact]) -> Result<()> {
         }
         if !artifact_filenames.insert(artifact.filename.as_str()) {
             bail!("duplicate artifact filename: {}", artifact.filename);
+        }
+        let name = if llama {
+            std::borrow::Cow::Borrowed(artifact.filename.as_str())
+        } else {
+            artifact.shard_name()
+        };
+        let local = ShardName::parse(&name);
+        let url = reqwest::Url::parse(&artifact.url).ok();
+        let path = url.as_ref().map(reqwest::Url::path).unwrap_or_else(|| {
+            artifact
+                .url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&artifact.url)
+        });
+        let source_path = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
+        let local_split = ShardName::requires_siblings(&name);
+        if !ShardName::numbering_matches(&source_path, &name) {
+            bail!(
+                "split GGUF shard numbering must be preserved: {}",
+                artifact.filename
+            );
+        }
+        if local_split {
+            let shard = local.context("invalid split GGUF filename")?;
+            if llama
+                && (artifact.role == "mmproj"
+                    || manifest
+                        .runtime_options
+                        .get("MMPROJ_PATH")
+                        .is_some_and(|p| {
+                            let mut path = PathBuf::from("/");
+                            for component in std::path::Path::new(p).components() {
+                                if component == std::path::Component::ParentDir {
+                                    path.pop();
+                                } else {
+                                    path.push(component);
+                                }
+                            }
+                            path == std::path::Path::new("/model").join(&artifact.filename)
+                        }))
+            {
+                bail!("split GGUF projectors are not supported");
+            }
+            if !(1..=shard.total).contains(&shard.part)
+                || (artifact.role == "model" && shard.part != 1)
+            {
+                bail!("invalid GGUF shard number: {}", artifact.filename);
+            }
+            if llama && (shard.prefix.is_empty() || artifact.filename != shard.filename(shard.part))
+            {
+                bail!("llama.cpp requires shard names of the form NAME-NNNNN-of-NNNNN.gguf");
+            }
+            let set = shard_sets
+                .entry((shard.prefix.to_string(), shard.total))
+                .or_insert_with(ShardSet::default);
+            if !set.parts.insert(shard.part) {
+                bail!(
+                    "duplicate part {} in GGUF shard set: {}",
+                    shard.part,
+                    shard.prefix
+                );
+            }
+            set.source.check(ShardSource::from_path(&source_path))?;
+        }
+    }
+    for ((first, total), set) in shard_sets {
+        if set.parts.len() != total {
+            bail!("incomplete GGUF shard set: {first} needs {total} files");
         }
     }
     Ok(())
@@ -798,7 +947,7 @@ fn validated_model_manifest(
         validate_variant(&image.variant)?;
         validate_non_empty("runtime_images[].image_ref", &image.image_ref)?;
     }
-    validate_artifacts(&manifest.artifacts)?;
+    validate_artifacts(&manifest)?;
     Ok(manifest)
 }
 
@@ -825,6 +974,16 @@ fn normalize_model_manifest(
         raw.model_id
     };
     let runtime_id = derive_runtime_id(&raw.runtime_id, &artifacts, &raw.use_cases, metadata)?;
+    if matches!(
+        runtime_id.as_str(),
+        LLAMA_RUNTIME_ID | SYSTEMONE_RUNTIME_ID | COMBINED_RUNTIME_ID
+    ) && let Some(model) = artifacts.iter().find(|a| {
+        a.role == "model" && aileron_runtime::gguf::ShardName::requires_siblings(&a.filename)
+    }) {
+        raw.runtime_options
+            .entry("MODEL_PATH".into())
+            .or_insert_with(|| format!("/model/{}", model.filename));
+    }
     let use_cases = if raw.use_cases.is_empty() {
         derive_use_cases(&runtime_id, &artifacts, metadata)?
     } else {
@@ -1036,6 +1195,12 @@ fn normalize_artifacts(artifacts: &mut [ManifestArtifact]) -> Result<()> {
 }
 
 fn default_artifact_filename(artifact: &ManifestArtifact, artifact_count: usize) -> Result<String> {
+    if let Some(name) = decoded_artifact_filename(&artifact.url)
+        && let Some(shard) = aileron_runtime::gguf::ShardName::parse(&name)
+        && shard.total > 1
+    {
+        return Ok(shard.filename(shard.part));
+    }
     match artifact.role.as_str() {
         "model" if artifact_filename_extension_is(artifact, "bin") => Ok("model.bin".to_string()),
         "model" if artifact_filename_extension_is(artifact, "gguf") => Ok("model.gguf".to_string()),
@@ -1063,13 +1228,18 @@ fn artifact_url_filename(url: &str) -> Option<String> {
     artifact_url_filename_ref(url).map(str::to_string)
 }
 
-fn artifact_url_filename_ref(url: &str) -> Option<&str> {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    let without_query = without_fragment
-        .split('?')
-        .next()
-        .unwrap_or(without_fragment);
-    let filename = without_query.rsplit('/').next()?.trim();
+fn decoded_artifact_filename(url: &str) -> Option<std::borrow::Cow<'_, str>> {
+    Some(percent_encoding::percent_decode_str(artifact_url_filename_ref(url)?).decode_utf8_lossy())
+}
+
+pub(crate) fn artifact_url_filename_ref(url: &str) -> Option<&str> {
+    if reqwest::Url::parse(url).is_ok_and(|parsed| {
+        !parsed.cannot_be_a_base() && (parsed.path().is_empty() || parsed.path().ends_with('/'))
+    }) {
+        return None;
+    }
+    let location = url.split(['?', '#']).next()?;
+    let filename = location.rsplit('/').next()?.trim();
     if filename.is_empty() || filename == "." || filename == ".." {
         None
     } else {
@@ -1379,6 +1549,47 @@ mod tests {
     }
 
     #[test]
+    fn catalog_and_install_choose_the_first_valid_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = vec![root.path().join("user"), root.path().join("system")];
+        let manifest =
+            r#"{"profile_id":"foo","runtime_id":"stub","use_cases":["language.summarize"]}"#;
+        for dir in &dirs {
+            std::fs::create_dir_all(dir.join("models")).unwrap();
+        }
+        let user = dirs[0].join("models/alias.json");
+        let system = dirs[1].join("models/foo.json");
+        std::fs::write(&system, manifest).unwrap();
+        std::fs::write(dirs[0].join("models/foo.json"), "{").unwrap();
+        assert_eq!(
+            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
+            Some(system)
+        );
+        std::fs::write(&user, manifest).unwrap();
+        assert_eq!(
+            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
+            Some(user)
+        );
+        let canonical = dirs[0].join("models/foo.json");
+        let mut preferred: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        preferred["model_id"] = "preferred-model".into();
+        std::fs::write(&canonical, preferred.to_string()).unwrap();
+        assert_eq!(
+            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
+            Some(canonical)
+        );
+        let catalog = list_catalog_profiles_in_dirs(dirs).unwrap();
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|p| p.profile_id == "foo")
+                .map(|p| p.model_id.as_str())
+                .collect::<Vec<_>>(),
+            ["preferred-model"]
+        );
+    }
+
+    #[test]
     fn read_model_manifest_path_uses_filename_as_profile_id_hint() {
         let dir = test_dir("model-manifest-profile-id-hint");
         let models_dir = dir.join("models");
@@ -1519,6 +1730,115 @@ mod tests {
         "#;
 
         parse_model_manifest_json(data).expect("valid model manifest");
+    }
+
+    #[test]
+    fn generated_manifest_rejects_artifact_size_overflow() {
+        let artifact = ManifestArtifact {
+            role: "model".into(),
+            filename: "model.gguf".into(),
+            url: "https://example.org/model.gguf".into(),
+            sha256: "a".repeat(64),
+            size_bytes: u64::MAX,
+        };
+        let projector = ManifestArtifact {
+            role: "mmproj".into(),
+            filename: "mmproj.gguf".into(),
+            size_bytes: 1,
+            ..artifact.clone()
+        };
+        let error = generated_llmfit_model_manifest(
+            "qwen_qwen2.5-7b-instruct-q4_k_m",
+            vec![artifact, projector],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("combined artifact size"));
+    }
+
+    #[test]
+    fn manifest_filename_inference_ignores_the_url_authority() {
+        let mut manifest = serde_json::json!({
+            "profile_id":"weights",
+            "artifact":{"url":"https://weights.gguf?download=true","sha256":"a".repeat(64)}
+        });
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifact"]["url"] = "https:////weights.gguf?download=true".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifact"]["filename"] = "model.gguf".into();
+        assert_eq!(
+            parse_model_manifest_json(&manifest.to_string())
+                .unwrap()
+                .artifacts[0]
+                .filename,
+            "model.gguf"
+        );
+        assert_eq!(
+            artifact_url_filename_ref("models/cache://weights.gguf"),
+            Some("weights.gguf")
+        );
+    }
+
+    #[test]
+    fn manifest_requires_all_shards_and_starts_with_part_one() {
+        let first = serde_json::json!({
+            "role": "model",
+            "url": "https://example.org/Q4_K_M/M-00001%2DOF%2D00002.GGUF",
+            "sha256": "a".repeat(64),
+        });
+        let mut manifest = serde_json::json!({"runtime_id":"llama-cpp","artifacts":[first]});
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifacts"][0]["filename"] = "model.gguf".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifacts"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("filename");
+        manifest["artifacts"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "role": "model_shard_00002",
+                "url": "https://example.org/M-00002-OF-00002.GGUF",
+                "sha256": "b".repeat(64),
+            }));
+        let parsed = parse_model_manifest_json(&manifest.to_string()).unwrap();
+        assert_eq!(
+            parsed.runtime_options["MODEL_PATH"],
+            "/model/M-00001-of-00002.gguf"
+        );
+        assert_eq!(parsed.artifacts[1].filename, "M-00002-of-00002.gguf");
+        let mut custom = manifest.clone();
+        custom["artifacts"][0]["filename"] = "M-00001-of-00002.GGUF".into();
+        custom["artifacts"][1]["filename"] = "M-00002-of-00002.GGUF".into();
+        assert!(parse_model_manifest_json(&custom.to_string()).is_err());
+        custom["runtime_id"] = "custom".into();
+        custom["use_cases"] = serde_json::json!(["language.summarize"]);
+        let parsed_custom = parse_model_manifest_json(&custom.to_string()).unwrap();
+        assert_eq!(parsed_custom.artifacts[0].filename, "M-00001-of-00002.GGUF");
+        custom["artifacts"][0]["filename"] = "part-a.bin".into();
+        custom["artifacts"][1]["filename"] = "part-b.bin".into();
+        parse_model_manifest_json(&custom.to_string()).unwrap();
+        let mut projector = manifest.clone();
+        projector["runtime_options"] =
+            serde_json::json!({"MMPROJ_PATH":"/model/M-00001-of-00002.gguf"});
+        assert!(parse_model_manifest_json(&projector.to_string()).is_err());
+        projector["runtime_options"]["MMPROJ_PATH"] =
+            "/model/../model/M-00001-of-00002.gguf".into();
+        assert!(parse_model_manifest_json(&projector.to_string()).is_err());
+        projector["runtime_options"]["MMPROJ_PATH"] = "model/M-00001-of-00002.gguf".into();
+        assert!(parse_model_manifest_json(&projector.to_string()).is_err());
+        manifest["artifacts"][1]["url"] =
+            "https://mirror.example.org/cache/releases/M-00002-of-00002.gguf".into();
+        parse_model_manifest_json(&manifest.to_string()).unwrap();
+        manifest["artifacts"][1]["filename"] = parsed.artifacts[1].filename.clone().into();
+        manifest["artifacts"][1]["url"] = "https://example.org/N-00002-of-00002.gguf".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifacts"][1]["url"] = "https://example.org/Q8_0/M-00002-of-00002.gguf".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifacts"][1]["url"] = "https://mirror.example.org/Q8_0/M.gguf".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
+        manifest["artifacts"][1]["url"] = "https://example.org/M-00001-of-00001.gguf".into();
+        assert!(parse_model_manifest_json(&manifest.to_string()).is_err());
     }
 
     #[test]
