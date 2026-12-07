@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockError, TryLockResult};
 use std::thread;
 
+use aileron_runtime::llama_options::{CONTEXT, GPU_LAYERS};
 use aileron_runtime_wire::InputMedia;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -217,24 +218,53 @@ impl Drop for RuntimeProcess {
 
 #[derive(Debug, Clone)]
 pub(crate) struct RuntimeSpawnAttempt {
-    pub(crate) startup_fit: Option<crate::llmfit_metadata::ArtifactFit>,
-    pub(crate) automatic_context: bool,
+    pub(crate) fit_profile: Option<Arc<crate::profiles::Profile>>,
     pub(crate) variant: Variant,
     image_ref: String,
     pub(crate) runtime_options: HashMap<String, String>,
 }
 
 impl RuntimeSpawnAttempt {
+    pub(crate) fn options_for_startup(
+        &self,
+        inputs: &std::cell::OnceCell<Option<crate::llmfit_metadata::StartupFitInputs>>,
+        memory_limit: &str,
+    ) -> (
+        HashMap<String, String>,
+        Option<crate::llmfit_metadata::ArtifactFit>,
+    ) {
+        let mut options = self.runtime_options.clone();
+        let estimate = self.fit_profile.as_ref().and_then(|profile| {
+            if crate::llmfit_metadata::ArtifactFit::has_device_filter(self.variant, &options) {
+                return None;
+            }
+            inputs
+                .get_or_init(|| {
+                    crate::llmfit_metadata::StartupFitInputs::from_profile(profile, memory_limit)
+                })
+                .as_ref()?
+                .apply(&mut options, self.variant)
+        });
+        (options, estimate)
+    }
+
     fn matches_options(&self, running: &HashMap<String, String>) -> bool {
         if self.runtime_options == *running {
             return true;
         }
-        self.automatic_context
+        self.fit_profile.is_some()
             && self
                 .runtime_options
                 .keys()
                 .chain(running.keys())
-                .all(|key| key == "N_CTX" || self.runtime_options.get(key) == running.get(key))
+                .all(|key| match self.runtime_options.get(key) {
+                    Some(value) => running.get(key) == Some(value),
+                    None if key == CONTEXT => true,
+                    None if key == GPU_LAYERS && self.variant == Variant::Cpu => {
+                        running.get(key).is_some_and(|v| v == "0")
+                    }
+                    None => false,
+                })
     }
 }
 
@@ -1896,19 +1926,19 @@ fn runtime_config_json(
     if variant == Variant::Cuda {
         add_cuda_mounts(&mut mounts, &mut env_options);
         add_readonly_mount(&mut mounts, "/sys");
-        push_default_env(&mut env, &env_options, "N_GPU_LAYERS", "-1");
+        push_default_env(&mut env, &env_options, GPU_LAYERS, "-1");
         push_default_env(&mut env, &env_options, "AILERON_DEVICE", "cuda");
     } else if variant == Variant::Rocm {
         add_device_mount(&mut mounts, "/dev/kfd");
         add_device_mount(&mut mounts, "/dev/dri");
         add_readonly_mount(&mut mounts, "/sys");
-        push_default_env(&mut env, &env_options, "N_GPU_LAYERS", "-1");
+        push_default_env(&mut env, &env_options, GPU_LAYERS, "-1");
         push_default_env(&mut env, &env_options, "AILERON_DEVICE", "rocm");
     } else if variant == Variant::Vulkan {
         add_device_mount(&mut mounts, "/dev/dri");
         add_host_vulkan_mounts(&mut mounts, &mut env_options);
         add_readonly_mount(&mut mounts, "/sys");
-        push_default_env(&mut env, &env_options, "N_GPU_LAYERS", "-1");
+        push_default_env(&mut env, &env_options, GPU_LAYERS, "-1");
         push_default_env(&mut env, &env_options, "AILERON_DEVICE", "vulkan");
     }
 
@@ -2998,6 +3028,7 @@ impl ContainerStartup {
         let mut errors = Vec::new();
         let mut missing = Vec::new();
         let mut attempted = false;
+        let fit_inputs = std::cell::OnceCell::new();
         for attempt in &self.attempts {
             should_continue().map_err(anyhow::Error::msg)?;
             if runtime_rootfs_path_in_stores(
@@ -3032,12 +3063,13 @@ impl ContainerStartup {
                 variant: attempt.variant,
                 image_ref: attempt.image_ref.clone(),
             };
+            let (options, estimate) = attempt.options_for_startup(&fit_inputs, &self.memory_limit);
             match Container::spawn(
                 runtime_id,
                 self.profile_epoch,
                 &candidate,
                 &self.artifact_path,
-                &attempt.runtime_options,
+                &options,
                 &self.memory_limit,
                 &self.oci_store,
                 &self.system_oci_store,
@@ -3059,11 +3091,8 @@ impl ContainerStartup {
                     if runtime_supports_llama_runtime_options(runtime_id) {
                         handle.loaded_fit = Some(LoadedFit {
                             variant: attempt.variant,
-                            context: attempt
-                                .runtime_options
-                                .get("N_CTX")
-                                .and_then(|s| s.parse().ok()),
-                            estimate: attempt.startup_fit.clone(),
+                            context: options.get(CONTEXT).and_then(|s| s.parse().ok()),
+                            estimate,
                         });
                     }
                     return Ok(handle);
@@ -3081,10 +3110,7 @@ impl ContainerStartup {
                         runtime_id,
                         &attempt.image_ref,
                         attempt.variant.as_tag(),
-                        attempt
-                            .runtime_options
-                            .get("N_GPU_LAYERS")
-                            .map(String::as_str),
+                        options.get(GPU_LAYERS).map(String::as_str),
                         &error_text,
                     );
                     let role = if attempt.image_ref == candidates[0].image_ref {
@@ -3171,8 +3197,7 @@ pub(crate) fn runtime_spawn_attempts(
     let mut attempts = Vec::new();
     for candidate in candidates {
         attempts.push(RuntimeSpawnAttempt {
-            startup_fit: None,
-            automatic_context: false,
+            fit_profile: None,
             variant: candidate.variant,
             image_ref: candidate.image_ref.clone(),
             runtime_options: runtime_options.clone(),
@@ -3180,17 +3205,16 @@ pub(crate) fn runtime_spawn_attempts(
 
         if !is_gpu_variant(candidate.variant)
             || !runtime_supports_llama_runtime_options(runtime_id)
-            || runtime_options.contains_key("N_GPU_LAYERS")
+            || runtime_options.contains_key(GPU_LAYERS)
         {
             continue;
         }
 
         for layers in ["64", "32", "16", "8", "4", "0"] {
             let mut fallback_options = runtime_options.clone();
-            fallback_options.insert("N_GPU_LAYERS".to_string(), layers.to_string());
+            fallback_options.insert(GPU_LAYERS.to_string(), layers.to_string());
             attempts.push(RuntimeSpawnAttempt {
-                startup_fit: None,
-                automatic_context: false,
+                fit_profile: None,
                 variant: candidate.variant,
                 image_ref: candidate.image_ref.clone(),
                 runtime_options: fallback_options,
@@ -3214,7 +3238,7 @@ pub(crate) fn runtime_supports_llama_runtime_options(runtime_id: &str) -> bool {
 }
 
 fn describe_spawn_attempt(attempt: &RuntimeSpawnAttempt) -> String {
-    match attempt.runtime_options.get("N_GPU_LAYERS") {
+    match attempt.runtime_options.get(GPU_LAYERS) {
         Some(layers) if is_gpu_variant(attempt.variant) => {
             format!("{} (N_GPU_LAYERS={layers})", attempt.image_ref)
         }
@@ -3877,17 +3901,57 @@ mod tests {
 
     #[test]
     fn warm_context_is_reused_only_for_automatic_sizing() {
+        let manifest = crate::manifests::read_model_manifest_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+        )
+        .unwrap();
         let mut attempt = RuntimeSpawnAttempt {
-            startup_fit: None,
-            automatic_context: true,
+            fit_profile: Some(Arc::new(manifest.into_profile("/model".into()))),
             variant: Variant::Cpu,
             image_ref: String::new(),
-            runtime_options: HashMap::from([("N_CTX".into(), "1024".into())]),
+            runtime_options: HashMap::new(),
         };
-        let running = HashMap::from([("N_CTX".into(), "2048".into())]);
+        let running = HashMap::from([
+            ("N_CTX".into(), "2048".into()),
+            ("N_GPU_LAYERS".into(), "0".into()),
+        ]);
         assert!(attempt.matches_options(&running));
-        attempt.automatic_context = false;
+        attempt
+            .runtime_options
+            .insert("N_CTX".into(), "1024".into());
         assert!(!attempt.matches_options(&running));
+    }
+
+    #[test]
+    fn filtered_gpu_leaves_startup_probe_for_fallback() {
+        let manifest = crate::manifests::read_model_manifest_path(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+        )
+        .unwrap();
+        let weights = tempfile::tempdir().unwrap();
+        std::fs::write(weights.path().join("model.gguf"), b"model").unwrap();
+        let attempt = RuntimeSpawnAttempt {
+            fit_profile: Some(Arc::new(manifest.into_profile(weights.path().to_owned()))),
+            variant: Variant::Cuda,
+            image_ref: String::new(),
+            runtime_options: HashMap::from([
+                (CONTEXT.into(), "4096".into()),
+                (GPU_LAYERS.into(), "32".into()),
+                ("CUDA_VISIBLE_DEVICES".into(), "0".into()),
+            ]),
+        };
+        let inputs = std::cell::OnceCell::new();
+        let (options, fit) = attempt.options_for_startup(&inputs, "8g");
+        assert_eq!(options, attempt.runtime_options);
+        assert!(fit.is_none());
+        assert!(inputs.get().is_none());
+        let cpu = RuntimeSpawnAttempt {
+            variant: Variant::Cpu,
+            ..attempt
+        };
+        assert!(cpu.options_for_startup(&inputs, "8g").1.is_some());
     }
 
     #[test]
@@ -4832,8 +4896,7 @@ while True:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
-                    startup_fit: None,
-                    automatic_context: false,
+                    fit_profile: None,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
                     runtime_options: HashMap::new(),
@@ -5112,8 +5175,7 @@ while True:
                 }],
                 Path::new("/model"),
                 &[RuntimeSpawnAttempt {
-                    startup_fit: None,
-                    automatic_context: false,
+                    fit_profile: None,
                     variant: Variant::Cpu,
                     image_ref: "test-image".into(),
                     runtime_options: HashMap::new(),

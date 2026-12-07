@@ -204,10 +204,9 @@ fn is_artifact_quant(label: &str) -> bool {
 }
 
 pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
-    let path = filename.to_ascii_uppercase();
-    let mut parts = path.rsplit('/');
+    let mut parts = filename.rsplit('/');
     let filename = parts.next()?;
-    let stem = filename.strip_suffix(".GGUF")?;
+    let stem = aileron_runtime::gguf::ShardName::model_stem(filename)?.to_ascii_uppercase();
     for (start, _) in stem.char_indices() {
         if start > 0 && !matches!(stem.as_bytes()[start - 1], b'_' | b'-' | b'.') {
             continue;
@@ -217,7 +216,7 @@ pub(crate) fn gguf_quantization(filename: &str) -> Option<String> {
             return Some(quant);
         }
     }
-    parts.find_map(parse_quant_label)
+    parts.find_map(|part| parse_quant_label(&part.to_ascii_uppercase()))
 }
 
 fn parse_quant_label(suffix: &str) -> Option<String> {
@@ -488,11 +487,10 @@ fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<O
     let filename = format!("{profile_id}.json");
     for dir in &dirs {
         let path = dir.join("models").join(&filename);
-        if path.exists() {
-            let manifest = read_model_manifest_path(&path)?;
-            if manifest.profile_id == profile_id {
-                return Ok(Some(path));
-            }
+        if path.exists()
+            && read_catalog_manifest(&path)?.is_some_and(|m| m.profile_id == profile_id)
+        {
+            return Ok(Some(path));
         }
     }
     for dir in dirs {
@@ -508,8 +506,7 @@ fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<O
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let manifest = read_model_manifest_path(&path)?;
-            if manifest.profile_id == profile_id {
+            if read_catalog_manifest(&path)?.is_some_and(|m| m.profile_id == profile_id) {
                 return Ok(Some(path));
             }
         }
@@ -518,18 +515,41 @@ fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<O
 }
 
 pub(crate) fn read_model_manifest_path(path: &std::path::Path) -> Result<ModelManifest> {
+    read_catalog_manifest(path)?.with_context(|| {
+        format!(
+            "no model artifacts or recognized metadata in {}",
+            path.display()
+        )
+    })
+}
+
+pub(crate) fn read_catalog_manifest(path: &std::path::Path) -> Result<Option<ModelManifest>> {
     let data = std::fs::read_to_string(path)
         .with_context(|| format!("read model manifest {}", path.display()))?;
     let profile_id_hint = path.file_stem().and_then(|stem| stem.to_str());
-    parse_model_manifest_json_with_profile_id_hint(&data, profile_id_hint)
+    let raw: RawModelManifest = serde_json::from_str(&data)
+        .with_context(|| format!("parse model manifest {}", path.display()))?;
+    if raw.artifact.is_none()
+        && raw.artifacts.is_empty()
+        && !raw.llmfit_model_id.is_empty()
+        && crate::llmfit_metadata::find(&raw.llmfit_model_id).is_none()
+    {
+        return Ok(None);
+    }
+    validated_model_manifest(raw, profile_id_hint)
+        .map(Some)
         .with_context(|| format!("parse model manifest {}", path.display()))
 }
 
 pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
+    list_catalog_profiles_in_dirs(manifest_dirs())
+}
+
+fn list_catalog_profiles_in_dirs(dirs: Vec<PathBuf>) -> Result<Vec<CatalogProfileInfo>> {
     let mut profiles = Vec::new();
     let mut seen_profile_ids = HashSet::new();
     let mut seen_llmfit_model_ids = HashSet::new();
-    for dir in manifest_dirs() {
+    for dir in dirs {
         let models_dir = dir.join("models");
         if !models_dir.exists() {
             continue;
@@ -542,12 +562,9 @@ pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            let manifest = read_model_manifest_path(&path)?;
-            if !manifest.llmfit_model_id.is_empty()
-                && crate::llmfit_metadata::find(&manifest.llmfit_model_id).is_none()
-            {
+            let Some(manifest) = read_catalog_manifest(&path)? else {
                 continue;
-            }
+            };
             let disk_size_gb = manifest_disk_size_gb(&manifest);
             seen_profile_ids.insert(manifest.profile_id.clone());
             if !manifest.llmfit_model_id.is_empty() {
@@ -612,6 +629,12 @@ pub(crate) fn generated_llmfit_model_manifest(
         / 1024.0
         / 1024.0
         / 1024.0;
+    let mut runtime_options = generated_runtime_options(model);
+    if let Some(first) = artifacts.iter().find(|a| {
+        a.role == "model" && a.filename != "model.gguf" && model.format == ModelFormat::Gguf
+    }) {
+        runtime_options.insert("MODEL_PATH".into(), format!("/model/{}", first.filename));
+    }
     let manifest = ModelManifest {
         profile_id: profile_id.to_string(),
         model_id: profile_id.to_string(),
@@ -619,7 +642,7 @@ pub(crate) fn generated_llmfit_model_manifest(
         runtime_id: generated_profile_runtime_id(model)
             .expect("generated model compatibility was checked")
             .to_string(),
-        runtime_options: generated_runtime_options(model),
+        runtime_options,
         tier: generated_catalog_tier(model).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
@@ -629,9 +652,14 @@ pub(crate) fn generated_llmfit_model_manifest(
         artifacts,
     };
     validate_use_cases(&manifest.use_cases)?;
+    validate_artifacts(&manifest.artifacts)?;
+    Ok(manifest)
+}
+
+fn validate_artifacts(artifacts: &[ManifestArtifact]) -> Result<()> {
     let mut artifact_roles = HashSet::new();
     let mut artifact_filenames = HashSet::new();
-    for artifact in &manifest.artifacts {
+    for artifact in artifacts {
         validate_artifact(artifact)?;
         if !artifact.role.is_empty() && !artifact_roles.insert(artifact.role.as_str()) {
             bail!("duplicate artifact role: {}", artifact.role);
@@ -640,7 +668,7 @@ pub(crate) fn generated_llmfit_model_manifest(
             bail!("duplicate artifact filename: {}", artifact.filename);
         }
     }
-    Ok(manifest)
+    Ok(())
 }
 
 fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
@@ -712,14 +740,17 @@ fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         return vec!["speech.synthesize".to_string()];
     }
-    let use_cases = match UseCase::from_model(model) {
+    dedup_use_cases(language_use_cases(UseCase::from_model(model)))
+}
+
+fn language_use_cases(use_case: UseCase) -> Vec<&'static str> {
+    match use_case {
         UseCase::Embedding => vec!["language.embed"],
         UseCase::Coding => vec!["language.extract", "language.analyze"],
         UseCase::General | UseCase::Reasoning | UseCase::Chat | UseCase::Multimodal => {
             default_language_use_cases()
         }
-    };
-    dedup_use_cases(use_cases)
+    }
 }
 
 fn manifest_disk_size_gb(manifest: &ModelManifest) -> f64 {
@@ -736,14 +767,13 @@ fn manifest_disk_size_gb(manifest: &ModelManifest) -> f64 {
 }
 
 pub fn parse_model_manifest_json(data: &str) -> Result<ModelManifest> {
-    parse_model_manifest_json_with_profile_id_hint(data, None)
+    validated_model_manifest(serde_json::from_str(data)?, None)
 }
 
-fn parse_model_manifest_json_with_profile_id_hint(
-    data: &str,
+fn validated_model_manifest(
+    raw: RawModelManifest,
     profile_id_hint: Option<&str>,
 ) -> Result<ModelManifest> {
-    let raw: RawModelManifest = serde_json::from_str(data)?;
     let manifest = normalize_model_manifest(raw, profile_id_hint)?;
     validate_non_empty("profile_id", &manifest.profile_id)?;
     validate_non_empty("model_id", &manifest.model_id)?;
@@ -768,17 +798,7 @@ fn parse_model_manifest_json_with_profile_id_hint(
         validate_variant(&image.variant)?;
         validate_non_empty("runtime_images[].image_ref", &image.image_ref)?;
     }
-    let mut artifact_roles = HashSet::new();
-    let mut artifact_filenames = HashSet::new();
-    for artifact in &manifest.artifacts {
-        validate_artifact(artifact)?;
-        if !artifact.role.is_empty() && !artifact_roles.insert(artifact.role.as_str()) {
-            bail!("duplicate artifact role: {}", artifact.role);
-        }
-        if !artifact_filenames.insert(artifact.filename.as_str()) {
-            bail!("duplicate artifact filename: {}", artifact.filename);
-        }
-    }
+    validate_artifacts(&manifest.artifacts)?;
     Ok(manifest)
 }
 
@@ -945,13 +965,7 @@ fn derive_use_cases(
             return Ok(vec!["speech.synthesize".to_string()]);
         }
         let use_case = UseCase::from_model(model);
-        let mut use_cases = match use_case {
-            UseCase::Embedding => vec!["language.embed"],
-            UseCase::Coding => vec!["language.extract", "language.analyze"],
-            UseCase::General | UseCase::Reasoning | UseCase::Chat | UseCase::Multimodal => {
-                default_language_use_cases()
-            }
-        };
+        let mut use_cases = language_use_cases(use_case);
         if use_case == UseCase::Multimodal
             || artifacts.iter().any(|artifact| artifact.role == "mmproj")
             || model_capabilities(model).contains(&Capability::Vision)
@@ -2047,6 +2061,27 @@ mod tests {
         assert_eq!(manifest.profile_id, "yolo26n-depth");
         assert_eq!(manifest.runtime_id, "vision-foundation");
         assert!(manifest.llmfit_model_id.is_empty());
+    }
+
+    #[test]
+    fn catalog_keeps_packaged_profile_with_retired_metadata_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        std::fs::write(models.join("retained.json"), r#"{
+            "llmfit_model_id":"retired/model", "min_ram_gb":4,
+            "artifact":{"url":"https://example.invalid/model.gguf","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+        }"#).unwrap();
+        std::fs::write(
+            models.join("empty.json"),
+            r#"{"llmfit_model_id":"retired/model"}"#,
+        )
+        .unwrap();
+        let catalog = list_catalog_profiles_in_dirs(vec![dir.path().to_owned()]).unwrap();
+        assert!(!catalog.iter().any(|p| p.profile_id == "empty"));
+        let profile = catalog.iter().find(|p| p.profile_id == "retained").unwrap();
+        assert_eq!(profile.min_ram_gb, 4.0);
+        assert_eq!(profile.runtime_id, LLAMA_RUNTIME_ID);
     }
 
     #[test]

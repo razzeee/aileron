@@ -4,6 +4,128 @@ use crate::hardware::Variant;
 use crate::manifests::GgufDownload;
 use llmfit_core::{LlmModel, ModelFit, RunMode, SystemSpecs};
 
+fn speed_and_context_scores(task: llmfit_core::UseCase, tps: f64, context: u32) -> (f64, f64) {
+    use llmfit_core::UseCase;
+    let target_speed = match task {
+        UseCase::Embedding => 200.0,
+        UseCase::Reasoning => 25.0,
+        _ => 40.0,
+    };
+    let target_context = match task {
+        UseCase::Coding | UseCase::Reasoning => 8192,
+        UseCase::Embedding => 512,
+        _ => 4096,
+    };
+    (
+        (100.0 * tps / target_speed).min(100.0),
+        100.0 * f64::from(context.min(target_context)) / f64::from(target_context),
+    )
+}
+
+pub(crate) fn task_score(fit: &ModelFit, task: llmfit_core::UseCase, unknown_speed: bool) -> f64 {
+    if fit.fit_level == llmfit_core::FitLevel::TooTight {
+        return 0.0;
+    }
+    let (speed, context) = speed_and_context_scores(task, fit.estimated_tps, fit.usable_context);
+    let (q, s, f, c) = llmfit_core::fit::ScoringWeights::default().get(task);
+    let quality = if task == fit.use_case {
+        fit.score_components.quality
+    } else {
+        task_quality(&fit.model, &fit.best_quant, task)
+    };
+    (q * quality + s * speed + f * fit.score_components.fit + c * context)
+        / if unknown_speed { 1.0 - s } else { 1.0 }
+}
+
+fn task_quality(model: &LlmModel, quant: &str, task: llmfit_core::UseCase) -> f64 {
+    use chrono::Datelike;
+    let active_billions = model
+        .active_parameters
+        .map(|p| p as f64 / 1e9)
+        .unwrap_or_else(|| model.params_b());
+    let base = [
+        (1.0, 30.0),
+        (3.0, 45.0),
+        (7.0, 60.0),
+        (10.0, 75.0),
+        (20.0, 82.0),
+        (40.0, 89.0),
+    ]
+    .into_iter()
+    .find(|(limit, _)| active_billions < *limit)
+    .map_or(95.0, |(_, quality)| quality);
+    let name = model.name.to_ascii_lowercase();
+    let family = [
+        ("qwen", 2.0),
+        ("deepseek", 3.0),
+        ("llama", 2.0),
+        ("mistral", 1.0),
+        ("mixtral", 1.0),
+        ("gemma", 1.0),
+        ("phi", 0.0),
+        ("starcoder", 1.0),
+    ]
+    .into_iter()
+    .find(|(family, _)| name.contains(family))
+    .map_or(0.0, |(_, bonus)| bonus);
+    let recency = model
+        .release_date
+        .as_deref()
+        .and_then(|date| {
+            let mut parts = date.split('-');
+            let year = parts.next()?.trim().parse::<i64>().ok()?;
+            let month = parts.next()?.trim().parse::<u32>().ok()?;
+            let now = chrono::Utc::now();
+            let months =
+                (i64::from(now.year()) - year) * 12 + i64::from(now.month()) - i64::from(month);
+            Some(if months < 3 {
+                3.0
+            } else if months < 9 {
+                1.5
+            } else {
+                0.0
+            })
+        })
+        .unwrap_or(0.0);
+    let generation =
+        llmfit_core::models::generation_quality_bonus(model.architecture.as_deref(), &model.name);
+    (base
+        + family
+        + generation
+        + recency
+        + llmfit_core::models::quant_quality_penalty(quant)
+        + task_quality_bonus(model, &name, task))
+    .clamp(0.0, 100.0)
+}
+
+fn task_quality_bonus(model: &LlmModel, name: &str, task: llmfit_core::UseCase) -> f64 {
+    use llmfit_core::UseCase;
+    let benchmark = match task {
+        UseCase::Coding => Some("coding"),
+        UseCase::Reasoning => Some("reasoning"),
+        UseCase::Chat => Some("chat"),
+        _ => None,
+    };
+    if let Some(score) = benchmark.and_then(|key| llmfit_core::task_bench::score(name, key)) {
+        return ((score - 72.0) * 0.4).clamp(-8.0, 9.0);
+    }
+    match task {
+        UseCase::Coding
+            if name.contains("code") || name.contains("starcoder") || name.contains("wizard") =>
+        {
+            6.0
+        }
+        UseCase::Reasoning if model.params_b() >= 13.0 => 5.0,
+        UseCase::Multimodal
+            if name.contains("vision")
+                || model.use_case.to_ascii_lowercase().contains("vision") =>
+        {
+            6.0
+        }
+        _ => 0.0,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ArtifactFit {
     pub usable_context: u32,
@@ -89,34 +211,13 @@ impl ArtifactFit {
     pub fn apply(&self, fit: &mut ModelFit, download: &GgufDownload, speed: Option<f64>) {
         let quant = download.quant.as_deref().unwrap_or("");
         let scores = &mut fit.score_components;
-        scores.quality = (scores.quality
-            - llmfit_core::models::quant_quality_penalty(&fit.best_quant)
-            + llmfit_core::models::quant_quality_penalty(quant))
-        .clamp(0.0, 100.0);
-        let target_speed = match fit.use_case {
-            llmfit_core::UseCase::Embedding => 200.0,
-            llmfit_core::UseCase::Reasoning => 25.0,
-            _ => 40.0,
-        };
-        scores.speed = (100.0 * speed.unwrap_or_default() / target_speed).min(100.0);
+        scores.quality = task_quality(&fit.model, quant, fit.use_case);
+        (scores.speed, scores.context) =
+            speed_and_context_scores(fit.use_case, speed.unwrap_or_default(), self.usable_context);
         scores.fit = match self.level {
             llmfit_core::FitLevel::Perfect | llmfit_core::FitLevel::Good => 100.0,
             llmfit_core::FitLevel::Marginal => 50.0,
             llmfit_core::FitLevel::TooTight => 0.0,
-        };
-        let context_target = match fit.use_case {
-            llmfit_core::UseCase::Coding | llmfit_core::UseCase::Reasoning => 8192,
-            llmfit_core::UseCase::Embedding => 512,
-            _ => 4096,
-        };
-        scores.context =
-            100.0 * f64::from(self.usable_context.min(context_target)) / f64::from(context_target);
-        let (q, s, f, c) = llmfit_core::fit::ScoringWeights::default().get(fit.use_case);
-        fit.score = if self.level == llmfit_core::FitLevel::TooTight {
-            0.0
-        } else {
-            (q * scores.quality + s * scores.speed + f * scores.fit + c * scores.context)
-                / if speed.is_some() { 1.0 } else { 1.0 - s }
         };
         fit.best_quant = quant.to_string();
         fit.fit_level = self.level;
@@ -131,6 +232,7 @@ impl ArtifactFit {
             0.0
         };
         fit.estimated_tps = speed.unwrap_or_default();
+        fit.score = task_score(fit, fit.use_case, speed.is_none());
         fit.notes = vec![
             if download.bytes.is_some() {
                 "Based on the selected model and companion file sizes."
@@ -141,6 +243,24 @@ impl ArtifactFit {
         ];
     }
 
+    pub fn has_device_filter(variant: Variant, options: &HashMap<String, String>) -> bool {
+        let keys: &[&str] = match variant {
+            Variant::Cuda => &["CUDA_VISIBLE_DEVICES"],
+            Variant::Rocm => &[
+                "CUDA_VISIBLE_DEVICES",
+                "HIP_VISIBLE_DEVICES",
+                "ROCR_VISIBLE_DEVICES",
+            ],
+            Variant::Vulkan => &["VK_DRIVER_FILES", "VK_ICD_FILENAMES"],
+            Variant::Cpu => &[],
+        };
+        keys.iter().any(|key| options.contains_key(*key))
+            && options
+                .get(aileron_runtime::llama_options::GPU_LAYERS)
+                .and_then(|s| s.parse::<i32>().ok())
+                != Some(0)
+    }
+
     pub fn estimate(
         model: &LlmModel,
         download: &GgufDownload,
@@ -148,6 +268,9 @@ impl ArtifactFit {
         variant: Variant,
         options: &HashMap<String, String>,
     ) -> Option<Self> {
+        if Self::has_device_filter(variant, options) {
+            return None;
+        }
         let quant = download.quant.as_deref().unwrap_or(&model.quantization);
         let weight_gib = download.bytes.map_or_else(
             || {
@@ -163,28 +286,16 @@ impl ArtifactFit {
         let fixed = weight_gib + model.estimate_memory_gb(quant, 0) - model.estimate_disk_gb(quant);
         let kv_per_token = model.kv_cache_gb(4096, llmfit_core::models::KvQuant::Fp16) / 4096.0;
         let configured = options
-            .get("N_CTX")
+            .get(aileron_runtime::llama_options::CONTEXT)
             .and_then(|s| s.parse::<u32>().ok())
             .filter(|n| *n > 0);
         let cap = configured
             .unwrap_or(model.context_length)
             .min(model.context_length);
         let layers = options
-            .get("N_GPU_LAYERS")
+            .get(aileron_runtime::llama_options::GPU_LAYERS)
             .and_then(|s| s.parse::<i32>().ok());
-        let device_filter = match variant {
-            Variant::Cuda => options.contains_key("CUDA_VISIBLE_DEVICES"),
-            Variant::Rocm => {
-                options.contains_key("CUDA_VISIBLE_DEVICES")
-                    || options.contains_key("HIP_VISIBLE_DEVICES")
-                    || options.contains_key("ROCR_VISIBLE_DEVICES")
-            }
-            Variant::Vulkan => {
-                options.contains_key("VK_DRIVER_FILES") || options.contains_key("VK_ICD_FILENAMES")
-            }
-            Variant::Cpu => false,
-        };
-        let gpu = Self::gpu(system, variant).filter(|_| !device_filter);
+        let gpu = Self::gpu(system, variant);
         let gpu_pool = gpu.and_then(|g| {
             let total = g.vram_gb?;
             Some(if g.unified_memory {

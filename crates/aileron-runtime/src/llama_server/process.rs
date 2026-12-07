@@ -78,6 +78,20 @@ fn physical_batch_size(ctx: i32, model_bytes: u64, vram_bytes: Option<u64>) -> i
     })
 }
 
+fn model_weight_bytes(path: &Path) -> Result<u64> {
+    let Some(shard) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(crate::gguf::ShardName::parse)
+    else {
+        return Ok(path.metadata()?.len());
+    };
+    (1..=shard.total).try_fold(0_u64, |bytes, part| {
+        let size = path.with_file_name(shard.filename(part)).metadata()?.len();
+        bytes.checked_add(size).context("GGUF shard sizes overflow")
+    })
+}
+
 fn stop(child: &mut Child) {
     if !matches!(child.try_wait(), Ok(None)) {
         return;
@@ -131,9 +145,9 @@ impl Server {
             "model must be a local file under /model"
         );
         let device = env::var("AILERON_DEVICE").unwrap_or_else(|_| "cpu".into());
-        let ctx = number("N_CTX", 4096, 1)?;
+        let ctx = number(crate::llama_options::CONTEXT, 4096, 1)?;
         let threads = number("N_THREADS", crate::default_threads_for_device(&device), 1)?;
-        let gpu = number("N_GPU_LAYERS", 0, -1)?;
+        let gpu = number(crate::llama_options::GPU_LAYERS, 0, -1)?;
         let projector =
             PathBuf::from(env::var("MMPROJ_PATH").unwrap_or_else(|_| "/model/mmproj.gguf".into()));
         let has_vision = projector.is_file();
@@ -144,7 +158,7 @@ impl Server {
         {
             physical_batch_size(
                 ctx,
-                model.metadata()?.len(),
+                model_weight_bytes(&model)?,
                 single_render_node_vram_bytes(),
             )
         } else {
@@ -311,6 +325,19 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_batch_counts_all_model_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("model-00001-of-00002.gguf");
+        std::fs::write(&first, [0; 2]).unwrap();
+        assert!(model_weight_bytes(&first).is_err());
+        std::fs::write(dir.path().join("model-00002-of-00002.gguf"), [0; 4]).unwrap();
+        assert_eq!(
+            physical_batch_size(4096, model_weight_bytes(&first).unwrap(), Some(10)),
+            256
+        );
+    }
 
     #[test]
     fn vulkan_generation_batch_respects_context_and_known_capacity() {
