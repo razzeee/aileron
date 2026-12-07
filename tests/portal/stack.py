@@ -452,7 +452,7 @@ def main():
                 guided=False,
                 fields=[],
                 tools=[],
-                options={},
+                options={"response_schema": '{"type":"object","properties":{}}'},
                 expected_error="aileron.Inference.InvalidInput",
             )
             assert "image-to-text" in rejected["reason"], rejected

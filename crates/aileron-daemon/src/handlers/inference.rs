@@ -210,11 +210,6 @@ impl VarlinkInterface for InferenceHandler {
         if !guided && (!fields.is_empty() || !tools.is_empty()) {
             return call.reply_invalid_input("fields and tools require guided=true".into());
         }
-        if !guided && options.response_schema.is_some() {
-            return call.reply_invalid_generation_options(
-                "response_schema requires guided generation".into(),
-            );
-        }
         match self.rt.block_on(generation::measure(
             &self.state,
             generation::Request {
