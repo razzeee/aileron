@@ -169,12 +169,13 @@ jobs:
     permissions:
       contents: read
     # The patched frontend requires GLib 2.88 and a newer libdex API.
-    container:
+    container: &portal-container
       image: fedora:rawhide
       # crun creates nested mount, PID and network namespaces for the stub.
       options: --privileged --cgroupns=private
     steps:
-      - name: Install build and test dependencies
+      - &portal-dependencies
+        name: Install build and test dependencies
         run: >
           dnf install -y ca-certificates curl gcc git tar xz
           meson ninja-build pkgconf-pkg-config gettext
@@ -185,7 +186,8 @@ jobs:
           umockdev-devel python3-gobject python3-dbus python3-dbusmock
           python3-pytest bubblewrap crun iproute gsettings-desktop-schemas
 
-      - uses: actions/checkout@v7
+      - &portal-checkout
+        uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
@@ -195,19 +197,57 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Build patched frontend (without installing services)
+      - &portal-frontend
+        name: Build patched frontend (without installing services)
         run: python3 tests/portal/build_frontend.py "$RUNNER_TEMP/xdp"
 
       - name: Existing patched model frontend suite
         run: python3 tests/portal/run_frontend.py "$RUNNER_TEMP/xdp/build"
 
-      - name: Build real stack binaries
+      - &portal-binaries
+        name: Build real stack binaries
         run: cargo build --locked -p aileron-daemon -p aileron-runtime
 
       - name: Real portal, daemon and stub lifecycle
         run: >
           python3 tests/portal/ci_cgroups.py
           python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --check-cancellation
+
+  portal-latency:
+    name: Portal latency
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    container: *portal-container
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - *portal-dependencies
+      - *portal-checkout
+      - uses: dtolnay/rust-toolchain@stable
+      - *portal-frontend
+      - *portal-binaries
+      - name: Check out latency baseline
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: latency-base
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Build latency baseline
+        working-directory: latency-base
+        run: |
+          cargo build --locked -p aileron-daemon -p aileron-runtime
+          python3 tests/portal/build_frontend.py "$RUNNER_TEMP/xdp-base"
+
+      - name: Portal latency (base vs proposed merge)
+        run: >
+          python3 tests/portal/ci_cgroups.py python3 tests/portal/portal_latency.py
+          --base "$RUNNER_TEMP/xdp-base/build" latency-base/target/debug
+          --merge "$RUNNER_TEMP/xdp/build" target/debug --summary "$GITHUB_STEP_SUMMARY"
 
   model-portal-frontend:
     name: Model portal frontend integration
