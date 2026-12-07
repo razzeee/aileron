@@ -146,8 +146,18 @@ Use `artifact` for one file or `artifacts` for an explicit list. Give every
 file in a multi-file profile a unique `role`. A llama.cpp vision profile
 typically needs both `model` and `mmproj`.
 
-When omitted, `profile_id` and `model_id` default to the manifest filename
-without `.json`. A single text GGUF defaults to the `llama-cpp` runtime, the
+If you specify only one of `profile_id` and `model_id`, its value supplies
+both IDs. If you omit both from a catalog file, the daemon uses the normalized
+filename stem for both. For example, `Small Model.json` becomes `small_model`.
+The profile ID must be a single filename component. Model IDs may contain
+publisher directories, such as `Ultralytics/YOLO26`. Supply a separate profile
+ID in that case. Use relative model IDs without empty, `.` or `..` components,
+backslashes, control characters or components starting with `.aileron-`.
+The user model store root and the directories within it must be real
+directories. To place the store on another filesystem, its parent data
+directory can be a symlink.
+
+A single text GGUF defaults to the `llama-cpp` runtime, the
 `model` role and the installed filename `model.gguf`. Set `runtime_id`,
 `filename` and `use_cases` explicitly when those defaults do not fit. Use a
 `llmfit_model_id` that `llmfit-core` recognizes so the UI can estimate memory

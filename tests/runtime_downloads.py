@@ -1,5 +1,3 @@
-"""Check layer downloads through the daemon, Skopeo and a local OCI registry."""
-
 import fcntl
 import gzip
 import hashlib
@@ -135,6 +133,71 @@ def wait_for(check):
         time.sleep(0.05)
 
 
+def shared_manifest(root, registry, profile_id, filename, content):
+    manifest = {
+        "profile_id": profile_id,
+        "model_id": "shared-weights",
+        "runtime_id": "llama-cpp",
+        "use_cases": ["language.summarize"],
+        "artifact": {
+            "filename": "model.gguf",
+            "url": f"http://{registry}/{filename}",
+            "sha256": hashlib.sha256(content).hexdigest(),
+            "size_bytes": len(content),
+        },
+    }
+    (root / "models" / f"{profile_id}.json").write_text(json.dumps(manifest))
+
+
+def check_shared_weights(root, registry, request, call):
+    weights = root / "aileron/models/shared-weights/model.gguf"
+    packaged = root / "system/models/shared-weights/model.gguf"
+    updated = packaged.read_bytes()
+    Registry.blobs["updated.gguf"] = updated
+    Registry.weight_requested.clear()
+    Registry.release_weight.clear()
+    shared_manifest(root, registry, "first", "held.gguf", b"held weight")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(call, "InstallManifest", profile_id="first")
+        try:
+            assert Registry.weight_requested.wait(15)
+            second = pool.submit(request, "InstallManifest", profile_id="packaged")
+            wait_for(lambda: {"first", "packaged"} <= {
+                row["profile_id"] for row in call("ListInstalls")["installs"]
+            })
+        finally:
+            Registry.release_weight.set()
+        first.result()
+        result = second.result()
+    assert "shared with profile first" in result["parameters"]["reason"], result
+    assert weights.read_bytes() == b"held weight"
+    assert packaged.read_bytes() == updated
+
+    license_path = weights.with_name("LICENSE")
+    license_path.write_text("model license")
+    inode = weights.stat().st_ino
+    shared_manifest(root, registry, "packaged", "held.gguf", b"held weight")
+    call("InstallManifest", profile_id="packaged")
+    assert weights.stat().st_ino == inode and license_path.read_text() == "model license"
+    def sources():
+        return {p["profile_id"]: p["source"] for p in call("List")["profiles"]}
+
+    assert sources()["packaged"] == "user"
+    license_path.unlink()
+    shared_manifest(root, registry, "first", "updated.gguf", updated)
+    result = request("InstallManifest", profile_id="first")
+    assert "shared with profile packaged" in result["parameters"]["reason"], result
+    assert weights.read_bytes() == b"held weight"
+    call("DeleteProfile", profile_id="packaged", force=True)
+    assert sources()["packaged"] == "system"
+    call("InstallManifest", profile_id="first")
+    assert weights.read_bytes() == updated and not weights.samefile(packaged)
+    call("DeleteProfile", profile_id="first", force=True)
+    assert not weights.exists() and packaged.read_bytes() == updated
+    for profile_id in ["first", "packaged"]:
+        (root / "models" / f"{profile_id}.json").unlink()
+
+
 def check(root, registry, daemon):
     endpoint = root / "aileron.socket"
     store = root / "oci"
@@ -145,6 +208,12 @@ def check(root, registry, daemon):
     )
     for kind in ["models", "runtimes"]:
         (root / kind).mkdir()
+    packaged = root / "system/models/shared-weights/model.gguf"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_bytes(b"packaged model")
+    packaged.chmod(0o444)
+    packaged.parent.chmod(0o555)
+    shared_manifest(root, registry, "packaged", "updated.gguf", packaged.read_bytes())
     data = root / "aileron"
     base = ("lib/base", b"base")
     speech = publish("whisper-cpp", [base, ("entrypoint", b"whisper")])
@@ -285,6 +354,15 @@ exec "$REAL_SKOPEO" "$@"
         assert "whisper-cpp" in catalog and "wrong-engine" not in catalog
         assert catalog["limited"]["fit_level"] == "too_large", catalog["limited"]
         assert catalog["limited"]["memory_available_gb"] <= 1
+        nested_manifest = json.loads((root / "models/llama-cpp.json").read_text())
+        for model_id in ["publisher", "publisher/llama-cpp/child"]:
+            profile_id = "overlapping-model"
+            nested_manifest.update(profile_id=profile_id, model_id=model_id)
+            (root / "models" / f"{profile_id}.json").write_text(json.dumps(nested_manifest))
+            result = request("InstallManifest", profile_id=profile_id)
+            assert "overlaps" in result["parameters"]["reason"], result
+            assert not (data / "profiles" / f"{profile_id}.json").exists()
+        (root / "models/overlapping-model.json").unlink()
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
         publish("whisper-cpp", [base, ("entrypoint", b"moved tag")])
@@ -326,6 +404,35 @@ exec "$REAL_SKOPEO" "$@"
             finally:
                 Registry.release_weight.set()
             held_id = install.result()["progress"]["profile_id"]
+        check_shared_weights(root, registry, request, call)
+        with tempfile.TemporaryDirectory(dir=data / "models") as workspace:
+            namespace = Path(workspace)
+            parent = namespace / "Publisher"
+            moved = namespace / "Moved"
+            manifest = dict(nested_manifest, profile_id="moving-model", model_id=f"{namespace.name}/Publisher/Model")
+            manifest["artifacts"][0].update(url=f"http://{registry}/held.gguf", sha256=held_digest, size_bytes=len(b"held weight"))
+            manifest_path = root / "models/moving-model.json"
+            manifest_path.write_text(json.dumps(manifest))
+            Registry.weight_requested.clear()
+            Registry.release_weight.clear()
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                install = pool.submit(request, "InstallManifest", profile_id="moving-model")
+                try:
+                    assert Registry.weight_requested.wait(15)
+                    parent.rename(moved)
+                    parent.symlink_to(moved, target_is_directory=True)
+                finally:
+                    Registry.release_weight.set()
+                result = install.result()
+            assert "directory changed" in result["parameters"]["reason"], result
+            assert not (data / "profiles/moving-model.json").exists()
+            assert (parent / "Model").samefile(moved / "Model")
+            parent.unlink()
+            moved.rename(parent)
+            call("InstallManifest", profile_id="moving-model")
+            assert (parent / "Model/model.gguf").read_bytes() == b"held weight"
+            call("DeleteProfile", profile_id="moving-model", force=True)
+            manifest_path.unlink()
         transferred(initial)
         call("InstallManifest", profile_id="llama-cpp")
         call("DeleteProfile", profile_id=held_id, force=True)
