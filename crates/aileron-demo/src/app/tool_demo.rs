@@ -238,6 +238,7 @@ fn run_tool_round(
     tx.send(ToolEvent::Trace("Requesting a guided tool decision".into()))?;
     let (mut content, mut calls) = ask(GuidedInput { ..*input })?;
     let mut summaries = Vec::new();
+    let mut history = Vec::new();
     let mut has_evidence = false;
     let guidance = match case {
         ToolDemoCase::CharacterCounter => "Report the character count from the tool result.",
@@ -249,6 +250,7 @@ fn run_tool_round(
         }
     };
     for round in 1..=MAX_TOOL_ROUNDS {
+        let mut round_evidence = String::new();
         let mut results = Vec::new();
         let mut declined = None;
         let mut next_prompt = guidance.to_owned();
@@ -258,18 +260,12 @@ fn run_tool_round(
                 let outcome = if declined.is_some() {
                     serde_json::json!({"error":"Skipped after user cancellation"})
                 } else {
-                    match run_approved_tool(
-                        case,
-                        prompt,
-                        tx,
-                        input.tools,
-                        &call.name,
-                        &call.arguments_json,
-                    ) {
-                        Ok(Some((evidence, summary))) => {
-                            has_evidence = true;
-                            summaries.push(summary);
-                            evidence
+                    match run_approved_tool(case, tx, input.tools, &call.name, &call.arguments_json)
+                    {
+                        Ok(Some(result)) => {
+                            has_evidence |= result.has_evidence;
+                            summaries.push(result.summary);
+                            result.evidence
                         }
                         Ok(None) => {
                             let message = format!("User declined {}; it did not run.", call.name);
@@ -283,6 +279,15 @@ fn run_tool_round(
                     }
                 };
                 let content = outcome.to_string();
+                if round_evidence.len() < 4096 {
+                    use std::fmt::Write;
+                    let _ = writeln!(
+                        round_evidence,
+                        "{}: {}",
+                        truncate_text(&call.name, 128),
+                        truncate_text(&content, 2048)
+                    );
+                }
                 tx.send(ToolEvent::Trace(format!(
                     "Returning result for {} ({})",
                     call.name, call.id
@@ -297,19 +302,27 @@ fn run_tool_round(
             match fallback_decision(case, &content, prompt)? {
                 Decision::Final(answer) => return Ok(final_event(case, answer, has_evidence)),
                 Decision::Call(name, arguments) => {
-                    let Some((evidence, summary)) =
-                        run_approved_tool(case, prompt, tx, input.tools, &name, &arguments)?
+                    let Some(result) = run_approved_tool(case, tx, input.tools, &name, &arguments)?
                     else {
                         return Ok(ToolEvent::Cancelled(format!(
                             "User declined {name}; it did not run."
                         )));
                     };
-                    has_evidence = true;
-                    summaries.push(summary);
-                    next_prompt =
-                        format!("User request: {prompt}\nTool result: {evidence}\n{guidance}");
+                    has_evidence |= result.has_evidence;
+                    summaries.push(result.summary);
+                    round_evidence = format!(
+                        "{name}: {}",
+                        truncate_text(&result.evidence.to_string(), 4096)
+                    );
                 }
             }
+        }
+        history.push(round_evidence);
+        if !native {
+            next_prompt = format!(
+                "User request: {prompt}\nTool results:\n{}\n{guidance}",
+                history.join("\n")
+            );
         }
         let allow_more = round < MAX_TOOL_ROUNDS && declined.is_none();
         if allow_more {
@@ -339,7 +352,7 @@ fn run_tool_round(
             }
             let answer = reply["answer"]
                 .as_str()
-                .filter(|s| is_non_stub(s))
+                .filter(|s| reply["action"] == "final" && is_non_stub(s))
                 .map(str::to_owned)
                 .unwrap_or_else(|| summaries.join("\n"));
             return Ok(final_event(case, answer, has_evidence));
@@ -363,14 +376,19 @@ fn final_event(case: ToolDemoCase, answer: String, has_evidence: bool) -> ToolEv
     }
 }
 
+struct ToolOutcome {
+    evidence: serde_json::Value,
+    summary: String,
+    has_evidence: bool,
+}
+
 fn run_approved_tool(
     case: ToolDemoCase,
-    prompt: &str,
     tx: &std::sync::mpsc::Sender<ToolEvent>,
     tools: &[ToolDefinition],
     name: &str,
     arguments: &str,
-) -> anyhow::Result<Option<(serde_json::Value, String)>> {
+) -> anyhow::Result<Option<ToolOutcome>> {
     let parsed = validate_arguments(tools, name, arguments)?;
     let command = if matches!(case, ToolDemoCase::LinuxDiagnostics) {
         Some(diagnostic_command_for_tool(name, &parsed)?)
@@ -385,7 +403,7 @@ fn run_approved_tool(
     }
     let (evidence, fallback, raw) = match case {
         ToolDemoCase::CharacterCounter => {
-            let result = execute_count_tool(prompt, arguments)?;
+            let result = execute_count_tool(&parsed);
             (result.clone(), format_tool_result_answer(&result), result)
         }
         ToolDemoCase::LinuxDiagnostics => {
@@ -415,7 +433,12 @@ fn run_approved_tool(
         "{name}: {}",
         format_diagnostics_tool_result_for_trace(&raw)
     )))?;
-    Ok(Some((evidence, fallback)))
+    Ok(Some(ToolOutcome {
+        has_evidence: !matches!(case, ToolDemoCase::StorageCleanupAdvisor)
+            || storage_has_measurements(&raw),
+        evidence,
+        summary: fallback,
+    }))
 }
 
 enum Decision {
@@ -474,7 +497,12 @@ fn validate_arguments(
     }
     for (key, value) in &args {
         let valid = match schema["properties"][key]["type"].as_str() {
-            Some("string") => value.is_string(),
+            Some("string") => value.as_str().is_some_and(|s| {
+                let property = &schema["properties"][key];
+                let len = s.chars().count() as u64;
+                property["minLength"].as_u64().is_none_or(|min| len >= min)
+                    && property["maxLength"].as_u64().is_none_or(|max| len <= max)
+            }),
             Some("integer") => value.is_i64() || value.is_u64(),
             _ => false,
         };
@@ -875,36 +903,40 @@ fn compact_storage_result_for_model(result: &serde_json::Value) -> serde_json::V
     })
 }
 
-fn format_storage_cleanup_answer(result: &serde_json::Value) -> String {
-    let commands = result["commands"].as_array().map_or(0, Vec::len);
-    format!(
-        "Collected read-only storage usage from {commands} command(s). Review the trace for the evidence, then inspect caches and other disposable data before running any cleanup command. No files were changed."
-    )
+fn storage_has_measurements(result: &serde_json::Value) -> bool {
+    ["mounted_filesystems", "largest_directories"]
+        .iter()
+        .any(|key| {
+            result[key]
+                .as_array()
+                .is_some_and(|values| !values.is_empty())
+        })
+        || result["commands"].as_array().is_some_and(|commands| {
+            commands.iter().any(|command| {
+                command["success"] == true
+                    && command["stdout"]
+                        .as_str()
+                        .is_some_and(|s| !s.trim().is_empty())
+            })
+        })
 }
 
-fn execute_count_tool(prompt: &str, arguments_json: &str) -> anyhow::Result<serde_json::Value> {
-    let parsed = serde_json::from_str::<serde_json::Value>(arguments_json).unwrap_or_default();
-    let word = parsed
-        .get("word")
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-        .or_else(|| infer_word_from_prompt(prompt))
-        .unwrap_or_default();
-    let character = parsed
-        .get("character")
-        .and_then(|value| value.as_str())
-        .and_then(|value| value.chars().next())
-        .or_else(|| infer_character_from_prompt(prompt))
-        .unwrap_or('r');
-    if word.is_empty() {
-        anyhow::bail!("tool arguments did not include a word and the prompt did not contain one");
+fn format_storage_cleanup_answer(result: &serde_json::Value) -> String {
+    if !storage_has_measurements(result) {
+        return "No local measurements were collected.".into();
     }
-    let count = word.chars().filter(|ch| *ch == character).count();
-    Ok(serde_json::json!({
+    "Collected read-only storage measurements. Review the trace before choosing what to clean up. No files were changed.".into()
+}
+
+fn execute_count_tool(parsed: &serde_json::Value) -> serde_json::Value {
+    let word = parsed["word"].as_str().unwrap();
+    let character = parsed["character"].as_str().unwrap();
+    let count = word.matches(character).count();
+    serde_json::json!({
         "word": word,
         "character": character.to_string(),
         "count": count
-    }))
+    })
 }
 
 fn linux_pc_diagnostics_result(
@@ -1238,8 +1270,8 @@ fn count_tool_definitions() -> anyhow::Result<Vec<ToolDefinition>> {
         "type": "object",
         "required": ["word", "character"],
         "properties": {
-            "word": {"type": "string", "description": "The word or short text to inspect"},
-            "character": {"type": "string", "description": "The single character to count"}
+            "word": {"type": "string", "minLength": 1, "description": "The word or short text to inspect"},
+            "character": {"type": "string", "minLength": 1, "maxLength": 1, "description": "The single character to count"}
         },
         "additionalProperties": false
     });
@@ -1710,13 +1742,16 @@ mod tests {
                     Ok((r#"{"action":"call_tool","tool_name":"count_character_occurrences","word":"banana","character":"n","answer":""}"#.into(), vec![]))
                 }
                 3 => {
+                    assert!(request.prompt.contains("\"count\":3"));
                     assert!(request.prompt.contains("\"count\":2"));
-                    Ok((r#"{"action":"final","answer":"Two."}"#.into(), vec![]))
+                    Ok((r#"{"action":"retry","answer":"Incorrect count."}"#.into(), vec![]))
                 }
                 _ => panic!("unexpected fourth request"),
             }
         }).unwrap();
-        assert!(matches!(outcome, ToolEvent::Final(answer) if answer == "Two."));
+        assert!(
+            matches!(outcome, ToolEvent::Final(answer) if answer.contains("'a' occurs 3 times") && answer.contains("'n' occurs 2 times") && !answer.contains("Incorrect"))
+        );
         drop(tx);
         assert_eq!(approvals.join().unwrap(), 2);
     }
@@ -1832,7 +1867,10 @@ mod tests {
                 }
                 if request.tools.is_empty() {
                     assert_eq!(round, 3);
-                    return Ok((r#"{"answer":"Measured uptime"}"#.into(), vec![]));
+                    return Ok((
+                        r#"{"action":"final","answer":"Measured uptime"}"#.into(),
+                        vec![],
+                    ));
                 }
                 round += 1;
                 assert!(round <= 3);
@@ -1963,11 +2001,8 @@ mod tests {
 
     #[test]
     fn count_tool_uses_structured_arguments() {
-        let result = execute_count_tool(
-            "ignored prompt",
-            r#"{"word":"strawrberrry","character":"r"}"#,
-        )
-        .expect("count tool should run");
+        let result =
+            execute_count_tool(&serde_json::json!({"word":"strawrberrry","character":"r"}));
 
         assert_eq!(result["count"], 5);
     }
@@ -1984,11 +2019,9 @@ mod tests {
         let arguments = serde_json::json!({
             "word": word,
             "character": character.to_string(),
-        })
-        .to_string();
+        });
 
-        let result =
-            execute_count_tool("ignored prompt", &arguments).expect("count tool should run");
+        let result = execute_count_tool(&arguments);
         let expected = word.chars().filter(|ch| *ch == character).count() as u64;
 
         assert_eq!(result["word"], word);
@@ -1997,29 +2030,30 @@ mod tests {
     }
 
     #[test]
-    fn count_tool_falls_back_to_prompt_for_stub_arguments() {
-        let result = execute_count_tool(
-            "How many times does the letter r occur in strawrberrry?",
-            "{}",
-        )
-        .expect("count tool should infer demo args");
-
-        assert_eq!(result["word"], "strawrberrry");
-        assert_eq!(result["character"], "r");
-        assert_eq!(result["count"], 5);
+    fn counter_requires_one_unicode_scalar_before_approval() {
+        let tools = super::count_tool_definitions().unwrap();
+        for character in ["", "an", "É"] {
+            let args = serde_json::json!({"word":"Été","character":character}).to_string();
+            let parsed = super::validate_arguments(&tools, "count_character_occurrences", &args);
+            if character == "É" {
+                assert_eq!(execute_count_tool(&parsed.unwrap())["count"], 1);
+            } else {
+                assert!(parsed.is_err());
+            }
+        }
     }
 
     #[test]
-    fn count_tool_infers_non_r_prompt_arguments() {
-        let result = execute_count_tool(
-            "How many times does the letter s occur in Mississippi?",
-            "{}",
-        )
-        .expect("count tool should infer non-r demo args");
-
-        assert_eq!(result["word"], "Mississippi");
-        assert_eq!(result["character"], "s");
-        assert_eq!(result["count"], 4);
+    fn storage_scan_needs_at_least_one_measurement() {
+        let mut result = serde_json::json!({"commands":[{"success":false,"error":"df failed"}]});
+        assert!(!super::storage_has_measurements(&result));
+        assert!(super::format_storage_cleanup_answer(&result).contains("No local measurements"));
+        result["commands"][0] = serde_json::json!({"success":true,"stdout":"disk usage"});
+        assert!(super::storage_has_measurements(&result));
+        for key in ["mounted_filesystems", "largest_directories"] {
+            let partial = serde_json::json!({key:[{"path":"/","complete":false}]});
+            assert!(super::storage_has_measurements(&partial));
+        }
     }
 
     #[hegel::test]
