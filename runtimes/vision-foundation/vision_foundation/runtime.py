@@ -37,8 +37,6 @@ class DecodedImage:
 
 
 class ModelCache:
-    """One loaded model for the sequential request loop and its mounted checkpoint."""
-
     def __init__(self):
         self.key: tuple[str, Path] | None = None
         self.model: Any = None

@@ -312,7 +312,7 @@ async fn guided_measurement_reserves_space_for_the_reply() -> Result<()> {
                 let call = portal
                     .call(ModelPortal::Language.interface(), "MeasureRequest")
                     .await?;
-                let (handle, prompt, files, guided, measured_fields, tools, options): (
+                type MeasureRequest = (
                     OwnedObjectPath,
                     String,
                     Vec<OwnedFd>,
@@ -320,7 +320,9 @@ async fn guided_measurement_reserves_space_for_the_reply() -> Result<()> {
                     Vec<Field>,
                     Vec<(String, String, String)>,
                     Options,
-                ) = call.body().deserialize()?;
+                );
+                let (handle, prompt, files, guided, measured_fields, tools, options) =
+                    call.body().deserialize::<MeasureRequest>()?;
                 assert_eq!(handle, session.handle.path);
                 assert_eq!(prompt, input.prompt);
                 assert_eq!(files.len(), 1);

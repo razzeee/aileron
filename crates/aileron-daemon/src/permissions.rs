@@ -117,7 +117,6 @@ impl PermissionStore {
     }
 
     /// Record a denied permission entry when an app asks for a new capability.
-    /// This lets management UIs show first-use denials without granting access.
     pub fn deny_if_missing(&mut self, app_id: &str, capability: &str) -> Result<()> {
         self.deny_if_missing_with_save(app_id, capability, Self::save)
     }

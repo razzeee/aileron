@@ -1,5 +1,3 @@
-"""Feed one desktop Spiel voice into the demo's playback and WAV sinks."""
-
 import json
 from itertools import chain
 import struct

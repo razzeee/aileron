@@ -1,4 +1,3 @@
-"""Check the packaged Rust stub using the Rust-backed Python client."""
 import base64
 import struct
 import json

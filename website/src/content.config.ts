@@ -14,7 +14,6 @@ export const collections = {
         return guides.load({
           ...context,
           async parseData(entry) {
-            // Use the repository guide's heading as Starlight's page title.
             const source = await readFile(entry.filePath!, 'utf8');
             const title = source.match(/^# (.+)$/m)?.[1];
             return context.parseData({ ...entry, data: { ...entry.data, title } });

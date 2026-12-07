@@ -1,5 +1,3 @@
-"""Smoke-test nested crun startup and the stack's actual cgroup limits."""
-
 import json
 from pathlib import Path
 import re

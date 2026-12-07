@@ -8,8 +8,8 @@ each task. Use test inputs rather than personal documents.
    `language.summarize`. If none is assigned, install a compatible profile
    and assign it. Note whether you can tell when it is ready.
 2. **Get a summary.** In the demo, open **Text** and replace the sample passage with:
-   “On Friday the town library opened a reading room with twelve seats.
-   Volunteers donated the furniture.” Select **Summarize**. On a fresh
+   "On Friday the town library opened a reading room with twelve seats.
+   Volunteers donated the furniture." Select **Summarize**. On a fresh
    permission record, allow the request. Expect a summary that preserves
    the library and seat count, followed by **Summary complete**.
 3. **Repeat and cancel.** Start another summary and select **Cancel**
@@ -22,7 +22,7 @@ each task. Use test inputs rather than personal documents.
    request succeeds.
 5. **Try vision and speech.** With compatible assigned profiles, use **Image**
    to describe a test image with a recognizable object. In **Audio**,
-   record “the library opens on Friday” and transcribe it. Check the actual
+   record "the library opens on Friday" and transcribe it. Check the actual
    object and words, and record any prompt or failure separately for each.
 
 6. **Recover task readiness.** In a disposable test login, stop the Aileron

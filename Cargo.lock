@@ -116,14 +116,12 @@ dependencies = [
 name = "aileron-ipc"
 version = "0.1.0"
 dependencies = [
- "aileron-varlink",
  "anyhow",
  "hegeltest",
  "serde",
  "serde_json",
  "socket2",
  "thiserror 2.0.21",
- "tokio",
  "tracing",
  "varlink",
 ]
@@ -181,7 +179,6 @@ dependencies = [
 name = "aileron-varlink"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "hegeltest",
  "serde",
  "serde_derive",

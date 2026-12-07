@@ -1,5 +1,3 @@
-"""Run the submodule's model tests without writing into its source/build tree."""
-
 import os
 from pathlib import Path
 import signal
