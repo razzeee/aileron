@@ -238,22 +238,19 @@ fn strip_html(html: &str) -> String {
     for tag in &["script", "style"] {
         let open = format!("<{}", tag);
         let close = format!("</{}>", tag);
-        let s_lower = s.to_lowercase();
+        let s_lower = s.to_ascii_lowercase();
         let mut out = String::with_capacity(s.len());
         let mut pos = 0;
         let bytes = s_lower.as_bytes();
-        let ob = open.as_bytes();
-        let cb = close.as_bytes();
         while pos < bytes.len() {
             if let Some(rel) = s_lower[pos..].find(open.as_str()) {
                 out.push_str(&s[pos..pos + rel]);
                 let after_open = pos + rel;
                 if let Some(rel2) = s_lower[after_open..].find(close.as_str()) {
-                    pos = after_open + rel2 + cb.len();
+                    pos = after_open + rel2 + close.len();
                 } else {
                     pos = bytes.len();
                 }
-                let _ = ob;
             } else {
                 out.push_str(&s[pos..]);
                 break;
@@ -275,7 +272,6 @@ fn strip_html(html: &str) -> String {
         "</header>",
         "</nav>",
     ];
-    let s_lower = s.to_lowercase();
     let mut output = String::with_capacity(s.len());
     let mut inside_tag = false;
     let mut tag_buf = String::new();
@@ -301,7 +297,6 @@ fn strip_html(html: &str) -> String {
             _ => output.push(ch),
         }
     }
-    let _ = s_lower;
 
     let boilerplate_hints = ["cookie", "privacy", "login", "register", "newsletter"];
     let paragraphs: Vec<&str> = output
@@ -1902,6 +1897,14 @@ mod tests {
             DemoMode::Translate("German".into())
                 .prompt("Hello")
                 .contains("into German.")
+        );
+    }
+
+    #[test]
+    fn article_text_preserves_unicode_around_scripts_and_styles() {
+        assert_eq!(
+            super::strip_html("İ🦀<ScRiPt>hidden</sCrIpT> and K<STYLE>hidden</STYLE> café"),
+            "İ🦀 and K café"
         );
     }
 
