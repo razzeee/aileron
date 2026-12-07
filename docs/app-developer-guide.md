@@ -125,26 +125,26 @@ For `language.translate`, `ResponseOptions` includes optional `source_language_h
 
 On Language1 version 4 or newer, call `StreamAnnotate` with the same arguments
 as `StreamResponse`. Pass one PNG screenshot as `input_image` and set `fd_index`
-to its position in `media_fds`.
-The PNG must fit both limits: 7 MiB and 33,554,432 pixels. Use text or audio
+to its position in `media_fds`. The PNG must fit both limits: 7 MiB and
+33,554,432 pixels. Use text or audio
 to ask what to highlight. For example, "Which button opens preferences?
 Highlight it." The same image and audio grants apply as for `StreamResponse`.
 
 In Rust, `Session::annotate` returns the answer and an open image file together.
 On D-Bus, subscribe before calling and match both the request and session
 handles. `ImageReceived` delivers a self-contained `image/svg+xml` document
-in a sealed file descriptor.
-The final `TokenReceived` contains the text answer. Wait for a successful
-`Request::Response` before using the pair. The image contains the original PNG.
-The model selects the rectangles and can leave the screenshot unmarked.
+in a sealed file descriptor. The final `TokenReceived` carries the answer.
+Wait for a successful `Request::Response` before using the pair. The SVG embeds
+the original PNG. The model selects the rectangles and can leave the screenshot
+unmarked.
 
 ### Return a spoken answer
 
 On Language1 version 5 or newer, `StreamSpokenResponse` takes the same arguments
 as `StreamResponse`. The caller also needs SpokenLanguage1 access and the user's
 `speech.synthesize` grant. The portal checks speech access before generating
-the answer, then uses the assigned speech profile's default voice to read it.
-The voice reads only the answer text. The answer must fit within 16 KiB of UTF-8.
+the answer. The assigned speech profile's default voice reads only the answer
+text, up to 16 KiB of UTF-8.
 
 Rust apps can call `Session::respond_spoken` and handle text and audio events.
 On D-Bus, listen for `TokenReceived` and `AudioReceived` on **Language1** for

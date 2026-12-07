@@ -214,11 +214,14 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    container: ghcr.io/flatpak/xdg-desktop-portal:2026-10-24.0
+    container:
+      image: ghcr.io/flatpak/xdg-desktop-portal:2026-10-24.0
+      options: --cap-add SYS_ADMIN --security-opt apparmor=unconfined
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
+          persist-credentials: false
       - name: Build portal frontend and integration tests
         run: meson setup target/portal-ci xdg-desktop-portal -Dtests=enabled -Dwerror=true
       - name: Run model portal integration tests
