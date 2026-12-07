@@ -5,6 +5,7 @@ pub use metadata::validate_shard;
 
 pub struct ShardName<'a> {
     pub prefix: &'a str,
+    spelling: &'a str,
     pub part: usize,
     pub total: usize,
 }
@@ -43,6 +44,7 @@ impl<'a> ShardName<'a> {
         }
         Some(Self {
             prefix,
+            spelling: &filename[prefix.len() + 1 + part.len()..],
             part: part.parse().ok()?,
             total: total.parse().ok()?,
         })
@@ -70,5 +72,9 @@ impl<'a> ShardName<'a> {
 
     pub fn filename(&self, part: usize) -> String {
         format!("{}-{part:05}-of-{:05}.gguf", self.prefix, self.total)
+    }
+
+    pub fn installed_filename(&self, part: usize) -> String {
+        format!("{}-{part:05}{}", self.prefix, self.spelling)
     }
 }

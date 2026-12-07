@@ -135,7 +135,7 @@ fn read_metadata(
 pub fn validate_shard(path: &Path, name: &str) -> Result<()> {
     let expected = super::ShardName::parse(name);
     let mut part = None;
-    let mut total = 1;
+    let mut total = None;
     let gguf = read_metadata(path, |file, key, kind| {
         if matches!(key, "split.no" | "split.count") {
             ensure!(kind == 2, "invalid GGUF {key} type");
@@ -147,9 +147,16 @@ pub fn validate_shard(path: &Path, name: &str) -> Result<()> {
                 u16::from_le_bytes(value)
             };
             if key == "split.no" {
-                part = Some(usize::from(value));
+                ensure!(
+                    part.replace(usize::from(value)).is_none(),
+                    "duplicate GGUF {key}"
+                );
             } else {
-                total = usize::from(value);
+                ensure!(value > 0, "invalid GGUF split.count of zero");
+                ensure!(
+                    total.replace(usize::from(value)).is_none(),
+                    "duplicate GGUF {key}"
+                );
             }
         } else {
             skip(file, kind, 0)?;
@@ -162,8 +169,9 @@ pub fn validate_shard(path: &Path, name: &str) -> Result<()> {
     );
     if gguf {
         let expected = expected.map_or((1, 1), |s| (s.part, s.total));
+        let total = total.unwrap_or(1);
         ensure!(
-            (total <= 1 || part.is_some()) && expected == (part.unwrap_or(0) + 1, total.max(1)),
+            (total == 1 || part.is_some()) && expected == (part.unwrap_or(0) + 1, total),
             "GGUF shard metadata does not match installed filename: {}",
             path.display()
         );
@@ -210,6 +218,30 @@ mod tests {
         assert!(!name.is_empty());
         assert!(start.elapsed() < std::time::Duration::from_millis(250));
     }
+    #[test]
+    fn split_metadata_requires_unique_keys_and_nonzero_count() {
+        for (fields, valid) in [
+            (vec![], true),
+            (vec![("split.count", 0u16)], false),
+            (vec![("split.no", 1), ("split.no", 0)], false),
+            (vec![("split.count", 2), ("split.count", 1)], false),
+        ] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            let mut data = b"GGUF".to_vec();
+            data.extend(3u32.to_le_bytes());
+            data.extend(0u64.to_le_bytes());
+            data.extend((fields.len() as u64).to_le_bytes());
+            for (key, value) in fields {
+                data.extend((key.len() as u64).to_le_bytes());
+                data.extend(key.as_bytes());
+                data.extend(2u32.to_le_bytes());
+                data.extend(value.to_le_bytes());
+            }
+            file.write_all(&data).unwrap();
+            assert_eq!(validate_shard(file.path(), "model.gguf").is_ok(), valid);
+        }
+    }
+
     #[test]
     fn reads_identity_without_tensor_data_and_rejects_truncation() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
