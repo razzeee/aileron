@@ -34,7 +34,7 @@ fn handle_request(req: Request) -> Result<()> {
         "detect" => handle_detect(&req),
         "segment" => handle_segment(&req),
         "depth" => handle_depth(&req),
-        _ => send_unsupported(&req, false),
+        _ => send_unsupported(&req),
     }
 }
 
@@ -127,19 +127,96 @@ fn handle_generate(req: &Request) -> Result<()> {
     Ok(())
 }
 
-fn handle_generate_structured(req: &Request) -> Result<()> {
-    if req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
-        && req.tool_results.as_ref().is_none_or(Vec::is_empty)
+fn strip_any_prefix<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    prefixes.iter().find_map(|prefix| {
+        lower
+            .starts_with(prefix)
+            .then(|| text[prefix.len()..].trim_start())
+    })
+}
+
+fn counter_operand(text: &str) -> Option<&str> {
+    let first = text.chars().next()?;
+    if matches!(first, '\'' | '"') {
+        let inner = text.strip_prefix(first)?.strip_suffix(first)?;
+        return (!inner.is_empty() && !inner.contains(first)).then_some(inner);
+    }
+    (!text.contains(char::is_whitespace)).then_some(text)
+}
+
+fn counter_arguments(prompt: &str) -> Option<serde_json::Value> {
+    let request = prompt.strip_prefix("User request: ").or_else(|| {
+        prompt
+            .strip_prefix("Available app tool:")?
+            .split_once("\n\nUser request: ")
+            .map(|(_, question)| question)
+    });
+    let question = if let Some(request) = request {
+        request
+            .rsplit_once("\n\nReturn action=call_tool")
+            .map_or(request, |(question, _)| question)
+    } else {
+        prompt
+    };
+    let question = question.trim().trim_end_matches(['?', '.']).trim_end();
+    let rest = strip_any_prefix(
+        question,
+        &["how many times does ", "count occurrences of ", "count "],
+    )?;
+    let rest = strip_any_prefix(
+        rest,
+        &["the character ", "the letter ", "character ", "letter "],
+    )
+    .unwrap_or(rest);
+    let (character, rest) = rest.split_once(char::is_whitespace)?;
+    let mut chars = counter_operand(character)?.chars();
+    let character = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rest = strip_any_prefix(rest, &["occur ", "appear "]).unwrap_or(rest);
+    let word = counter_operand(strip_any_prefix(rest, &["in ", "within "])?)?;
+    Some(json!({"character": character, "word": word}))
+}
+
+fn stub_tool_request(req: &Request) -> Option<serde_json::Value> {
+    let tools = req.tools.as_deref()?;
+    if tools.is_empty()
+        || req
+            .tool_results
+            .as_ref()
+            .is_some_and(|results| !results.is_empty())
     {
-        return send(json!({
-            "id": req.id,
-            "tool_calls": [{
-                "id": "stub-tool-call-1",
-                "name": select_tool_name(req.tools.as_deref(), req.prompt.as_deref()),
-                "arguments_json": "{}",
-            }],
-            "done": true,
-        }));
+        return None;
+    }
+    let name = select_tool_name(Some(tools), req.prompt.as_deref());
+    let arguments = if name == "count_character_occurrences" {
+        let Some(arguments) = req.prompt.as_deref().and_then(counter_arguments) else {
+            return Some(json!({
+                "id": req.id, "done": true, "error": "invalid_input",
+                "reason": "Specify one character and its target, for example: Count the character a in banana."
+            }));
+        };
+        arguments
+    } else {
+        json!({})
+    };
+    Some(json!({
+        "id": req.id,
+        "tool_calls": [{
+            "id": "stub-tool-call-1",
+            "name": name,
+            "arguments_json": arguments.to_string(),
+        }],
+        "done": true,
+    }))
+}
+
+fn handle_generate_structured(req: &Request) -> Result<()> {
+    if let Some(call) = stub_tool_request(req) {
+        return send(call);
     }
 
     let schema = req
@@ -156,18 +233,8 @@ fn handle_generate_structured(req: &Request) -> Result<()> {
 }
 
 fn handle_generate_structured_stream(req: &Request) -> Result<()> {
-    if req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
-        && req.tool_results.as_ref().is_none_or(Vec::is_empty)
-    {
-        return send(json!({
-            "id": req.id,
-            "tool_calls": [{
-                "id": "stub-tool-call-1",
-                "name": select_tool_name(req.tools.as_deref(), req.prompt.as_deref()),
-                "arguments_json": "{}",
-            }],
-            "done": true,
-        }));
+    if let Some(call) = stub_tool_request(req) {
+        return send(call);
     }
 
     let schema = req
@@ -273,6 +340,63 @@ fn handle_depth(req: &Request) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counter_call_supplies_both_demo_arguments() {
+        let request: Request = serde_json::from_value(json!({
+            "id":"req", "type":"generate_structured_stream", "tools":[{"name":"count_character_occurrences"}],
+            "prompt":"User request: How many times does the letter s occur in Mississippi?\n\nReturn action=call_tool"
+        })).unwrap();
+        let call = stub_tool_request(&request).unwrap();
+        let arguments: serde_json::Value =
+            serde_json::from_str(call["tool_calls"][0]["arguments_json"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(arguments, json!({"word":"Mississippi","character":"s"}));
+    }
+
+    #[test]
+    fn counter_accepts_the_short_form_and_rejects_ambiguous_requests() {
+        let response = |question: &str| {
+            let request = serde_json::from_value(json!({
+                "id": "counter", "type": "generate_structured_stream",
+                "tools": [{"name": "count_character_occurrences"}],
+                "prompt": format!("Available app tool: count_character_occurrences\n\nUser request: {question}\n\nReturn action=call_tool")
+            })).unwrap();
+            stub_tool_request(&request).unwrap()
+        };
+        for (question, character, word) in [
+            ("Count the character a in banana", "a", "banana"),
+            ("Count the letter 'É' within CAFÉ.", "É", "CAFÉ"),
+            (
+                "How many times does R appear in Raspberry?",
+                "R",
+                "Raspberry",
+            ),
+        ] {
+            let call = response(question);
+            let args: serde_json::Value =
+                serde_json::from_str(call["tool_calls"][0]["arguments_json"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(
+                args,
+                json!({"character":character, "word":word}),
+                "{question}"
+            );
+        }
+        for question in [
+            "Count the letters in banana",
+            "Count the character a or b in banana",
+            "Count the character a in banana or mango",
+            "Count the letter a in",
+            "Count the character a in banana\nor mango",
+        ] {
+            let rejected = response(question);
+            assert_eq!(rejected["error"], "invalid_input", "{question}");
+            assert_eq!(rejected["id"], "counter");
+            assert_eq!(rejected["done"], true);
+            assert!(rejected.get("tool_calls").is_none());
+        }
+    }
 
     #[test]
     fn synthesis_responses_preserve_id_emit_multiple_chunks_and_terminate() {

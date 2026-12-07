@@ -34,7 +34,7 @@ fn handle_request(
 ) -> Result<()> {
     match req.request_type.as_str() {
         "transcribe" => handle_transcribe(state, n_threads, &req),
-        _ => send_unsupported(&req, false),
+        _ => send_unsupported(&req),
     }
 }
 

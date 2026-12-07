@@ -230,7 +230,7 @@ fn format_tool_confirmation_body(
     arguments_json: &str,
 ) -> String {
     format!(
-        "The Aileron portal does not run tools. It returned this request to the demo app, and the app is asking before it validates and executes anything.\n\n{}\n\nTool: {tool_name}\n\nArguments:\n{}",
+        "The model requested this tool. The demo app checked the arguments and will run the tool only if you approve.\n\n{}\n\nTool: {tool_name}\n\nArguments:\n{}",
         tool_safety_context(case),
         truncate_confirmation_text(arguments_json, 4_000)
     )

@@ -234,16 +234,12 @@ pub fn serve_requests(
     Ok(())
 }
 
-pub fn send_unsupported(req: &Request, done: bool) -> Result<()> {
-    let mut response = json!({
+pub fn send_unsupported(req: &Request) -> Result<()> {
+    send(json!({
         "id": req.id,
         "error": "unsupported_type",
         "reason": req.request_type,
-    });
-    if done {
-        response["done"] = Value::Bool(true);
-    }
-    send(response)
+    }))
 }
 
 /// Deterministic framed s16le PCM used by the contract stub.
@@ -265,6 +261,9 @@ pub fn stub_synthesis_chunks(text: &str) -> Vec<Vec<u8>> {
 }
 
 pub fn stub_value_for_schema(schema: &Value) -> Value {
+    if let Some(first) = schema["enum"].as_array().and_then(|values| values.first()) {
+        return first.clone();
+    }
     match schema_type(schema) {
         Some("object") => {
             let props = schema
@@ -293,14 +292,25 @@ pub fn stub_value_for_schema(schema: &Value) -> Value {
         Some("array") => json!([stub_value_for_schema(
             schema.get("items").unwrap_or(&Value::Null)
         )]),
-        Some("string") => schema
-            .get("enum")
-            .and_then(Value::as_array)
-            .and_then(|items| items.first())
-            .cloned()
-            .unwrap_or_else(|| json!("stub")),
-        Some("integer") => json!(schema.get("minimum").and_then(Value::as_i64).unwrap_or(0)),
-        Some("number") => json!(schema.get("minimum").and_then(Value::as_f64).unwrap_or(0.0)),
+        Some("integer" | "number") => {
+            for key in ["minimum", "maximum"] {
+                if let Some(bound) = schema[key].as_number() {
+                    if schema_type(schema) == Some("number") || bound.as_i128().is_some() {
+                        return Value::Number(bound.clone());
+                    }
+                    let value = bound.as_f64().unwrap();
+                    let whole = if key == "minimum" {
+                        value.ceil()
+                    } else {
+                        value.floor()
+                    };
+                    if let Some(number) = serde_json::Number::from_i128(whole as i128) {
+                        return Value::Number(number);
+                    }
+                }
+            }
+            json!(0)
+        }
         Some("boolean") => json!(true),
         Some("null") => Value::Null,
         _ => json!("stub"),
@@ -448,6 +458,24 @@ mod tests {
                 .iter()
                 .all(|chunk| !chunk.is_empty() && chunk.len() % 2 == 0)
         );
+    }
+
+    #[test]
+    fn stub_preserves_numeric_bounds() {
+        for (schema, expected) in [
+            (
+                json!({"type":"number","minimum":9007199254740993_u64}),
+                json!(9007199254740993_u64),
+            ),
+            (
+                json!({"type":"integer","minimum":9223372036854775808_u64}),
+                json!(9223372036854775808_u64),
+            ),
+            (json!({"type":"integer","maximum":-1.1}), json!(-2)),
+            (json!({"type":"boolean","enum":[false]}), json!(false)),
+        ] {
+            assert_eq!(stub_value_for_schema(&schema), expected);
+        }
     }
 
     #[test]
