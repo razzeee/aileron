@@ -87,6 +87,10 @@ jobs:
           python3 -m pip install --user numpy==2.3.1 pycountry==26.2.16
           PYTHONPATH=target/python:runtimes/tts-vits python3 -m unittest discover -s runtimes/tts-vits/tests
 
+      - name: Sherpa transcription unit tests
+        run: |
+          PYTHONPATH=target/python:runtimes:runtimes/asr-sherpa python3 -m unittest discover -s runtimes/asr-sherpa/tests
+
       - name: Phonon runtime unit tests
         run: cargo test --locked -p aileron-runtime --features phonon --bin aileron-runtime-tts-phonon
 

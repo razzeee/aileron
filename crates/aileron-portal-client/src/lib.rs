@@ -148,6 +148,23 @@ pub enum TextEvent {
     Token { text: String, done: bool },
 }
 
+pub struct TranscriptSegment {
+    pub text: String,
+    /// Milliseconds from the start of the submitted recording.
+    pub timing_ms: Option<std::ops::Range<i64>>,
+    /// Whether the runtime detected a change of speaker after this segment.
+    pub speaker_turn_next: Option<bool>,
+    /// Predicted speaker activity within this segment, scoped to this recording.
+    pub speaker_spans: Option<Vec<SpeakerSpan>>,
+    pub done: bool,
+}
+
+pub struct SpeakerSpan {
+    pub speaker_id: i64,
+    pub start_ms: i64,
+    pub end_ms: i64,
+}
+
 #[derive(Default)]
 pub struct GuidedInput<'a> {
     pub prompt: &'a str,
@@ -271,13 +288,91 @@ impl Session {
         options: Options,
         receive: impl FnMut(TextEvent) -> Result<()>,
     ) -> Result<Options> {
+        let request = self.transcription_request(audio, options).await?;
+        self.text(request, "TranscriptionReceived", receive).await
+    }
+
+    async fn transcription_request(&self, audio: &File, options: Options) -> Result<Request> {
         let audio = Fd::from(audio).try_to_owned()?;
-        let request = self
-            .request("StreamTranscribe", options, |o| {
-                (self.handle.path.clone(), audio, o)
+        self.request("StreamTranscribe", options, |o| {
+            (self.handle.path.clone(), audio, o)
+        })
+        .await
+    }
+
+    /// Receive transcript segments, including offsets when the portal and runtime supply them.
+    pub async fn transcribe_segments(
+        &self,
+        audio: &File,
+        options: Options,
+        mut receive: impl FnMut(TranscriptSegment) -> Result<()>,
+    ) -> Result<Options> {
+        if self.client.version(self.portal).await? < 3 {
+            return self
+                .transcribe(audio, options, |event| {
+                    if let TextEvent::Token { text, done } = event {
+                        receive(TranscriptSegment {
+                            text,
+                            timing_ms: None,
+                            speaker_turn_next: None,
+                            speaker_spans: None,
+                            done,
+                        })?;
+                    }
+                    Ok(())
+                })
+                .await;
+        }
+        let request = self.transcription_request(audio, options).await?;
+        let (_, values) = request
+            .stream(None, |member, msg, request| {
+                if member != "TranscriptSegmentReceived" {
+                    return Ok(None);
+                }
+                let (id, session, _, text, done, mut details): (
+                    OwnedObjectPath,
+                    OwnedObjectPath,
+                    u32,
+                    String,
+                    bool,
+                    Options,
+                ) = msg.body().deserialize()?;
+                if id != *request || session != self.handle.path {
+                    return Ok(None);
+                }
+                let timing_ms = match (details.remove("start_ms"), details.remove("end_ms")) {
+                    (None, None) => None,
+                    (Some(start), Some(end)) => Some(i64::try_from(start)?..i64::try_from(end)?),
+                    _ => anyhow::bail!("incomplete transcript timing"),
+                };
+                receive(TranscriptSegment {
+                    text,
+                    timing_ms,
+                    speaker_spans: details
+                        .remove("speaker_spans")
+                        .map(|value| {
+                            Vec::<(i64, i64, i64)>::try_from(value).map(|spans| {
+                                spans
+                                    .into_iter()
+                                    .map(|(speaker_id, start_ms, end_ms)| SpeakerSpan {
+                                        speaker_id,
+                                        start_ms,
+                                        end_ms,
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .transpose()?,
+                    speaker_turn_next: details
+                        .remove("speaker_turn_next")
+                        .map(bool::try_from)
+                        .transpose()?,
+                    done,
+                })?;
+                Ok(done.then_some(()))
             })
             .await?;
-        self.text(request, "TranscriptionReceived", receive).await
+        Ok(values)
     }
 
     async fn text(

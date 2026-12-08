@@ -557,9 +557,14 @@ impl VarlinkInterface for InferenceHandler {
                 TranscriptionInput::Single(audio_path),
                 options,
                 call.wants_more(),
-                |_, token, event| {
+                |_, segment, event| {
                     call.set_continues(event != ClipEvent::BatchComplete);
-                    call.reply(token)
+                    call.reply(
+                        segment.text,
+                        segment.timing,
+                        segment.speaker_turn_next,
+                        segment.speaker_spans,
+                    )
                 },
             )
             .await;
@@ -586,9 +591,16 @@ impl VarlinkInterface for InferenceHandler {
             TranscriptionInput::Clips(media_paths),
             options,
             true,
-            |index, token, event| {
+            |index, segment, event| {
                 call.set_continues(event != ClipEvent::BatchComplete);
-                call.reply(index as i64, token, event != ClipEvent::Fragment)
+                call.reply(
+                    index as i64,
+                    segment.text,
+                    event != ClipEvent::Fragment,
+                    segment.timing,
+                    segment.speaker_turn_next,
+                    segment.speaker_spans,
+                )
             },
         ));
         call.set_continues(false);
@@ -1107,7 +1119,7 @@ async fn stream_transcription(
     input: TranscriptionInput,
     options: SpeechOptions,
     wants_more: bool,
-    mut emit: impl FnMut(usize, String, ClipEvent) -> varlink::Result<()>,
+    mut emit: impl FnMut(usize, crate::container::TranscriptSegment, ClipEvent) -> varlink::Result<()>,
 ) -> Result<(), SpeechError> {
     let execution_mode =
         parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
@@ -1185,10 +1197,10 @@ async fn stream_transcription(
                     ClipEvent::ClipComplete
                 };
                 if silent && !(index == 0 && validate_silent_hint) {
-                    emit(index, String::new(), completion).map_err(SpeechError::Reply)?;
+                    emit(index, Default::default(), completion).map_err(SpeechError::Reply)?;
                     continue;
                 }
-                let mut pending_token: Option<String> = None;
+                let mut pending_segment = None;
                 let mut reply_error: Option<varlink::Error> = None;
                 let mut cancelled = false;
 
@@ -1197,7 +1209,7 @@ async fn stream_transcription(
                     Some(&options.source_language_hint),
                     task,
                     execution_mode.as_str(),
-                    |token| {
+                    |segment| {
                         if cancelled || resolved.cancellation.is_cancelled() {
                             cancelled = true;
                             return;
@@ -1207,7 +1219,7 @@ async fn stream_transcription(
                         }
 
                         if !wants_more {
-                            pending_token = Some(token);
+                            pending_segment = Some(segment);
                             return;
                         }
 
@@ -1215,7 +1227,7 @@ async fn stream_transcription(
                             return;
                         }
 
-                        if let Some(previous) = pending_token.replace(token)
+                        if let Some(previous) = pending_segment.replace(segment)
                             && let Err(e) = emit(index, previous, ClipEvent::Fragment)
                         {
                             reply_error = Some(e);
@@ -1240,7 +1252,7 @@ async fn stream_transcription(
                     });
                 }
 
-                emit(index, pending_token.unwrap_or_default(), completion)
+                emit(index, pending_segment.unwrap_or_default(), completion)
                     .map_err(SpeechError::Reply)?;
             }
             Ok(())

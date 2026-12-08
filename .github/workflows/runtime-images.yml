@@ -15,6 +15,7 @@ on:
       - "runtimes/vision-foundation/**"
       - "runtimes/tts-vits/**"
       - "runtimes/tts-phonon/**"
+      - "runtimes/asr-sherpa/**"
       - "runtimes/stub/**"
       - "crates/aileron-runtime/**"
       - "crates/aileron-runtime-wire/**"
@@ -250,3 +251,9 @@ jobs:
     with:
       runtime: tts-phonon
       engine: Phonon
+
+  asr-sherpa:
+    uses: ./.github/workflows/publish-tts.yml
+    with:
+      runtime: asr-sherpa
+      engine: Whisper and Sherpa

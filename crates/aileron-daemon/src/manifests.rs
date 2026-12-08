@@ -2472,7 +2472,7 @@ mod tests {
             }
             if !matches!(
                 manifest.runtime_id.as_str(),
-                "vision-foundation" | SYSTEMONE_RUNTIME_ID
+                "vision-foundation" | "asr-sherpa" | SYSTEMONE_RUNTIME_ID
             ) {
                 assert!(!manifest.llmfit_model_id.is_empty());
                 assert!(
