@@ -1,11 +1,11 @@
-use aileron_varlink::{SUPPORTED_USE_CASES as USE_CASES, aileron_Models::InstallStatus};
+use aileron_varlink::SUPPORTED_USE_CASES as USE_CASES;
 use gtk4::prelude::*;
 use gtk4::{Box, Button, Image, Label, ListBox, Orientation};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::install_is_terminal_status;
+use super::active_installs::ActiveInstalls;
 
 #[derive(Default)]
 pub struct OverviewPage {
@@ -333,13 +333,8 @@ fn load_summary() -> OverviewSummary {
             }
             match client.list_installs().call() {
                 Ok(reply) => {
-                    summary.active_downloads = Some(
-                        reply
-                            .installs
-                            .iter()
-                            .filter(|install| !install_is_terminal(install))
-                            .count(),
-                    );
+                    summary.active_downloads =
+                        Some(ActiveInstalls::new(reply.installs).records().len());
                 }
                 Err(e) => summary.errors.push(format!("Downloads unavailable: {e}")),
             }
@@ -385,10 +380,6 @@ fn load_summary() -> OverviewSummary {
     }
 
     summary
-}
-
-fn install_is_terminal(install: &InstallStatus) -> bool {
-    install_is_terminal_status(&install.status)
 }
 
 fn ready_task_count(profiles: &[aileron_varlink::aileron_Models::ProfileInfo]) -> usize {

@@ -799,14 +799,13 @@ fn show_catalog_profile_details(
         let profile_id = details.profile_id.clone();
         glib::spawn_future_local(async move {
             loop {
-                let status = gio::spawn_blocking(super::downloads_page::load_active_installs).await;
+                let status =
+                    gio::spawn_blocking(super::active_installs::load_active_installs).await;
                 let Some(button) = button.upgrade().filter(|button| button.root().is_some()) else {
                     return;
                 };
                 match status {
-                    Ok(Ok(rows)) if rows.iter().any(|row| row.profile_id == profile_id) => {
-                        button.set_label("Installing…")
-                    }
+                    Ok(Ok(rows)) if rows.contains(&profile_id) => button.set_label("Installing…"),
                     Ok(Ok(_)) => {
                         button.set_label("Install Profile");
                         button.set_sensitive(true);
