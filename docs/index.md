@@ -45,7 +45,7 @@ The user can change the model for summaries without reconfiguring the app.
     <img class="feature-photo" src="images/walkman-open.webp" alt="A circuit board lifted out of a cassette player" width="1400" height="1050">
     <p class="feature-credit">Walkman teardown by <a href="https://commons.wikimedia.org/wiki/File:Original_1979_Sony_TPS-L2_Walkman_Teardown_(18639086286).jpg">Dave Jones</a>, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>. Cropped.</p>
     <h3><a href="field-notes.md">The laptop on the folding table</a></h3>
-    <p>Where does the washer go? At a repair café, Luz uses a Linux laptop to make the owner a diagram with instructions in German and English.</p>
+    <p>Where does the washer go? At a repair café, Lena uses a Linux laptop to make the owner a diagram with instructions in German and English.</p>
     <nav class="study-links" aria-label="Scenes from the repair café">
       <a href="field-notes.md#dictation"><img src="images/aileron/audio-study.svg" alt="">Dictate the note</a>
       <a href="field-notes.md#bench"><img src="images/aileron/image-study.svg" alt="">Mark the photo</a>

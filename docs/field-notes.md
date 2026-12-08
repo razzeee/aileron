@@ -7,11 +7,11 @@
 </div>
 <p class="credit">Inside a 1979 Sony Walkman TPS-L2. <a href="https://commons.wikimedia.org/wiki/File:Original_1979_Sony_TPS-L2_Walkman_Teardown_(18639086286).jpg">Photo by Dave Jones</a>, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>. Resized and cropped to fit.</p>
 
-<p class="deck">At Saturday's repair café, a visitor brings Luz a cassette player that won't play at a steady speed. Inside, the belt runs over a wobbly wheel called a pulley. A thin metal washer has slipped out from underneath it. The visitor asks, "Can I take a picture so I remember where it goes?"</p>
+<p class="deck">At Saturday's repair café, a visitor brings Lena a cassette player that won't play at a steady speed. Inside, the belt runs over a wobbly wheel called a pulley. A thin metal washer has slipped out from underneath it. The visitor asks, "Can I take a picture so I remember where it goes?"</p>
 
-They decide to print a diagram with one sentence about the washer. The notes app and photo editor can share models on the café's Linux laptop, but each needs permission for its task. Luz lets the notes app transcribe her voice and the editor select a part in the picture. The recording and photo stay on the laptop.
+They decide to print a diagram with one sentence about the washer. The notes app and photo editor can share models on the café's Linux laptop, but each needs permission for its task. Lena lets the notes app transcribe her voice and the editor select a part in the picture. The recording and photo stay on the laptop.
 
-<p class="note">The café apps in this example are imaginary. Aileron is a prototype. To try it, enable the experimental interfaces in the patched desktop portal and install a suitable profile for each task.</p>
+<p class="note">The café and its apps are fictional. To try Aileron on Fedora, see the <a href="testing-preview.md">demo setup guide</a>. The prototype needs a patched desktop portal. On the laptop, you choose which installed model profile handles each task.</p>
 <figure>
   <img src="images/repair-lab.webp" width="1100" height="734" alt="A repairer holds a phone open with one hand and works a screwdriver with the other. A laptop sits beside the work mat.">
   <figcaption>A phone repair at Hamburg's Repair Lab in 2019.
@@ -21,13 +21,13 @@ They decide to print a diagram with one sentence about the washer. The notes app
 
 ## Write down the instruction {#dictation}
 
-Luz holds up the pulley while the visitor presses the microphone button on the laptop. She dictates the instruction in German. The visitor asks for it in English, and they check the translation together.
+Lena holds up the pulley while the visitor presses the microphone button on the laptop. She dictates the instruction in German. The visitor asks for it in English, and they check the translation together.
 
 They keep the text and discard the microphone audio. The laptop can still read the instruction aloud later using a synthetic voice.
 
 ## Show where the washer goes {#bench}
 
-The visitor puts the washer back. Luz lowers the pulley onto it, and the visitor takes a photo. The washer is now out of sight. Luz selects the pulley in the photo editor and draws the washer underneath.
+The visitor puts the washer back. Lena lowers the pulley onto it, and the visitor takes a photo. When Lena clicks the pulley, the editor asks the model to outline it. The washer is hidden now, so Lena draws it in herself.
 
 <figure>
   <div class="pulley-photo">
@@ -43,15 +43,11 @@ The visitor puts the washer back. Luz lowers the pulley onto it, and the visitor
   <figcaption>The selection follows the pulley, not the toothed gear beneath it. <a href="https://commons.wikimedia.org/wiki/File:Original_1979_Sony_TPS-L2_Walkman_Teardown_(18660679842).jpg">Photo by Dave Jones</a>, <a href="https://creativecommons.org/licenses/by/2.0/">CC BY 2.0</a>. Resized and annotated.</figcaption>
 </figure>
 
-Under her drawing, Luz prints the instruction in both languages:
+Under her drawing, Lena prints the instruction in both languages:
 
 > <span lang="de">Setz die Unterlegscheibe wieder unter die Riemenscheibe.</span>
 >
 > Put the washer back under the pulley.
-
-## Find the fix without knowing the part's name {#loan}
-
-Luz saves a copy in the café's repairs folder. Months later, a volunteer working on another player searches for "belt wheel shakes". The file manager compares the meaning of the search with the saved notes. It finds "wobbly pulley", and the volunteer opens Luz's diagram.
 
 ## Read a label in a photo {#read-region}
 
@@ -64,6 +60,10 @@ There is a paper label to the left of the drive belt. The visitor wants to copy 
 
 The visitor draws a box around the label with a desktop shortcut. The desktop gives the accessibility app access to that patch of screen. The app asks Aileron to recognize the text and read it aloud. The visitor checks the last character against the photo: it's an L. The same shortcut works on a scanned service manual. Permission to recognize text doesn't give the app permission to capture the screen.
 
+## Find the fix without knowing the part's name {#loan}
+
+Lena saves a copy in the café's repairs folder under "wobbly pulley". Months later, a volunteer working on another player searches for "belt wheel shakes". The file manager compares the meaning of the search with the saved notes, and the volunteer finds Lena's diagram.
+
 ## What else could the café make?
 
 <details><summary>A parts diagram you can read by touch</summary>
@@ -71,7 +71,7 @@ The visitor draws a box around the label with a desktop shortcut. The desktop gi
 <details><summary>Play a workbench photo with the laptop keyboard</summary>
 <p>For a children's workshop, a volunteer opens a photo of the workbench on the café laptop. She clicks the washer, and the app selects its outline. She assigns it a bell sound and the <kbd>W</kbd> key. She gives the pulley a drum sound and the <kbd>P</kbd> key. A child presses W, W, P: the washer lights up for each ring, then the pulley lights up on the drumbeat.</p></details>
 <details><summary>Let another café reuse the note layout</summary>
-<p>Luz shares a blank template with a nearby café. Under the space for a picture, it asks, "What should the owner remember when putting this back together?" A volunteer dictates an answer. The café's own model drafts one sentence for the volunteer to check before printing. The template contains no visitor photos or recordings.</p></details>
+<p>Lena shares a blank template with a nearby café. Under the space for a picture, it asks, "What should the owner remember when putting this back together?" A volunteer dictates an answer. The café's own model drafts one sentence for the volunteer to check before printing. The template contains no visitor photos or recordings.</p></details>
 
 ## API field guide {#index}
 
@@ -79,12 +79,12 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 
 <details open><summary>Editing and indexing repair notes with Language</summary>
 <dl>
-<dt><code>language.summarize</code></dt><dd>Turn Luz's bench notes into a short account of the fix for the owner to take home.</dd>
+<dt><code>language.summarize</code></dt><dd>Turn Lena's bench notes into a short account of the fix for the owner to take home.</dd>
 <dt><code>language.translate</code></dt><dd>Translate the approved note into Polish. Keep the original beside it.</dd>
 <dt><code>language.rephrase</code></dt><dd>Rewrite each instruction as a single sentence for a large-print edition.</dd>
 <dt><code>language.classify</code> / StreamClassify</dt><dd>On Language1 version 2 or later, give the classifier a choice of labels: symptom, parts list or fix. Let volunteers move a misplaced note.</dd>
 <dt><code>language.extract</code></dt><dd>Copy the part name and device model into separate fields. Flag missing details for review.</dd>
-<dt><code>language.analyze</code></dt><dd>Compare two conflicting repair notes. List the disputed steps and questions for Luz.</dd>
+<dt><code>language.analyze</code></dt><dd>Compare two conflicting repair notes. List the disputed steps and questions for Lena.</dd>
 <dt><code>language.embed</code></dt><dd>Find a repair by its symptom. Store the embedding pipeline ID with the indexed note and rebuild the index if the model changes to an incompatible pipeline.</dd>
 </dl>
 
@@ -93,7 +93,7 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 </details>
 <details><summary>Recording and reading aloud with SpokenLanguage</summary>
 <dl>
-<dt><code>speech.transcribe</code> / StreamTranscribe</dt><dd>Write down Luz's German instruction in German using audio from the laptop microphone.</dd>
+<dt><code>speech.transcribe</code> / StreamTranscribe</dt><dd>Write down Lena's German instruction in German using audio from the laptop microphone.</dd>
 <dt><code>speech.translate</code> / StreamTranscribe</dt><dd>Translate the same German recording into English text for the visitor.</dd>
 <dt>StreamTranscribeClips</dt><dd>On SpokenLanguage1 version 2 or later, send up to eight separate recordings in one request. Use the clip index to attach each result to the right repair note.</dd>
 <dt><code>speech.synthesize</code> / StreamSynthesize</dt><dd>Read the approved instruction aloud. The app can play or save each chunk of audio as it arrives.</dd>
