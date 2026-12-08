@@ -1,0 +1,13 @@
+{
+  "runtime_id": "asr-sherpa",
+  "capabilities": ["transcribe"],
+  "variants": ["cpu"],
+  "artifact_layout": {
+    "model": "/model/model.bin",
+    "segmentation": "/model/segmentation.onnx",
+    "embedding": "/model/embedding.onnx",
+    "config": "/model/config.json",
+    "tokenizer": "/model/tokenizer.json",
+    "vocabulary": "/model/vocabulary.txt"
+  }
+}

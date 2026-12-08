@@ -238,6 +238,19 @@ Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken l
 
 Your app controls when to send microphone audio. For an interim transcript, keep recording locally and send aligned PCM chunks large enough for transcription through `StreamTranscribe`. When recording stops, call `StreamTranscribe` once more with the whole recording.
 
+On SpokenLanguage1 version 3 or later, subscribe to `TranscriptSegmentReceived(request, session, clip_index, text, clip_done, details)` instead of the text-only signal to get segment timing. No request option is needed. When available, `details` contains both `start_ms` and `end_ms` as signed 64-bit milliseconds from the start of the submitted audio. Zero is a valid start; missing keys mean timing is unavailable. For batches, offsets restart for each clip. For a single recording, `clip_index` is zero.
+
+The segment details can also include `speaker_turn_next`. A value of `true` means the runtime detected a change of speaker **after** this segment. Use it to start a new paragraph before the next segment. `false` means no change was detected. A missing key means the runtime supplied no turn information. Turn markers do not identify returning speakers.
+
+For reader attribution, inspect `speaker_spans` in the same details dictionary.
+Each `(speaker_id, start_ms, end_ms)` tuple contains three signed 64-bit integers.
+Repeated IDs refer to the same predicted speaker within one clip. For example,
+if the IDs are 0, 1, and 0 across three passages, renaming speaker 0 labels
+both the first and last passages. Reset labels for each new clip or request.
+An empty array means the model assigned no speaker to this text. A missing
+field means no attribution was supplied. Overlapping spans mean that more
+than one speaker was active. Do not assign those words to a single reader.
+
 For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
 Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one stable, non-empty phrase per request and serialize requests on a speech session to preserve phrase order. For generated text, buffer token fragments until punctuation, a safe word boundary after a short timeout, a size limit, or the language stream's terminal event; never split a UTF-8 code point. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.

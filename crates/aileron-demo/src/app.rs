@@ -1433,6 +1433,45 @@ enum SpeechTranscriptMode {
     Append,
 }
 
+#[derive(Default)]
+struct SpeakerTranscript {
+    text: String,
+    speakers: Vec<i64>,
+}
+
+impl SpeakerTranscript {
+    fn append(&mut self, text: &str, spans: &[aileron_portal_client::SpeakerSpan]) {
+        if text.is_empty() {
+            return;
+        }
+        let mut speakers: Vec<_> = spans.iter().map(|span| span.speaker_id).collect();
+        speakers.sort_unstable();
+        speakers.dedup();
+        if self.speakers == speakers {
+            self.text.push_str(text);
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push_str("\n\n");
+        }
+        if !speakers.is_empty() {
+            self.text.push_str(if speakers.len() == 1 {
+                "Speaker "
+            } else {
+                "Speakers "
+            });
+            let labels: Vec<_> = speakers
+                .iter()
+                .map(|id| (i128::from(*id) + 1).to_string())
+                .collect();
+            self.text.push_str(&labels.join(", "));
+            self.text.push_str(": ");
+        }
+        self.text.push_str(text.trim_start());
+        self.speakers = speakers;
+    }
+}
+
 fn process_speech_recording(
     path: &Path,
     source_language_hint: &str,
@@ -1476,27 +1515,35 @@ fn process_speech_recording(
 
         let process_audio = |audio: &[u8], mode: SpeechTranscriptMode| -> anyhow::Result<()> {
             let audio_file = media_file_from_bytes(audio)?;
-            let mut transcript = String::new();
-            block_on(session.transcribe(
+            let mut transcript = SpeakerTranscript::default();
+            block_on(session.transcribe_segments(
                 &audio_file,
                 speech_options(source_language_hint),
-                |event| {
-                    if let TextEvent::Token { text, .. } = event {
-                        transcript.push_str(&text);
-                        if text_session.is_none() {
-                            mode.send(&tx, &text, &transcript)?;
-                        }
+                |segment| {
+                    if segment.text.is_empty() {
+                        return Ok(());
+                    }
+                    let spans = if matches!(mode, SpeechTranscriptMode::Replace)
+                        && target_language.is_none()
+                    {
+                        segment.speaker_spans.as_deref().unwrap_or_default()
+                    } else {
+                        &[]
+                    };
+                    transcript.append(&segment.text, spans);
+                    if text_session.is_none() {
+                        mode.send(&tx, &segment.text, &transcript.text)?;
                     }
                     Ok(())
                 },
             ))?;
             if let Some((language_session, target)) = &text_session
-                && !transcript.trim().is_empty()
+                && !transcript.text.trim().is_empty()
             {
                 tx.send(SpeechEvent::Phase(SpeechPhase::Translating))?;
                 let translation = stream_language_text(
                     language_session,
-                    &transcript,
+                    &transcript.text,
                     generation_options(4096, source_language_hint, target),
                     None,
                 )?;
@@ -1879,6 +1926,31 @@ fn media_file_from_bytes(bytes: &[u8]) -> anyhow::Result<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transcript_labels_returning_speakers_and_preserves_unattributed_text() {
+        let span = |speaker_id| aileron_portal_client::SpeakerSpan {
+            speaker_id,
+            start_ms: 0,
+            end_ms: 10,
+        };
+        let mut transcript = super::SpeakerTranscript::default();
+        transcript.append(" First", &[span(0)]);
+        transcript.append(" reader.", &[span(0)]);
+        transcript.append(" Another.", &[span(1)]);
+        transcript.append(" Back.", &[span(0)]);
+        transcript.append(" Together.", &[span(1), span(0), span(1)]);
+        transcript.append(" Unknown.", &[]);
+        transcript.append(" More.", &[]);
+        assert_eq!(
+            transcript.text,
+            "Speaker 1: First reader.\n\nSpeaker 2: Another.\n\nSpeaker 1: Back.\n\nSpeakers 1, 2: Together.\n\nUnknown. More."
+        );
+        let mut plain = super::SpeakerTranscript::default();
+        plain.append(" First", &[]);
+        plain.append(" reader.", &[]);
+        assert_eq!(plain.text, " First reader.");
+    }
+
     #[test]
     fn embedding_includes_dimensions_beyond_the_first_sixteen() {
         let mut vector = vec![0.0; 16];

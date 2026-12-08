@@ -846,26 +846,25 @@ impl Container {
         task: &str,
     ) -> Result<String> {
         let mut result = String::new();
-        self.stream_transcribe(audio, language_hint, task, "interactive", |token| {
-            result.push_str(&token)
+        self.stream_transcribe(audio, language_hint, task, "interactive", |segment| {
+            result.push_str(&segment.text)
         })?;
         Ok(result)
     }
 
-    /// Send a transcribe request and call `on_token` for each returned segment.
     pub fn stream_transcribe(
         &mut self,
         audio: Vec<u8>,
         language_hint: Option<&str>,
         task: &str,
         execution_mode: &str,
-        on_token: impl FnMut(String),
+        on_segment: impl FnMut(TranscriptSegment),
     ) -> Result<()> {
         let id = Uuid::new_v4().to_string();
         let req = transcribe_parameters(&id, language_hint, task, execution_mode);
         self.call(&req, Some(InputMedia::Audio(&audio)))?;
         self.last_used = std::time::Instant::now();
-        read_text_stream_response(&mut &*self, &id, on_token, Some(&self.process))
+        read_segment_stream_response(&mut &*self, &id, on_segment, Some(&self.process))
     }
 
     pub fn stream_synthesize(
@@ -1147,13 +1146,35 @@ fn read_text_stream_response(
     mut on_token: impl FnMut(String),
     process: Option<&Arc<RuntimeProcessHandle>>,
 ) -> Result<()> {
+    read_segment_stream_response(reader, id, |segment| on_token(segment.text), process)
+}
+
+#[derive(Default)]
+pub struct TranscriptSegment {
+    pub text: String,
+    pub timing: Option<aileron_varlink::inference::SegmentTiming>,
+    pub speaker_turn_next: Option<bool>,
+    pub speaker_spans: Option<Vec<aileron_varlink::inference::SpeakerSpan>>,
+}
+
+fn read_segment_stream_response(
+    reader: &mut impl EventReader,
+    id: &str,
+    mut on_segment: impl FnMut(TranscriptSegment),
+    process: Option<&Arc<RuntimeProcessHandle>>,
+) -> Result<()> {
     loop {
         let resp = reader.matching_response(id)?;
         check_response_error(&resp, process)?;
         if let Some(token) = resp.token
             && !token.is_empty()
         {
-            on_token(token);
+            on_segment(TranscriptSegment {
+                text: token,
+                timing: resp.timing,
+                speaker_turn_next: resp.speaker_turn_next,
+                speaker_spans: resp.speaker_spans,
+            });
         }
         if resp.done.unwrap_or(false) {
             break;
@@ -3387,6 +3408,9 @@ enum SynthesisAudio {
 struct ContainerResponse {
     id: String,
     token: Option<String>,
+    timing: Option<aileron_varlink::inference::SegmentTiming>,
+    speaker_turn_next: Option<bool>,
+    speaker_spans: Option<Vec<aileron_varlink::inference::SpeakerSpan>>,
     result: Option<String>,
     snapshot: Option<String>,
     tool_calls: Option<Vec<ToolCall>>,
@@ -5247,6 +5271,9 @@ while True:
         let resp = ContainerResponse {
             id: "request-1".to_string(),
             token: None,
+            timing: None,
+            speaker_turn_next: None,
+            speaker_spans: None,
             result: None,
             snapshot: None,
             tool_calls: None,
@@ -5275,6 +5302,9 @@ while True:
         let resp = ContainerResponse {
             id: "request-1".to_string(),
             token: None,
+            timing: None,
+            speaker_turn_next: None,
+            speaker_spans: None,
             result: Some(r#"{"name":"Ada"}"#.to_string()),
             snapshot: None,
             tool_calls: None,
@@ -5333,7 +5363,7 @@ while True:
         let input = concat!(
             r#"{"id":"other","token":"skip","done":true}"#,
             "\n",
-            r#"{"id":"request-1","token":"Hello "}"#,
+            r#"{"id":"request-1","token":"Hello ","timing":{"start_ms":0,"end_ms":310},"speaker_turn_next":true,"speaker_spans":[{"speaker_id":2,"start_ms":15,"end_ms":290}]}"#,
             "\n",
             r#"{"id":"request-1","token":"world","done":true}"#,
             "\n"
@@ -5341,10 +5371,38 @@ while True:
         let mut reader = BufReader::new(std::io::Cursor::new(input.as_bytes()));
         let mut tokens = Vec::new();
 
-        read_text_stream_response(&mut reader, "request-1", |token| tokens.push(token), None)
-            .expect("streamed tokens should be read");
+        read_segment_stream_response(
+            &mut reader,
+            "request-1",
+            |segment| {
+                tokens.push((
+                    segment.text,
+                    segment.timing.map(|t| (t.start_ms, t.end_ms)),
+                    segment.speaker_turn_next,
+                    segment.speaker_spans.map(|spans| {
+                        spans
+                            .into_iter()
+                            .map(|s| (s.speaker_id, s.start_ms, s.end_ms))
+                            .collect::<Vec<_>>()
+                    }),
+                ));
+            },
+            None,
+        )
+        .expect("streamed segments should be read");
 
-        assert_eq!(tokens, vec!["Hello ".to_string(), "world".to_string()]);
+        assert_eq!(
+            tokens,
+            vec![
+                (
+                    "Hello ".into(),
+                    Some((0, 310)),
+                    Some(true),
+                    Some(vec![(2, 15, 290)])
+                ),
+                ("world".into(), None, None, None)
+            ]
+        );
     }
 
     #[test]
@@ -5872,8 +5930,8 @@ while True:
 
         let mut streamed_transcript = String::new();
         container
-            .stream_transcribe(Vec::new(), None, "transcribe", "interactive", |token| {
-                streamed_transcript.push_str(&token)
+            .stream_transcribe(Vec::new(), None, "transcribe", "interactive", |segment| {
+                streamed_transcript.push_str(&segment.text)
             })
             .expect("stream transcribe through container wrapper");
         assert!(!streamed_transcript.is_empty());

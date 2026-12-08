@@ -21,8 +21,14 @@ def main():
 
     catalog = Path(__file__).resolve().parents[1] / "manifests/runtimes"
     updates = {}
-    for path in sorted(catalog.glob("*.json")):
-        runtime = json.loads(path.read_text())
+    paths = set(catalog.glob("*.json")) | {catalog / "asr-sherpa.json"}
+    for path in sorted(paths):
+        if path.exists():
+            runtime = json.loads(path.read_text())
+        else:
+            runtime = {"runtime_id": "asr-sherpa", "images": {
+                "cpu": "ghcr.io/razzeee/aileron-runtime-asr-sherpa:cpu"
+            }}
         for variant, ref in runtime["images"].items():
             tagged = ref.partition("@")[0]
             repo, tag = tagged.rsplit(":", 1)
@@ -35,8 +41,12 @@ def main():
             runtime["images"][variant] = f"{tagged}@{digest}"
         updates[path] = json.dumps(runtime, indent=2) + "\n"
 
+    model = catalog.parent / "models/whisper-small-en-sherpa.json"
+    if not model.exists():
+        updates[model] = (catalog.parent / "examples/models" / model.name).read_text()
+
     for path, contents in updates.items():
-        if path.read_text() != contents:
+        if not path.exists() or path.read_text() != contents:
             path.write_text(contents)
 
 
