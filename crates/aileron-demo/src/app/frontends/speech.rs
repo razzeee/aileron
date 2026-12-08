@@ -1,7 +1,8 @@
 use super::super::{SpeechEvent, friendly_error, process_speech_recording, temp_audio_path};
-use super::scrollable_page;
 use gtk4::prelude::*;
-use gtk4::{Align, Box, Button, Entry, Label, Orientation, Spinner, TextBuffer};
+use gtk4::{Align, Box, Button, Label, Orientation, Spinner, TextBuffer};
+use libadwaita::EntryRow;
+use libadwaita::prelude::PreferencesGroupExt;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -30,8 +31,8 @@ struct SpeechUi {
     translate_button: Button,
     live_transcribe_button: Button,
     live_translate_button: Button,
-    source_language_hint_entry: Entry,
-    target_language_entry: Entry,
+    source_language_hint_entry: EntryRow,
+    target_language_entry: EntryRow,
     status_spinner: Spinner,
     status_title: Label,
     status_detail: Label,
@@ -39,12 +40,25 @@ struct SpeechUi {
 }
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = super::workspace(
+    let workspace = super::workspace(
         "Turn Speech Into Text",
-        "Record a passage, then transcribe or translate it. For words as you speak, start a live transcript.",
+        "Choose when you want the text: after recording or as you speak.",
+    );
+    let columns = Box::new(Orientation::Horizontal, 24);
+    workspace.append(&columns);
+    let vbox = Box::new(Orientation::Vertical, 20);
+    vbox.set_width_request(286);
+    vbox.set_hexpand(false);
+    columns.append(&vbox);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &columns,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
     );
 
-    let button_row = Box::new(Orientation::Horizontal, 8);
     let record_button = Button::builder()
         .label("Record")
         .css_classes(vec!["suggested-action"])
@@ -57,55 +71,42 @@ pub(crate) fn build_page() -> gtk4::Widget {
     translate_button.set_sensitive(false);
     let live_transcribe_button = Button::with_label("Live Transcribe");
     let live_translate_button = Button::with_label("Live Translate");
-    button_row.append(&record_button);
-    button_row.append(&stop_button);
-    vbox.append(&button_row);
+    let recording_group = libadwaita::PreferencesGroup::builder()
+        .title("After Recording")
+        .description("Record, then stop and choose what to do with the audio.")
+        .build();
+    recording_group.add(&record_button);
     let live = Box::new(Orientation::Horizontal, 8);
+    live.set_homogeneous(true);
     live.append(&live_transcribe_button);
     live.append(&live_translate_button);
-    vbox.append(
-        &gtk4::Expander::builder()
-            .label("Live Transcription")
-            .child(&live)
-            .build(),
-    );
-
-    let language_fields = gtk4::Grid::builder()
-        .column_spacing(8)
-        .row_spacing(8)
+    let live_group = libadwaita::PreferencesGroup::builder()
+        .title("As You Speak")
+        .description("Either button starts the microphone immediately.")
         .build();
-    let source_label = Label::with_mnemonic("_Source language hint");
-    source_label.set_xalign(0.0);
-    let source_language_hint_entry = Entry::builder()
-        .placeholder_text("Optional, e.g. de or en")
-        .hexpand(true)
+    live_group.add(&live);
+    let languages = libadwaita::PreferencesGroup::builder()
+        .title("Languages")
         .build();
-    source_label.set_mnemonic_widget(Some(&source_language_hint_entry));
-    language_fields.attach(&source_label, 0, 0, 1, 1);
-    language_fields.attach(&source_language_hint_entry, 1, 0, 1, 1);
-
-    let target_label = Label::with_mnemonic("_Target language");
-    target_label.set_xalign(0.0);
-    let target_language_entry = Entry::builder()
+    let source_language_hint_entry = EntryRow::builder()
+        .title("_Source language hint (optional)")
+        .use_underline(true)
+        .tooltip_text("Language code, for example de or en.")
+        .build();
+    let target_language_entry = EntryRow::builder()
+        .title("_Translate into")
+        .use_underline(true)
         .text("English")
-        .placeholder_text("Language name, e.g. Spanish")
         .tooltip_text("Applies to Translate Audio and Live Translate. Leave blank for English.")
-        .hexpand(true)
         .build();
-    target_label.set_mnemonic_widget(Some(&target_language_entry));
-    language_fields.attach(&target_label, 0, 1, 1, 1);
-    language_fields.attach(&target_language_entry, 1, 1, 1, 1);
-    vbox.append(
-        &gtk4::Expander::builder()
-            .label("Languages")
-            .child(&language_fields)
-            .build(),
-    );
+    languages.add(&source_language_hint_entry);
+    languages.add(&target_language_entry);
+    vbox.append(&recording_group);
+    vbox.append(&live_group);
+    vbox.append(&languages);
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
-    status_row.set_margin_bottom(8);
-    status_row.set_margin_top(4);
     status_row.set_height_request(72);
 
     let status_spinner = Spinner::new();
@@ -126,24 +127,36 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     let status_detail = Label::builder()
         .label("Your microphone is off.")
+        .max_width_chars(36)
         .xalign(0.0)
         .wrap(true)
         .build();
     status_text.append(&status_title);
     status_text.append(&status_detail);
     status_row.append(&status_text);
-    vbox.append(&status_row);
-    let processing = Box::new(Orientation::Horizontal, 8);
-    processing.append(&transcribe_button);
-    processing.append(&translate_button);
-    vbox.append(&processing);
-    transcribe_button
-        .bind_property("sensitive", &processing, "visible")
+    status_text.set_hexpand(true);
+    stop_button.set_valign(Align::Center);
+    stop_button.set_margin_end(12);
+    stop_button
+        .bind_property("sensitive", &stop_button, "visible")
         .sync_create()
         .build();
+    status_row.append(&stop_button);
+    vbox.append(&status_row);
+    let processing = Box::new(Orientation::Horizontal, 8);
+    processing.set_margin_top(8);
+    processing.set_homogeneous(true);
+    processing.append(&transcribe_button);
+    processing.append(&translate_button);
+    recording_group.add(&processing);
 
     let transcript_buffer = TextBuffer::new(None);
-    vbox.append(&super::result_panel("Transcript", &transcript_buffer, 200));
+    let transcript = super::editor("Transcript", &transcript_buffer, false, 220);
+    transcript.set_hexpand(true);
+    let scroll = transcript.last_child().unwrap();
+    scroll.set_vexpand(true);
+    stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+    columns.append(&transcript);
 
     let recording = Rc::new(RefCell::new(None::<Recording>));
     let last_audio = Rc::new(RefCell::new(None::<PathBuf>));
@@ -188,7 +201,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     wire_live_action(&ui, &last_audio, &ui.live_transcribe_button, false);
     wire_live_action(&ui, &last_audio, &ui.live_translate_button, true);
 
-    scrollable_page(&vbox)
+    super::responsive_workspace(&workspace, stacked)
 }
 
 fn start_manual_recording(ui: &SpeechUi, last_audio: &Rc<RefCell<Option<PathBuf>>>) {
@@ -217,7 +230,7 @@ fn start_manual_recording(ui: &SpeechUi, last_audio: &Rc<RefCell<Option<PathBuf>
     ui.status_spinner.start();
     ui.status_title.set_text("Recording microphone");
     ui.status_detail
-        .set_text("Speak now. Stop when you are ready to transcribe.");
+        .set_text("Speak now. Stop to transcribe or translate this recording.");
     set_recording_controls(ui);
 }
 
@@ -245,7 +258,7 @@ fn stop_recording(ui: &SpeechUi, last_audio: &Rc<RefCell<Option<PathBuf>>>) {
         ui.status_spinner.stop();
         ui.status_title.set_text("Recording saved");
         ui.status_detail
-            .set_text("Audio is ready. Stream transcribe or translate it through the portal.");
+            .set_text("Choose Transcribe Audio or Translate Audio.");
         set_idle_controls(ui, true);
     }
 }

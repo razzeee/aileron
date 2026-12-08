@@ -54,6 +54,25 @@ fn workspace(title: &str, description: &str) -> Box {
     column
 }
 
+fn responsive_workspace(workspace: &Box, stacked: libadwaita::Breakpoint) -> gtk4::Widget {
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .child(
+            &libadwaita::Clamp::builder()
+                .maximum_size(1320)
+                .tightening_threshold(1120)
+                .child(workspace)
+                .build(),
+        )
+        .build();
+    use libadwaita::prelude::BreakpointBinExt;
+    let layout = libadwaita::BreakpointBin::new();
+    layout.set_size_request(300, 240);
+    layout.add_breakpoint(stacked);
+    layout.set_child(Some(&scroll));
+    layout.upcast()
+}
+
 fn editor(label: &str, buffer: &TextBuffer, editable: bool, height: i32) -> Box {
     let column = Box::new(Orientation::Vertical, 6);
     let heading = Label::builder()

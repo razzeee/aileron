@@ -1,13 +1,26 @@
 use super::super::{EmbedEvent, embed_text, format_embedding, friendly_error};
-use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{Align, Box, Button, Label, Orientation, Spinner, TextBuffer};
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = super::workspace(
+    let workspace = super::workspace(
         "Turn Text Into a Vector",
         "An embedding represents meaning as numbers. Try a sentence to see the values an app could use for semantic search.",
     );
+    let columns = Box::new(Orientation::Horizontal, 24);
+    columns.set_homogeneous(true);
+    workspace.append(&columns);
+    let vbox = Box::new(Orientation::Vertical, 12);
+    columns.append(&vbox);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &columns,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
+    );
+    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
 
     let input_buffer = TextBuffer::new(None);
     input_buffer.set_text("The quick brown fox jumps over the lazy dog.");
@@ -54,11 +67,13 @@ pub(crate) fn build_page() -> gtk4::Widget {
     vbox.append(&status_row);
 
     let output_buffer = TextBuffer::new(None);
-    vbox.append(&super::result_panel(
-        "Embedding Vector",
-        &output_buffer,
-        200,
-    ));
+    let output = super::editor("Embedding Vector", &output_buffer, false, 200);
+    let scroll = output.last_child().unwrap();
+    scroll.add_css_class("monospace");
+    scroll.set_vexpand(true);
+    stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+    columns.append(&output);
+    output_buffer.set_text("Run Embed Text to see the vector.");
     status_row.set_visible(false);
 
     {
@@ -139,5 +154,5 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    scrollable_page(&vbox)
+    super::responsive_workspace(&workspace, stacked)
 }

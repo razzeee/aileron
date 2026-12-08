@@ -1824,24 +1824,22 @@ fn format_embedding(vector: &[f64]) -> String {
     }
 
     let magnitude = vector.iter().map(|v| v * v).sum::<f64>().sqrt();
-    let preview_len = vector.len().min(16);
-    let preview = vector[..preview_len]
-        .iter()
-        .map(|v| format!("{v:+.4}"))
+    let values = vector
+        .chunks(4)
+        .map(|row| {
+            row.iter()
+                .map(|v| format!("{v:+.4}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
         .collect::<Vec<_>>()
-        .join(", ");
-    let ellipsis = if vector.len() > preview_len {
-        ", ..."
-    } else {
-        ""
-    };
+        .join(",\n ");
 
     format!(
-        "dimensions: {}\nL2 norm: {:.4}\n\n[{}{}]",
+        "Dimensions: {}\nL2 norm: {:.4}\n\n[{}]",
         vector.len(),
         magnitude,
-        preview,
-        ellipsis
+        values
     )
 }
 
@@ -1881,6 +1879,15 @@ fn media_file_from_bytes(bytes: &[u8]) -> anyhow::Result<std::fs::File> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embedding_includes_dimensions_beyond_the_first_sixteen() {
+        let mut vector = vec![0.0; 16];
+        vector.push(-1.0);
+        let output = super::format_embedding(&vector);
+        assert!(output.starts_with("Dimensions: 17\nL2 norm: 1.0000"));
+        assert!(output.ends_with("-1.0000]"));
+    }
+
     use super::{
         DemoMode, VisionDepthMap, concise_error, format_depth, guided_chat_answer_draft,
         is_session_not_found_message, normalize_depth_for_display,

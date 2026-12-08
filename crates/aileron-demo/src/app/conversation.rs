@@ -49,6 +49,10 @@ impl Conversation {
         }
     }
 
+    pub fn memory(&self) -> &[String] {
+        &self.memory
+    }
+
     pub fn messages(&self) -> impl Iterator<Item = &ChatMessage> {
         self.history
             .iter()

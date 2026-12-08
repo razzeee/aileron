@@ -8,7 +8,7 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box, Button, CssProvider, Entry, FileDialog, Label, Orientation, ScrolledWindow, Spinner,
 };
-use libadwaita::prelude::{AdwDialogExt, AlertDialogExt};
+use libadwaita::prelude::{AdwDialogExt, AlertDialogExt, BreakpointBinExt};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -34,6 +34,37 @@ fn build_chat_page(
     vbox.set_margin_bottom(12);
     vbox.set_margin_start(12);
     vbox.set_margin_end(12);
+    let columns = Box::new(Orientation::Horizontal, 12);
+    columns.append(&vbox);
+    let sidebar = Box::new(Orientation::Vertical, 10);
+    sidebar.set_width_request(248);
+    sidebar.set_margin_top(16);
+    sidebar.set_margin_bottom(12);
+    sidebar.set_margin_start(12);
+    sidebar.set_margin_end(12);
+    columns.append(&sidebar);
+    sidebar.append(
+        &Label::builder()
+            .label("Conversation Memory")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    let notes = Label::builder()
+        .label("No details remembered yet.")
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .selectable(true)
+        .xalign(0.0)
+        .yalign(0.0)
+        .max_width_chars(28)
+        .build();
+    let notes_scroll = ScrolledWindow::builder()
+        .child(&notes)
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .build();
+    sidebar.append(&notes_scroll);
 
     let status_row = Box::new(Orientation::Horizontal, 12);
     status_row.add_css_class("card");
@@ -110,7 +141,7 @@ fn build_chat_page(
         .css_classes(vec!["suggested-action"])
         .build();
     let clear_button = Button::builder()
-        .icon_name("edit-clear-all-symbolic")
+        .label("Clear Conversation and Memory")
         .tooltip_text("Clear Conversation and Memory")
         .build();
     let choose_image_button = Button::builder()
@@ -120,7 +151,7 @@ fn build_chat_page(
     input_row.append(&choose_image_button);
     input_row.append(&input_entry);
     input_row.append(&send_button);
-    input_row.append(&clear_button);
+    sidebar.append(&clear_button);
     vbox.append(&input_row);
 
     let attachment_row = Box::new(Orientation::Horizontal, 8);
@@ -136,7 +167,7 @@ fn build_chat_page(
         .ellipsize(gtk4::pango::EllipsizeMode::Middle)
         .build();
     clear_image_button
-        .bind_property("sensitive", &clear_image_button, "visible")
+        .bind_property("sensitive", &attachment_row, "visible")
         .sync_create()
         .build();
     attachment_row.append(&clear_image_button);
@@ -226,6 +257,7 @@ fn build_chat_page(
     let next_draft = Rc::new(RefCell::new(None::<gtk4::EntryBuffer>));
     {
         let conversation = conversation.clone();
+        let notes = notes.clone();
         let input_entry = input_entry.clone();
         let send_button_for_click = send_button.clone();
         let send_button = send_button.clone();
@@ -274,6 +306,7 @@ fn build_chat_page(
             render_chat(&chat_box, &conversation.borrow(), None);
             let (tx, rx) = std::sync::mpsc::channel::<ChatEvent>();
             let conversation_for_rx = conversation.clone();
+            let notes = notes.clone();
             let chat_box_for_rx = chat_box.clone();
             let send_button_for_rx = send_button.clone();
             let clear_button_for_rx = clear_button.clone();
@@ -318,6 +351,7 @@ fn build_chat_page(
                             if memory.is_empty() {
                                 status_detail_for_rx.set_text("No durable memory was added.");
                             } else {
+                                notes.set_text(&conversation_for_rx.borrow().memory().join("\n\n"));
                                 status_detail_for_rx.set_text(&format!("Added memory: {memory}"));
                             }
 
@@ -429,6 +463,7 @@ fn build_chat_page(
             recovery.set_revealed(false);
             compact.set_visible(false);
             *conversation.borrow_mut() = Conversation::default();
+            notes.set_text("No details remembered yet.");
             *selected_image.borrow_mut() = None;
             clear_attachment(&attachment_label, &clear_image_button);
             render_chat(&chat_box, &conversation.borrow(), None);
@@ -438,11 +473,27 @@ fn build_chat_page(
         });
     }
 
-    libadwaita::Clamp::builder()
-        .maximum_size(760)
-        .child(&vbox)
-        .build()
-        .upcast()
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &columns,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
+    );
+    stacked.add_setter(&notes_scroll, "vexpand", Some(&false.to_value()));
+    stacked.add_setter(&notes_scroll, "height-request", Some(&52.to_value()));
+    let layout = libadwaita::BreakpointBin::new();
+    layout.set_size_request(300, 240);
+    layout.add_breakpoint(stacked);
+    layout.set_child(Some(
+        &libadwaita::Clamp::builder()
+            .maximum_size(1280)
+            .tightening_threshold(1050)
+            .child(&columns)
+            .build(),
+    ));
+    layout.upcast()
 }
 
 fn review_summary(parent: &Button, summary: Summary, submit: impl Fn(Summary) + 'static) {

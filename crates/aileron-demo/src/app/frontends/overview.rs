@@ -17,6 +17,7 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         74,
     );
     introduction.append(&windsock);
+    compact.add_setter(&windsock, "pixel-size", Some(&48.to_value()));
     let copy = Box::builder()
         .orientation(Orientation::Vertical)
         .spacing(4)
@@ -45,11 +46,13 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
         .build();
     let shelf = Box::new(Orientation::Horizontal, 12);
     shelf.set_homogeneous(true);
-    compact.add_setter(
-        &shelf,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
+    let rows = gtk4::ListBox::builder()
+        .css_classes(["boxed-list"])
+        .selection_mode(gtk4::SelectionMode::None)
+        .visible(false)
+        .build();
+    compact.add_setter(&shelf, "visible", Some(&false.to_value()));
+    compact.add_setter(&rows, "visible", Some(&true.to_value()));
     let styles = gtk4::CssProvider::new();
     styles.load_from_string(
         "
@@ -87,12 +90,6 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
     ] {
         let body = Box::new(Orientation::Vertical, 0);
         let image = illustration(art, 100);
-        compact.add_setter(
-            &body,
-            "orientation",
-            Some(&Orientation::Horizontal.to_value()),
-        );
-        compact.add_setter(&image, "pixel-size", Some(&56.to_value()));
         image.add_css_class(&format!("study-{tag}"));
         body.append(&image);
         let copy = Box::builder()
@@ -129,8 +126,19 @@ pub(crate) fn build_page(compact: &libadwaita::Breakpoint) -> gtk4::Widget {
             .action_target(&tag.to_variant())
             .build();
         shelf.append(&button);
+        let row = ActionRow::builder()
+            .title(title)
+            .subtitle(caption)
+            .activatable(true)
+            .action_name("navigation.push")
+            .action_target(&tag.to_variant())
+            .build();
+        row.add_prefix(&illustration(art, 40));
+        row.add_suffix(&Image::from_icon_name("go-next-symbolic"));
+        rows.append(&row);
     }
     inputs.add(&shelf);
+    inputs.add(&rows);
     root.append(&inputs);
 
     let experiments = PreferencesGroup::builder()
