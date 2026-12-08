@@ -473,14 +473,7 @@ fn build_chat_page(
         });
     }
 
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &columns,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
+    let stacked = super::stack_columns(&[&columns]);
     stacked.add_setter(&notes_scroll, "vexpand", Some(&false.to_value()));
     stacked.add_setter(&notes_scroll, "height-request", Some(&52.to_value()));
     let layout = libadwaita::BreakpointBin::new();

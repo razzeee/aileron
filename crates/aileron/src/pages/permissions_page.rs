@@ -237,16 +237,16 @@ impl PermissionsWidgets {
 
 fn capability_label(capability: &str) -> &str {
     match capability {
-        "language.generate" => "Generate text",
-        "language.embed" => "Compute text embeddings",
-        "speech.transcribe" => "Transcribe speech",
-        "speech.translate" => "Translate speech into English",
-        "speech.synthesize" => "Synthesize speech",
-        "vision.image_to_text" => "Generate text from images",
-        "language.audio_input" => "Use audio in language prompts",
-        "vision.detect" => "Detect objects in images",
-        "vision.segment" => "Segment objects in images",
-        "vision.depth" => "Estimate depth in images",
+        "language.generate" => "Generate Text",
+        "language.embed" => "Compute Text Embeddings",
+        "speech.transcribe" => "Transcribe Speech",
+        "speech.translate" => "Translate Speech into English",
+        "speech.synthesize" => "Synthesize Speech",
+        "vision.image_to_text" => "Generate Text from Images",
+        "language.audio_input" => "Use Audio in Language Prompts",
+        "vision.detect" => "Detect Objects in Images",
+        "vision.segment" => "Segment Objects in Images",
+        "vision.depth" => "Estimate Depth in Images",
         other => other,
     }
 }

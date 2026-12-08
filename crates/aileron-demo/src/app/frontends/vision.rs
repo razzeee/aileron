@@ -32,14 +32,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     controls.set_hexpand(false);
     vbox.append(&preview);
     vbox.append(&controls);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &vbox,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
+    let stacked = super::stack_columns(&[&vbox]);
 
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
     let selected_image_size = Rc::new(RefCell::new(None::<(i32, i32)>));
@@ -329,6 +322,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         &instructions_buffer,
         true,
         80,
+        None,
     ));
     controls.append(
         &Label::builder()
@@ -396,7 +390,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         ("Depth Map", depth_buffer.clone()),
     ];
     for (title, buffer) in &outputs {
-        controls.append(&super::result_panel(title, buffer, 120));
+        controls.append(&super::result_panel(title, buffer, 120, None));
     }
 
     {

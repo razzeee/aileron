@@ -54,6 +54,21 @@ fn workspace(title: &str, description: &str) -> Box {
     column
 }
 
+fn stack_columns(groups: &[&Box]) -> libadwaita::Breakpoint {
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    for &columns in groups {
+        stacked.add_setter(
+            columns,
+            "orientation",
+            Some(&Orientation::Vertical.to_value()),
+        );
+        stacked.add_setter(columns, "homogeneous", Some(&false.to_value()));
+    }
+    stacked
+}
+
 fn responsive_workspace(workspace: &Box, stacked: libadwaita::Breakpoint) -> gtk4::Widget {
     let scroll = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -73,39 +88,62 @@ fn responsive_workspace(workspace: &Box, stacked: libadwaita::Breakpoint) -> gtk
     layout.upcast()
 }
 
-fn editor(label: &str, buffer: &TextBuffer, editable: bool, height: i32) -> Box {
+fn editor(
+    label: &str,
+    buffer: &TextBuffer,
+    editable: bool,
+    height: i32,
+    stacked: Option<&libadwaita::Breakpoint>,
+) -> Box {
+    let view = TextView::builder()
+        .buffer(buffer)
+        .editable(editable)
+        .build();
+    text_panel(label, &view, height, stacked)
+}
+
+fn text_panel(
+    label: &str,
+    view: &TextView,
+    height: i32,
+    stacked: Option<&libadwaita::Breakpoint>,
+) -> Box {
     let column = Box::new(Orientation::Vertical, 6);
     let heading = Label::builder()
         .label(label)
         .halign(Align::Start)
         .css_classes(["heading"])
         .build();
-    let view = TextView::builder()
-        .buffer(buffer)
-        .editable(editable)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .top_margin(12)
-        .bottom_margin(12)
-        .left_margin(14)
-        .right_margin(14)
-        .build();
+    view.set_wrap_mode(gtk4::WrapMode::WordChar);
+    view.set_top_margin(12);
+    view.set_bottom_margin(12);
+    view.set_left_margin(14);
+    view.set_right_margin(14);
     view.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
         heading.upcast_ref()
     ])]);
     column.append(&heading);
-    column.append(
-        &ScrolledWindow::builder()
-            .css_classes(["card"])
-            .overflow(gtk4::Overflow::Hidden)
-            .child(&view)
-            .min_content_height(height)
-            .build(),
-    );
+    let scroll = ScrolledWindow::builder()
+        .css_classes(["card"])
+        .overflow(gtk4::Overflow::Hidden)
+        .child(view)
+        .min_content_height(height)
+        .build();
+    if let Some(stacked) = stacked {
+        scroll.set_vexpand(true);
+        stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+    }
+    column.append(&scroll);
     column
 }
 
-fn result_panel(title: &str, buffer: &TextBuffer, height: i32) -> Box {
-    let panel = editor(title, buffer, false, height);
+fn result_panel(
+    title: &str,
+    buffer: &TextBuffer,
+    height: i32,
+    stacked: Option<&libadwaita::Breakpoint>,
+) -> Box {
+    let panel = editor(title, buffer, false, height, stacked);
     panel.set_visible(false);
     buffer.connect_changed(glib::clone!(
         #[weak]

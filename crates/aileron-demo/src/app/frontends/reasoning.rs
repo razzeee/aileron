@@ -141,18 +141,9 @@ pub(crate) fn build_page() -> gtk4::Widget {
     setup.append(&question);
     setup.append(&options);
     let results = Box::new(Orientation::Horizontal, 24);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    for columns in [&setup, &results] {
-        columns.set_homogeneous(true);
-        stacked.add_setter(
-            columns,
-            "orientation",
-            Some(&Orientation::Vertical.to_value()),
-        );
-        stacked.add_setter(columns, "homogeneous", Some(&false.to_value()));
-    }
+    setup.set_homogeneous(true);
+    results.set_homogeneous(true);
+    let stacked = super::stack_columns(&[&setup, &results]);
     let load = Button::builder()
         .label("Check Model Capabilities")
         .halign(gtk4::Align::Start)
@@ -207,8 +198,11 @@ pub(crate) fn build_page() -> gtk4::Widget {
     input.set_text("Explain how you would check whether a proposed solution is correct.");
     let reasoning = TextBuffer::new(None);
     let answer = TextBuffer::new(None);
-    question.append(&super::editor("Question", &input, true, 96));
-    let row = Box::new(Orientation::Horizontal, 8);
+    question.append(&super::editor("Question", &input, true, 96, None));
+    let row = libadwaita::WrapBox::builder()
+        .child_spacing(8)
+        .line_spacing(8)
+        .build();
     let run = Button::with_label("Run");
     run.set_sensitive(false);
     let cancel = Button::with_label("Cancel");
@@ -221,10 +215,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     question.append(&status);
     root.append(&results);
     for (title, buffer) in [("Reasoning", &reasoning), ("Answer", &answer)] {
-        let panel = super::result_panel(title, buffer, 160);
-        let scroll = panel.last_child().unwrap();
-        scroll.set_vexpand(true);
-        stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+        let panel = super::result_panel(title, buffer, 160, Some(&stacked));
         results.append(&panel);
     }
     let state = Arc::new(Mutex::new(State::default()));

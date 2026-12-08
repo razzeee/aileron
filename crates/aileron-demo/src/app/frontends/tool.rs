@@ -1,9 +1,7 @@
 use super::super::friendly_error;
 use super::super::tool_demo::{ToolDemoCase, ToolEvent, run_tool_demo};
 use gtk4::prelude::*;
-use gtk4::{
-    Align, Box, Button, DropDown, Label, Orientation, ScrolledWindow, Spinner, TextBuffer, TextView,
-};
+use gtk4::{Align, Box, Button, DropDown, Label, Orientation, Spinner, TextBuffer, TextView};
 use libadwaita::AlertDialog;
 use libadwaita::prelude::*;
 
@@ -19,15 +17,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     columns.append(&vbox);
     columns.append(&history);
     columns.set_homogeneous(true);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &columns,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
-    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
+    let stacked = super::stack_columns(&[&columns]);
 
     let case_dropdown = DropDown::from_strings(&ToolDemoCase::labels());
     case_dropdown.set_selected(ToolDemoCase::CharacterCounter.index());
@@ -44,7 +34,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
     let prompt_entry = TextBuffer::new(None);
     prompt_entry.set_text(ToolDemoCase::CharacterCounter.default_prompt());
-    let prompt_editor = super::editor("Request", &prompt_entry, true, 80);
+    let prompt_editor = super::editor("Request", &prompt_entry, true, 80, None);
     let run_button = Button::builder()
         .label("Run Tool Demo")
         .css_classes(vec!["suggested-action"])
@@ -94,20 +84,15 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_row.append(&status_text);
     vbox.append(&status_row);
     let answer = TextBuffer::new(None);
-    vbox.append(&super::result_panel("Answer", &answer, 100));
-    for control in [
-        case_dropdown.upcast_ref::<gtk4::Widget>(),
-        prompt_editor.upcast_ref(),
-    ] {
-        run_button
-            .bind_property("sensitive", control, "sensitive")
-            .sync_create()
-            .build();
-    }
+    vbox.append(&super::result_panel("Answer", &answer, 100, None));
 
     {
         let status_detail = status_detail.clone();
+        let run_button = run_button.clone();
         case_dropdown.connect_selected_notify(move |dropdown| {
+            if !run_button.is_sensitive() {
+                return;
+            }
             let case = ToolDemoCase::from_index(dropdown.selected())
                 .unwrap_or(ToolDemoCase::CharacterCounter);
             status_detail.set_text(case.ready_detail());
@@ -119,30 +104,13 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .buffer(&trace_buffer)
         .editable(false)
         .monospace(true)
-        .top_margin(12)
-        .bottom_margin(12)
-        .left_margin(14)
-        .right_margin(14)
-        .wrap_mode(gtk4::WrapMode::WordChar)
-        .hexpand(true)
-        .vexpand(true)
         .build();
-    history.append(
-        &Label::builder()
-            .label("Tool Call History")
-            .css_classes(["heading"])
-            .xalign(0.0)
-            .build(),
-    );
-    let trace_scroll = ScrolledWindow::builder()
-        .css_classes(["card"])
-        .overflow(gtk4::Overflow::Hidden)
-        .child(&trace_view)
-        .min_content_height(180)
-        .vexpand(true)
-        .build();
-    stacked.add_setter(&trace_scroll, "vexpand", Some(&false.to_value()));
-    history.append(&trace_scroll);
+    history.append(&super::text_panel(
+        "Tool Call History",
+        &trace_view,
+        180,
+        Some(&stacked),
+    ));
 
     {
         let prompt_entry = prompt_entry.clone();

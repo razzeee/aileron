@@ -50,14 +50,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     vbox.set_width_request(286);
     vbox.set_hexpand(false);
     columns.append(&vbox);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &columns,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
+    let stacked = super::stack_columns(&[&columns]);
 
     let record_button = Button::builder()
         .label("Record")
@@ -151,11 +144,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
     recording_group.add(&processing);
 
     let transcript_buffer = TextBuffer::new(None);
-    let transcript = super::editor("Transcript", &transcript_buffer, false, 220);
+    let transcript = super::editor("Transcript", &transcript_buffer, false, 220, Some(&stacked));
     transcript.set_hexpand(true);
-    let scroll = transcript.last_child().unwrap();
-    scroll.set_vexpand(true);
-    stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
     columns.append(&transcript);
 
     let recording = Rc::new(RefCell::new(None::<Recording>));

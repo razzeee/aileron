@@ -12,19 +12,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
     workspace.append(&columns);
     let vbox = Box::new(Orientation::Vertical, 12);
     columns.append(&vbox);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &columns,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
-    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
+    let stacked = super::stack_columns(&[&columns]);
 
     let input_buffer = TextBuffer::new(None);
     input_buffer.set_text("The quick brown fox jumps over the lazy dog.");
-    vbox.append(&super::editor("Source text", &input_buffer, true, 100));
+    vbox.append(&super::editor(
+        "Source text",
+        &input_buffer,
+        true,
+        100,
+        None,
+    ));
 
     let button_row = Box::new(Orientation::Horizontal, 8);
     let embed_button = Button::builder()
@@ -67,11 +65,12 @@ pub(crate) fn build_page() -> gtk4::Widget {
     vbox.append(&status_row);
 
     let output_buffer = TextBuffer::new(None);
-    let output = super::editor("Embedding Vector", &output_buffer, false, 200);
-    let scroll = output.last_child().unwrap();
-    scroll.add_css_class("monospace");
-    scroll.set_vexpand(true);
-    stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+    let view = gtk4::TextView::builder()
+        .buffer(&output_buffer)
+        .editable(false)
+        .monospace(true)
+        .build();
+    let output = super::text_panel("Embedding Vector", &view, 200, Some(&stacked));
     columns.append(&output);
     output_buffer.set_text("Run Embed Text to see the vector.");
     status_row.set_visible(false);

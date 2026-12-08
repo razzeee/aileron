@@ -22,21 +22,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let response = Box::new(Orientation::Vertical, 12);
     columns.append(&text_box);
     columns.append(&response);
-    let stacked = libadwaita::Breakpoint::new(
-        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
-    );
-    stacked.add_setter(
-        &columns,
-        "orientation",
-        Some(&Orientation::Vertical.to_value()),
-    );
-    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
+    let stacked = super::stack_columns(&[&columns]);
     let source_buffer = TextBuffer::new(None);
     source_buffer.set_text("At dawn, volunteers counted swifts over the old station. They spotted 34 birds in twenty minutes, twice as many as last week. Most circled the east roof before flying towards the river. The group will return on Friday to check whether the new nesting boxes are in use.");
-    let source = super::editor("Source text", &source_buffer, true, 110);
-    let source_scroll = source.last_child().unwrap();
-    source_scroll.set_vexpand(true);
-    stacked.add_setter(&source_scroll, "vexpand", Some(&false.to_value()));
+    let source = super::editor("Source text", &source_buffer, true, 110, Some(&stacked));
     text_box.append(&source);
 
     let url_entry = Entry::builder()
@@ -300,10 +289,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
     status_row.set_visible(false);
     let result = gtk4::Overlay::new();
-    let result_editor = super::editor("Result", &output_buffer, false, 220);
-    let result_scroll = result_editor.last_child().unwrap();
-    result_scroll.set_vexpand(true);
-    stacked.add_setter(&result_scroll, "vexpand", Some(&false.to_value()));
+    let result_editor = super::editor("Result", &output_buffer, false, 220, Some(&stacked));
     result.set_child(Some(&result_editor));
     let hint = Label::builder()
         .label("Run a task to see its result here.")
