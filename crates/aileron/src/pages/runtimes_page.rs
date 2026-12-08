@@ -1,14 +1,14 @@
-use std::collections::HashMap;
+use super::active_installs::ActiveInstalls;
 use std::rc::Rc;
 
-use aileron_varlink::aileron_Models::{InstallStatus, OciRuntimeImage};
+use aileron_varlink::aileron_Models::OciRuntimeImage;
 use gtk4::prelude::*;
 use gtk4::{Box, Button, Label, ListBox, Orientation};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{LiveList, RefreshGeneration, install_is_terminal_status, source_label};
+use super::{LiveList, RefreshGeneration, source_label};
 
 pub struct RuntimesPage;
 
@@ -23,7 +23,7 @@ pub struct RuntimesWidgets {
 
 struct RuntimeList {
     images: Vec<OciRuntimeImage>,
-    installs: Vec<InstallStatus>,
+    installs: ActiveInstalls,
     cache_bytes: Option<i64>,
 }
 
@@ -121,7 +121,7 @@ fn refresh_runtime_images(list_box: &Rc<RuntimeView>) {
                     let installs = client
                         .list_installs()
                         .call()
-                        .map(|reply| reply.installs)
+                        .map(|reply| ActiveInstalls::new(reply.installs))
                         .map_err(|e| e.to_string())?;
                     Ok(RuntimeList {
                         images: reply.images,
@@ -173,18 +173,9 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                     "checking for updates" | "updating"
                 )
             });
-            let active_runtime_downloads = installs
-                .into_iter()
-                .filter(is_active_runtime_download)
-                .map(|install| {
-                    (
-                        runtime_download_image_ref(&install.profile_id).to_string(),
-                        install,
-                    )
-                })
-                .collect::<HashMap<_, _>>();
+            let active_runtime_downloads = installs.runtime_downloads();
             for image in images {
-                let active_download = active_runtime_downloads.get(&image.image_ref);
+                let active_download = active_runtime_downloads.get(image.image_ref.as_str());
                 items.push((
                     RuntimeKey::Image {
                         runtime: image.runtime_id.clone(),
@@ -415,10 +406,6 @@ fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> S
     )
 }
 
-fn is_active_runtime_download(install: &InstallStatus) -> bool {
-    install.profile_id.starts_with("runtime:") && !install_is_terminal(install)
-}
-
 fn runtime_update_action_visible(image: &OciRuntimeImage, has_active_download: bool) -> bool {
     image.source != "system" && (has_active_download || image.update_available)
 }
@@ -439,14 +426,6 @@ fn runtime_status_label<'a>(status: &'a str, image_ref: &str) -> &'a str {
         "not checkable" if image_ref.contains("@sha256:") => "digest pinned",
         _ => status,
     }
-}
-
-fn install_is_terminal(install: &InstallStatus) -> bool {
-    install_is_terminal_status(&install.status)
-}
-
-fn runtime_download_image_ref(profile_id: &str) -> &str {
-    profile_id.strip_prefix("runtime:").unwrap_or(profile_id)
 }
 
 fn update_runtime_image(list_box: &Rc<RuntimeView>, image_ref: &str) {
@@ -691,7 +670,7 @@ mod tests {
                 &view,
                 Ok(RuntimeList {
                     images: vec![first.clone(), second.clone()],
-                    installs: Vec::new(),
+                    installs: ActiveInstalls::default(),
                     cache_bytes: None,
                 }),
             );

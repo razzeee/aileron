@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::rc::Rc;
 
+mod active_installs;
 pub mod activity_page;
 pub mod downloads_page;
 pub mod models_page;

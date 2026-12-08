@@ -1,4 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use super::active_installs::{
+    ActiveInstalls, Download, install_is_terminal, is_runtime_download, is_runtime_setup_status,
+    load_active_installs, runtime_image_ref, runtime_name_and_variant,
+};
+#[cfg(test)]
+use super::active_installs::{install_status, runtime_download_runtime_id};
+use std::collections::HashMap;
 use std::{cell::RefCell, rc::Rc};
 
 use aileron_varlink::aileron_Models::InstallStatus;
@@ -9,10 +15,7 @@ use libadwaita::prelude::*;
 use libadwaita::{AlertDialog, ApplicationWindow, Breakpoint};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
 
-use super::{
-    LiveList, RefreshGeneration, format_bytes, format_duration, format_speed,
-    install_is_terminal_status,
-};
+use super::{LiveList, RefreshGeneration, format_bytes, format_duration, format_speed};
 
 pub struct DownloadsPage {
     pending_installs: Vec<Option<String>>,
@@ -31,7 +34,7 @@ pub enum DownloadsMsg {
 pub struct DownloadsWidgets {
     rows: LiveList<DownloadRow>,
     pages: gtk4::Stack,
-    last_active: Rc<RefCell<Vec<InstallStatus>>>,
+    last_active: Rc<RefCell<ActiveInstalls>>,
     refresh: RefreshGeneration,
     indicator: DownloadIndicator,
 }
@@ -189,11 +192,7 @@ impl SimpleComponent for DownloadsPage {
                     let installs = load_active_installs();
                     if let Ok(installs) = &installs
                         && runtime_ids.is_empty()
-                        && installs.iter().any(|i| is_runtime_download(&i.profile_id))
-                        && installs.iter().any(|i| {
-                            is_runtime_setup_status(&i.status)
-                                && !is_runtime_download(&i.profile_id)
-                        })
+                        && installs.needs_runtime_ids()
                     {
                         runtime_ids = catalog_profile_runtime_ids();
                     }
@@ -222,7 +221,7 @@ impl SimpleComponent for DownloadsPage {
                     } else {
                         "transfers"
                     });
-                    indicator.update(&active, &pending, error.is_some())
+                    indicator.update(active.records(), &pending, error.is_some())
                 };
                 glib::timeout_future_seconds(if busy { 2 } else { 8 }).await;
             }
@@ -305,29 +304,9 @@ fn build_list() -> ListBox {
         .build()
 }
 
-pub(super) fn load_active_installs() -> Result<Vec<InstallStatus>, String> {
-    use aileron_varlink::aileron_Models::VarlinkClientInterface;
-    aileron_ipc::client::connect_with_timeout(std::time::Duration::from_secs(3))
-        .map_err(|e| e.to_string())
-        .and_then(|conn| {
-            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-            client
-                .list_installs()
-                .call()
-                .map(|mut reply| {
-                    reply.installs.retain(|i| !install_is_terminal(i));
-                    reply
-                        .installs
-                        .sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
-                    reply.installs
-                })
-                .map_err(|e| e.to_string())
-        })
-}
-
 fn render_downloads(
     list: &LiveList<DownloadRow>,
-    installs: &[InstallStatus],
+    installs: &ActiveInstalls,
     error: Option<&str>,
     profile_runtime_ids: &HashMap<String, String>,
     pending: &[Option<String>],
@@ -344,7 +323,7 @@ fn render_downloads(
         .flatten()
         .collect::<std::collections::BTreeSet<_>>()
     {
-        if installs.iter().any(|row| row.profile_id == *profile) {
+        if installs.contains(profile) {
             continue;
         }
         items.push((
@@ -352,43 +331,26 @@ fn render_downloads(
             DownloadItem::message("Preparing profile installation…", profile),
         ));
     }
-    if installs.is_empty() && pending.contains(&None) {
+    if installs.records().is_empty() && pending.contains(&None) {
         items.push((
             "pending:url".into(),
             DownloadItem::message("Preparing download", "Installing a profile from URL."),
         ));
     }
-    let (profile_installs, runtime_installs): (Vec<_>, Vec<_>) = installs
-        .iter()
-        .partition(|install| !is_runtime_download(&install.profile_id));
-
-    let mut grouped_runtime_downloads = HashSet::new();
-
-    for install in &profile_installs {
-        items.push((
-            format!("profile:{}", install.profile_id),
-            DownloadItem::profile(install),
-        ));
-        for runtime_install in
-            matching_runtime_installs(install, &runtime_installs, profile_runtime_ids)
-        {
-            grouped_runtime_downloads.insert(runtime_install.profile_id.clone());
-            items.push((
-                format!(
-                    "group:{}:{}",
-                    install.profile_id, runtime_install.profile_id
-                ),
-                DownloadItem::runtime(runtime_install, true),
-            ));
-        }
-    }
-    for install in &runtime_installs {
-        if !grouped_runtime_downloads.contains(&install.profile_id) {
-            items.push((
-                install.profile_id.clone(),
-                DownloadItem::runtime(install, false),
-            ));
-        }
+    for download in installs.downloads(profile_runtime_ids) {
+        items.push(match download {
+            Download::Profile(install) => (
+                format!("profile:{}", install.profile_id),
+                DownloadItem::profile(install),
+            ),
+            Download::Runtime { install, profile } => {
+                let key = profile.map_or_else(
+                    || install.profile_id.clone(),
+                    |id| format!("group:{id}:{}", install.profile_id),
+                );
+                (key, DownloadItem::runtime(install, profile.is_some()))
+            }
+        });
     }
     list.refresh(items, DownloadRow::create, DownloadRow::update);
 }
@@ -562,35 +524,6 @@ fn runtime_title(image_ref: &str) -> String {
     format!("Runtime environment: {}", runtime_name(image_ref))
 }
 
-fn is_runtime_download(id: &str) -> bool {
-    id.starts_with("runtime:")
-}
-
-fn matching_runtime_installs<'a>(
-    profile_install: &InstallStatus,
-    runtime_installs: &[&'a InstallStatus],
-    profile_runtime_ids: &HashMap<String, String>,
-) -> Vec<&'a InstallStatus> {
-    if !is_runtime_setup_status(&profile_install.status) {
-        return Vec::new();
-    }
-    let Some(runtime_id) = profile_runtime_ids.get(&profile_install.profile_id) else {
-        return Vec::new();
-    };
-
-    runtime_installs
-        .iter()
-        .copied()
-        .filter(|install| {
-            runtime_download_runtime_id(&install.profile_id).as_deref() == Some(runtime_id.as_str())
-        })
-        .collect()
-}
-
-fn install_is_terminal(install: &InstallStatus) -> bool {
-    install_is_terminal_status(&install.status)
-}
-
 fn download_subtitle(
     bytes_pulled: i64,
     total_bytes: i64,
@@ -692,12 +625,8 @@ fn runtime_progress_text(install: &InstallStatus) -> Option<String> {
     Some(text)
 }
 
-fn is_runtime_setup_status(status: &str) -> bool {
-    status.contains("runtime image")
-}
-
 fn runtime_setup_title(install: &InstallStatus) -> String {
-    let image_ref = runtime_download_image_ref(&install.profile_id);
+    let image_ref = runtime_image_ref(&install.profile_id).unwrap_or(&install.profile_id);
     let phase = if install.cancel_requested && !install_is_terminal(install) {
         "Cancelling"
     } else {
@@ -707,21 +636,12 @@ fn runtime_setup_title(install: &InstallStatus) -> String {
 }
 
 fn runtime_detail_line(install: &InstallStatus) -> String {
-    let image_ref = runtime_download_image_ref(&install.profile_id);
+    let image_ref = runtime_image_ref(&install.profile_id).unwrap_or(&install.profile_id);
     if install.status.starts_with("Failed:") {
         format!("{} · {}", install.status, compact_image_ref(image_ref))
     } else {
         compact_image_ref(image_ref)
     }
-}
-
-fn runtime_download_image_ref(profile_id: &str) -> &str {
-    profile_id.strip_prefix("runtime:").unwrap_or(profile_id)
-}
-
-fn runtime_download_runtime_id(profile_id: &str) -> Option<String> {
-    let image_ref = profile_id.strip_prefix("runtime:")?;
-    Some(runtime_name_and_variant(image_ref).0.to_string())
 }
 
 fn catalog_profile_runtime_ids() -> HashMap<String, String> {
@@ -759,14 +679,6 @@ fn runtime_phase(status: &str) -> &'static str {
     } else {
         "Preparing"
     }
-}
-
-fn runtime_name_and_variant(image_ref: &str) -> (&str, &str) {
-    let (name, variant) = aileron_varlink::models::image_name_and_tag(image_ref);
-    (
-        name.strip_prefix("aileron-runtime-").unwrap_or(name),
-        variant.unwrap_or("runtime"),
-    )
 }
 
 fn runtime_name(image_ref: &str) -> String {
@@ -859,7 +771,7 @@ mod tests {
         install.total_bytes = 100;
         render_downloads(
             &rows,
-            std::slice::from_ref(&install),
+            &ActiveInstalls::new(vec![install.clone()]),
             None,
             &HashMap::new(),
             &[],
@@ -869,7 +781,7 @@ mod tests {
         assert!(cancel.grab_focus());
         render_downloads(
             &rows,
-            std::slice::from_ref(&install),
+            &ActiveInstalls::new(vec![install.clone()]),
             Some("Connection lost"),
             &HashMap::new(),
             &[],
@@ -877,7 +789,13 @@ mod tests {
         assert_eq!(list.row_at_index(1).unwrap(), row);
         assert!(cancel.is_visible());
         install.bytes_pulled = 64;
-        render_downloads(&rows, &[install], None, &HashMap::new(), &[]);
+        render_downloads(
+            &rows,
+            &ActiveInstalls::new(vec![install]),
+            None,
+            &HashMap::new(),
+            &[],
+        );
         assert_eq!(list.row_at_index(0).unwrap(), row);
         assert_eq!(
             gtk4::prelude::GtkWindowExt::focus(&window),
@@ -1160,55 +1078,5 @@ mod tests {
             runtime_download_runtime_id(&profile_id).as_deref(),
             Some(runtime_id.as_str())
         );
-    }
-
-    #[test]
-    fn matches_runtime_downloads_to_profile_runtime_ids() {
-        let profile_a = install_status("profile-a", "Preparing runtime image...");
-        let profile_b = install_status("profile-b", "Preparing runtime image...");
-        let downloading_profile = install_status("profile-a", "Downloading model.gguf...");
-        let runtime_a = install_status(
-            "runtime:ghcr.io/example/aileron-runtime-runtime-a:cpu",
-            "Pulling runtime image...",
-        );
-        let runtime_b = install_status(
-            "runtime:ghcr.io/example/aileron-runtime-runtime-b:cpu",
-            "Pulling runtime image...",
-        );
-        let profile_runtime_ids = HashMap::from([
-            ("profile-a".to_string(), "runtime-a".to_string()),
-            ("profile-b".to_string(), "runtime-b".to_string()),
-        ]);
-
-        assert_eq!(
-            matching_runtime_installs(&profile_a, &[&runtime_a, &runtime_b], &profile_runtime_ids,)
-                .iter()
-                .map(|install| install.profile_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![runtime_a.profile_id.as_str()]
-        );
-        assert_eq!(
-            matching_runtime_installs(&profile_b, &[&runtime_a, &runtime_b], &profile_runtime_ids)
-                .iter()
-                .map(|install| install.profile_id.as_str())
-                .collect::<Vec<_>>(),
-            vec![runtime_b.profile_id.as_str()]
-        );
-        assert!(
-            matching_runtime_installs(&downloading_profile, &[&runtime_b], &profile_runtime_ids,)
-                .is_empty()
-        );
-    }
-
-    fn install_status(profile_id: &str, status: &str) -> InstallStatus {
-        InstallStatus {
-            profile_id: profile_id.to_string(),
-            bytes_pulled: 0,
-            total_bytes: 0,
-            bytes_per_second: 0,
-            eta_seconds: -1,
-            status: status.to_string(),
-            cancel_requested: false,
-        }
     }
 }
