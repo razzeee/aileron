@@ -82,7 +82,7 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 <dt><code>language.summarize</code></dt><dd>Turn Luz's bench notes into a short account of the fix for the owner to take home.</dd>
 <dt><code>language.translate</code></dt><dd>Translate the approved note into Polish. Keep the original beside it.</dd>
 <dt><code>language.rephrase</code></dt><dd>Rewrite each instruction as a single sentence for a large-print edition.</dd>
-<dt><code>language.classify</code> / StreamClassify</dt><dd>On Language1 version 2 or later, give the classifier a choice of labels: symptom, parts list or fix. Let volunteers move a misplaced note.</dd>
+<dt><code>language.classify</code> / StreamClassify</dt><dd>Give the classifier a choice of labels: symptom, parts list or fix. Let volunteers move a misplaced note.</dd>
 <dt><code>language.extract</code></dt><dd>Copy the part name and device model into separate fields. Flag missing details for review.</dd>
 <dt><code>language.analyze</code></dt><dd>Compare two conflicting repair notes. List the disputed steps and questions for Luz.</dd>
 <dt><code>language.embed</code></dt><dd>Find a repair by its symptom. Store the embedding pipeline ID with the indexed note and rebuild the index if the model changes to an incompatible pipeline.</dd>
@@ -95,7 +95,7 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 <dl>
 <dt><code>speech.transcribe</code> / StreamTranscribe</dt><dd>Write down Luz's German instruction in German using audio from the laptop microphone.</dd>
 <dt><code>speech.translate</code> / StreamTranscribe</dt><dd>Translate the same German recording into English text for the visitor.</dd>
-<dt>StreamTranscribeClips</dt><dd>On SpokenLanguage1 version 2 or later, send up to eight separate recordings in one request. Use the clip index to attach each result to the right repair note.</dd>
+<dt>StreamTranscribeClips</dt><dd>Send up to eight separate recordings in one request. Use the clip index to attach each result to the right repair note.</dd>
 <dt><code>speech.synthesize</code> / StreamSynthesize</dt><dd>Read the approved instruction aloud. The app can play or save each chunk of audio as it arrives.</dd>
 </dl>
 </details>

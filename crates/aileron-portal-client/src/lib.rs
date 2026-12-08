@@ -289,7 +289,6 @@ impl Session {
     }
 
     /// Answer a question and highlight regions of the prompt's PNG screenshot.
-    /// Requires Language1 version 4.
     pub async fn annotate(
         &self,
         input_json: &str,
@@ -347,7 +346,7 @@ impl Session {
         self.text(request, "TranscriptionReceived", receive).await
     }
 
-    /// Stream a text answer followed by its speech synthesis in one Language1 v5 request.
+    /// Stream a text answer followed by its speech synthesis in one request.
     pub async fn respond_spoken(
         &self,
         input_json: &str,

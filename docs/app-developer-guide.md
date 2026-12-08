@@ -70,7 +70,7 @@ Generation methods accept an `execution_mode` option. Use `interactive` for user
 
 ## Classification
 
-For `language.classify`, use version 2 or later of the `Language1` interface and call `Language1.StreamClassify(session, text, questions_json, options)`.
+For `language.classify`, call `Language1.StreamClassify(session, text, questions_json, options)`.
 Supply an empty session instruction string and put the decision instructions in each question:
 
 ```json
@@ -115,7 +115,7 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-The five generation tasks share the `language.generate` permission with classification. Generation supports `input_text`, `output_text`, `input_image` and, since Language1 version 3, `input_audio`. Media parts reference sealable memfds by zero-based `fd_index`. Part order determines prompt order, regardless of descriptor order. Do not mix top-level shorthand parts and role-message objects in one array.
+The five generation tasks share the `language.generate` permission with classification. Generation supports `input_text`, `output_text`, `input_image` and `input_audio`. Media parts reference sealable memfds by zero-based `fd_index`. Part order determines prompt order, regardless of descriptor order. Do not mix top-level shorthand parts and role-message objects in one array.
 
 Images accept `image/png` or `image/jpeg`. Use `{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}` for mono 16 kHz PCM16 WAV. Interleave up to eight audio parts with images or text, with at most 30 seconds of audio combined (repeated references count each time). Images require Vision1 access and image-to-text consent. Audio requires separate audio-prompt consent. Both grants apply to mixed prompts, including measurement and guided tool continuations. If the assigned profile cannot process audio, the request fails with `org.freedesktop.portal.Error.UnsupportedInput`.
 
@@ -123,7 +123,7 @@ For `language.translate`, `ResponseOptions` includes optional `source_language_h
 
 ### Return an annotated screenshot
 
-On Language1 version 4 or newer, call `StreamAnnotate` with the same arguments
+Call `StreamAnnotate` with the same arguments
 as `StreamResponse`. Pass one PNG screenshot as `input_image` and set `fd_index`
 to its position in `media_fds`. The PNG must fit both limits: 7 MiB and
 33,554,432 pixels. Use text or audio
@@ -140,7 +140,7 @@ unmarked.
 
 ### Return a spoken answer
 
-On Language1 version 5 or newer, `StreamSpokenResponse` takes the same arguments
+`StreamSpokenResponse` takes the same arguments
 as `StreamResponse`. The caller also needs SpokenLanguage1 access and the user's
 `speech.synthesize` grant. The portal checks speech access before generating
 the answer. The assigned speech profile's default voice reads only the answer
@@ -271,7 +271,7 @@ Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken l
 
 Your app controls when to send microphone audio. For an interim transcript, keep recording locally and send aligned PCM chunks large enough for transcription through `StreamTranscribe`. When recording stops, call `StreamTranscribe` once more with the whole recording.
 
-For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
+For independent recordings, call `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch.
 
 Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one stable, non-empty phrase per request and serialize requests on a speech session to preserve phrase order. For generated text, buffer token fragments until punctuation, a safe word boundary after a short timeout, a size limit, or the language stream's terminal event; never split a UTF-8 code point. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
 
