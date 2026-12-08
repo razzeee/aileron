@@ -76,13 +76,13 @@ impl SimpleComponent for DownloadsPage {
         let empty = libadwaita::StatusPage::builder()
             .icon_name("folder-download-symbolic")
             .title("No Active Downloads")
-            .description("Model and runtime downloads appear here.")
+            .description("When you install a profile, you can follow its downloads here.")
             .css_classes(["compact"])
             .build();
         let scroll = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true)
-            .max_content_height(320)
+            .max_content_height(400)
             .child(&list_box)
             .build();
         let pages = gtk4::Stack::new();
@@ -90,7 +90,7 @@ impl SimpleComponent for DownloadsPage {
         pages.add_named(&empty, Some("empty"));
         pages.add_named(&scroll, Some("transfers"));
         let toolbar = libadwaita::ToolbarView::new();
-        toolbar.set_width_request(460);
+        toolbar.set_width_request(500);
         breakpoint.add_setter(&toolbar, "width-request", Some(&300_i32.to_value()));
         toolbar.add_top_bar(&libadwaita::HeaderBar::new());
         toolbar.set_content(Some(&pages));
@@ -127,13 +127,6 @@ impl SimpleComponent for DownloadsPage {
         detail.append(&progress);
         layout.append(&detail);
         button.set_child(Some(&layout));
-        breakpoint.add_setter(&status, "visible", Some(&false.to_value()));
-        breakpoint.add_setter(&detail, "visible", Some(&false.to_value()));
-        breakpoint.add_setter(
-            &line,
-            "orientation",
-            Some(&Orientation::Vertical.to_value()),
-        );
         window.connect_map(move |_| sender.input(DownloadsMsg::Refresh));
         let model = DownloadsPage {
             pending_installs: Vec::new(),
@@ -378,17 +371,19 @@ impl DownloadItem {
 
     fn profile(install: &InstallStatus) -> Self {
         let fraction = progress_fraction(install);
+        let (subtitle, progress_text) = download_subtitle(
+            install.bytes_pulled,
+            install.total_bytes,
+            install.bytes_per_second,
+            install.eta_seconds,
+            &install.status,
+            install.cancel_requested,
+            None,
+        );
         Self {
             title: download_title(&install.profile_id),
-            subtitle: download_subtitle(
-                install.bytes_pulled,
-                install.total_bytes,
-                install.bytes_per_second,
-                install.eta_seconds,
-                &install.status,
-                install.cancel_requested,
-                None,
-            ),
+            subtitle,
+            progress_text,
             fraction,
             spinning: fraction.is_none(),
             cancel_id: Some(install.profile_id.clone()),
@@ -419,54 +414,62 @@ struct DownloadRow {
     subtitle: Label,
     progress_text: Label,
     progress: ProgressBar,
+    meter: Box,
     spinner: Spinner,
     cancel: Button,
 }
 
 impl DownloadRow {
     fn create(item: &DownloadItem) -> (gtk4::ListBoxRow, Self) {
-        let content = Box::new(Orientation::Horizontal, 12);
-        content.set_margin_top(if item.grouped { 6 } else { 10 });
-        content.set_margin_bottom(10);
+        let content = Box::new(Orientation::Vertical, 6);
+        content.set_margin_top(if item.grouped { 8 } else { 12 });
+        content.set_margin_bottom(12);
         content.set_margin_start(if item.grouped { 32 } else { 16 });
         content.set_margin_end(12);
-        let details = Box::new(Orientation::Vertical, 6);
-        details.set_hexpand(true);
         let title = Label::new(None);
         configure_download_label(&title, 48);
+        title.add_css_class("heading");
+        title.set_ellipsize(pango::EllipsizeMode::None);
+        title.set_wrap(true);
+        title.set_wrap_mode(pango::WrapMode::WordChar);
         let heading = Box::new(Orientation::Horizontal, 8);
         heading.append(&title);
+        let spinner = Spinner::new();
+        heading.append(&spinner);
+        content.append(&heading);
         let percentage = Label::new(None);
         percentage.add_css_class("numeric");
-        percentage.add_css_class("dim-label");
-        heading.append(&percentage);
-        details.append(&heading);
         let progress = ProgressBar::new();
-        details.append(&progress);
+        progress.set_hexpand(true);
+        progress.set_valign(gtk4::Align::Center);
         let subtitle = Label::new(None);
         let progress_text = Label::new(None);
         for label in [&subtitle, &progress_text] {
             configure_download_label(label, 64);
-            label.add_css_class("dim-label");
-            label.add_css_class("caption");
             label.set_ellipsize(pango::EllipsizeMode::None);
             label.set_wrap(true);
             label.set_wrap_mode(pango::WrapMode::WordChar);
-            details.append(label);
         }
-        content.append(&details);
-        let spinner = Spinner::new();
-        spinner.set_valign(gtk4::Align::Center);
-        content.append(&spinner);
+        content.append(&subtitle);
+        let meter = Box::new(Orientation::Horizontal, 8);
+        meter.append(&progress);
+        meter.append(&percentage);
+        content.append(&meter);
+        progress_text.add_css_class("dim-label");
+        content.append(&progress_text);
         let cancel = Button::from_icon_name("process-stop-symbolic");
-        cancel.add_css_class("circular");
+        cancel.add_css_class("flat");
         cancel.set_tooltip_text(Some("Cancel Download"));
         cancel.set_valign(gtk4::Align::Center);
         if let Some(id) = item.cancel_id.clone() {
+            cancel.update_property(&[gtk4::accessible::Property::Label(&format!(
+                "Cancel {}",
+                download_title(&id)
+            ))]);
             cancel
                 .connect_clicked(move |btn| confirm_cancel_install(&id, btn.root().and_downcast()));
         }
-        content.append(&cancel);
+        heading.append(&cancel);
         let row = gtk4::ListBoxRow::builder()
             .activatable(false)
             .child(&content)
@@ -479,6 +482,7 @@ impl DownloadRow {
                 subtitle,
                 progress_text,
                 progress,
+                meter,
                 spinner,
                 cancel,
             },
@@ -497,8 +501,7 @@ impl DownloadRow {
             self.percentage
                 .set_label(&format!("{:.0}%", fraction * 100.0));
         }
-        self.percentage.set_visible(item.fraction.is_some());
-        self.progress.set_visible(item.fraction.is_some());
+        self.meter.set_visible(item.fraction.is_some());
         self.spinner.set_spinning(item.spinning);
         self.spinner.set_visible(item.spinning);
         self.cancel.set_visible(item.cancel_id.is_some());
@@ -532,23 +535,29 @@ fn download_subtitle(
     status: &str,
     cancelling: bool,
     runtime_install: Option<&InstallStatus>,
-) -> String {
+) -> (String, Option<String>) {
     if status.starts_with("Failed:") {
-        return status.to_string();
+        return (status.to_string(), None);
     }
     if let Some(runtime_install) = runtime_install {
-        return if cancelling {
-            "Cancelling runtime setup".to_string()
-        } else {
-            runtime_profile_subtitle(runtime_install)
-        };
+        return (
+            if cancelling {
+                "Cancelling runtime setup".to_string()
+            } else {
+                runtime_profile_subtitle(runtime_install)
+            },
+            None,
+        );
     }
     if is_runtime_setup_status(status) {
-        return if cancelling {
-            "Cancelling runtime setup".to_string()
-        } else {
-            "Setting up runtime environment before model download".to_string()
-        };
+        return (
+            if cancelling {
+                "Cancelling runtime setup".to_string()
+            } else {
+                "Setting up runtime environment before model download".to_string()
+            },
+            None,
+        );
     }
 
     let prefix = if cancelling { "Cancelling" } else { status };
@@ -562,18 +571,21 @@ fn download_subtitle(
     } else {
         String::new()
     };
-    if total_bytes > 0 {
+    let progress = if total_bytes > 0 {
         format!(
-            "{} · {} / {}{}{}",
-            prefix,
+            "{} of {}{}{}",
             format_bytes(bytes_pulled),
             format_bytes(total_bytes),
             speed,
             eta,
         )
     } else {
-        format!("{prefix} · size unknown{speed}")
-    }
+        format!(
+            "{} downloaded · total size unknown{speed}",
+            format_bytes(bytes_pulled)
+        )
+    };
+    (prefix.to_owned(), Some(progress))
 }
 
 fn runtime_profile_subtitle(install: &InstallStatus) -> String {
@@ -723,7 +735,11 @@ fn cancel_install(profile_id: &str, window: Option<gtk4::Window>) {
 fn confirm_cancel_install(profile_id: &str, window: Option<gtk4::Window>) {
     let dialog = AlertDialog::builder()
         .heading("Cancel download?")
-        .body("The current download or runtime setup will stop. You can start it again later.")
+        .body(format!(
+            "Stop downloading {}? You can start it again later.",
+            download_title(profile_id)
+        ))
+        .body_use_markup(false)
         .build();
     dialog.add_response("keep", "Keep downloading");
     dialog.add_response("cancel", "Cancel download");
@@ -812,6 +828,21 @@ mod tests {
     }
 
     #[test]
+    fn profile_transfer_reports_bytes_without_an_estimate_for_unknown_size() {
+        let mut install = install_status("text-profile", "Downloading model");
+        install.bytes_pulled = 1_500_000;
+        install.total_bytes = 0;
+        let item = DownloadItem::profile(&install);
+        assert_eq!(item.subtitle, "Downloading model");
+        assert!(item.fraction.is_none());
+        assert!(item.spinning);
+        assert_eq!(
+            item.progress_text.as_deref(),
+            Some("1.5 MB downloaded · total size unknown")
+        );
+    }
+
+    #[test]
     fn runtime_row_cancels_the_runtime_transfer() {
         let mut runtime = install_status("runtime:stub:cpu", "Pulling runtime image...");
         runtime.cancel_requested = true;
@@ -878,7 +909,7 @@ mod tests {
             status: "Preparing runtime image...".to_string(),
             cancel_requested: false,
         };
-        let subtitle = download_subtitle(
+        let (subtitle, progress) = download_subtitle(
             0,
             600_000_000,
             0,
@@ -889,8 +920,7 @@ mod tests {
         );
 
         assert_eq!(subtitle, "Preparing llm vision whisper runtime (vulkan)");
-        assert!(!subtitle.contains("0.0 / 0.6 GB"));
-        assert!(!subtitle.contains("speed calculating"));
+        assert!(progress.is_none());
     }
 
     #[test]
