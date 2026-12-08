@@ -350,6 +350,9 @@ fn run_tool_round(
                 );
                 continue;
             }
+            if matches!(case, ToolDemoCase::CharacterCounter) {
+                return Ok(ToolEvent::Final(summaries.join("\n")));
+            }
             let answer = reply["answer"]
                 .as_str()
                 .filter(|s| reply["action"] == "final" && is_non_stub(s))
@@ -1735,22 +1738,22 @@ mod tests {
             match turns {
                 1 => Ok((String::new(), vec![ToolCall {
                     id: "one".into(), name: "count_character_occurrences".into(),
-                    arguments_json: r#"{"word":"banana","character":"a"}"#.into(),
+                    arguments_json: r#"{"word":"strawrberrry","character":"r"}"#.into(),
                 }])),
                 2 => {
                     assert_eq!(request.tool_results.unwrap()[0].id, "one");
                     Ok((r#"{"action":"call_tool","tool_name":"count_character_occurrences","word":"banana","character":"n","answer":""}"#.into(), vec![]))
                 }
                 3 => {
-                    assert!(request.prompt.contains("\"count\":3"));
+                    assert!(request.prompt.contains("\"count\":5"));
                     assert!(request.prompt.contains("\"count\":2"));
-                    Ok((r#"{"action":"retry","answer":"Incorrect count."}"#.into(), vec![]))
+                    Ok((r#"{"action":"final","answer":"There are three r's."}"#.into(), vec![]))
                 }
                 _ => panic!("unexpected fourth request"),
             }
         }).unwrap();
         assert!(
-            matches!(outcome, ToolEvent::Final(answer) if answer.contains("'a' occurs 3 times") && answer.contains("'n' occurs 2 times") && !answer.contains("Incorrect"))
+            matches!(outcome, ToolEvent::Final(answer) if answer == "The character 'r' occurs 5 times in strawrberrry.\nThe character 'n' occurs 2 times in banana.")
         );
         drop(tx);
         assert_eq!(approvals.join().unwrap(), 2);
