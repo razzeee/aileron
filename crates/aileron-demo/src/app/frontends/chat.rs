@@ -674,6 +674,17 @@ mod tests {
         let window = libadwaita::Window::builder().content(&page).build();
         window.present();
         let entry: Entry = find(&page, |_| true);
+        let remove = find(&page, |b: &Button| {
+            b.tooltip_text().as_deref() == Some("Remove Attached Image")
+        });
+        let attachment = remove.parent().unwrap();
+        let filename: Label = find(&attachment, |_| true);
+        filename.set_text("Attached: bird.jpg");
+        remove.set_sensitive(true);
+        remove.set_sensitive(false);
+        assert!(attachment.is_visible());
+        clear_attachment(&filename, &remove);
+        assert!(!attachment.is_visible());
         let recovery: libadwaita::Banner = find(&page, |_| true);
         let send = find(&page, |b: &Button| b.label().as_deref() == Some("Send"));
         let compact = find(&page, |b: &Button| {
