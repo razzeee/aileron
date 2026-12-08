@@ -41,7 +41,7 @@ impl SimpleComponent for AppModel {
     fn init_root() -> Self::Root {
         ApplicationWindow::builder()
             .title("Aileron")
-            .default_width(900)
+            .default_width(980)
             .default_height(680)
             .width_request(360)
             .height_request(294)
@@ -87,7 +87,7 @@ impl SimpleComponent for AppModel {
                 "tasks",
                 "Task Assignments",
                 "view-list-symbolic",
-                Some("Model Setup"),
+                Some("Models"),
             ),
             (
                 &library,
@@ -115,7 +115,7 @@ impl SimpleComponent for AppModel {
                 "permissions",
                 "App Permissions",
                 "system-lock-screen-symbolic",
-                Some("Usage"),
+                Some("Apps"),
             ),
             (
                 activity.widget(),
@@ -178,34 +178,12 @@ fn build_window(
     let sidebar_view = ToolbarView::new();
     let sidebar_header = HeaderBar::new();
     sidebar_view.add_top_bar(&sidebar_header);
-    let navigation = gtk4::Stack::new();
-    navigation.add_named(&sidebar, Some("full"));
-    navigation.set_hhomogeneous(false);
-    let rail = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    rail.set_margin_start(4);
-    rail.set_margin_end(4);
     window.add_action(&gio::PropertyAction::new(
         "page",
         stack,
         "visible-child-name",
     ));
-    for page in stack.pages().iter::<libadwaita::ViewStackPage>().flatten() {
-        let name = page.name().unwrap();
-        let button = gtk4::ToggleButton::builder()
-            .icon_name(page.icon_name().unwrap())
-            .tooltip_text(page.title().unwrap())
-            .action_name("win.page")
-            .action_target(&name.to_variant())
-            .css_classes(["flat"])
-            .build();
-        rail.append(&button);
-    }
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .child(&rail)
-        .build();
-    navigation.add_named(&scroll, Some("compact"));
-    sidebar_view.set_content(Some(&navigation));
+    sidebar_view.set_content(Some(&sidebar));
     sidebar_view.add_bottom_bar(downloads.widget());
 
     let toolbar_view = ToolbarView::new();
@@ -219,14 +197,7 @@ fn build_window(
         .content(&content)
         .show_content(true)
         .build();
-    breakpoint.add_setter(
-        &navigation,
-        "visible-child-name",
-        Some(&"compact".to_value()),
-    );
-    breakpoint.add_setter(&sidebar_header, "visible", Some(&false.to_value()));
-    breakpoint.add_setter(&split, "min-sidebar-width", Some(&52.0.to_value()));
-    breakpoint.add_setter(&split, "max-sidebar-width", Some(&52.0.to_value()));
+    breakpoint.add_setter(&split, "collapsed", Some(&true.to_value()));
     window.add_breakpoint(breakpoint.clone());
     let overlay = libadwaita::ToastOverlay::new();
     overlay.set_child(Some(&split));

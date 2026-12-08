@@ -1,5 +1,6 @@
+use aileron_varlink::aileron_Sessions::SessionInfo;
+use gtk4::ListBox;
 use gtk4::prelude::*;
-use gtk4::{Button, ListBox};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -12,7 +13,7 @@ pub enum ActivityMsg {
 }
 
 pub struct ActivityWidgets {
-    rows: super::LiveList<ActionRow>,
+    rows: super::LiveList<()>,
 }
 
 impl SimpleComponent for ActivityPage {
@@ -55,12 +56,20 @@ impl SimpleComponent for ActivityPage {
 
 fn build_page(page: &PreferencesPage, sender: ComponentSender<ActivityPage>) -> ListBox {
     let group = PreferencesGroup::new();
-    group.set_title("Active sessions");
-    group.set_description(Some("See which apps are using models right now."));
+    group.set_title("Open Sessions");
+    group.set_description(Some("Select a session to see its profile or stop it."));
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
     list_box.add_css_class("boxed-list");
+    list_box.set_placeholder(Some(
+        &libadwaita::StatusPage::builder()
+            .icon_name("system-run-symbolic")
+            .title("No Active Sessions")
+            .description("Sessions appear here when an app asks to use a model.")
+            .css_classes(["compact"])
+            .build(),
+    ));
 
     group.add(&list_box);
 
@@ -75,80 +84,98 @@ fn build_page(page: &PreferencesPage, sender: ComponentSender<ActivityPage>) -> 
     list_box
 }
 
-fn refresh_sessions(rows: &super::LiveList<ActionRow>, sender: ComponentSender<ActivityPage>) {
+fn refresh_sessions(rows: &super::LiveList<()>, sender: ComponentSender<ActivityPage>) {
     use aileron_varlink::aileron_Sessions::{VarlinkClient, VarlinkClientInterface};
     let sessions = aileron_ipc::client::connect()
-        .map_err(|_| "Start aileron-daemon, then refresh this page.")
+        .map_err(|_| "Start aileron-daemon. The list refreshes automatically.")
         .and_then(|conn| {
             VarlinkClient::new(conn)
                 .list_active()
                 .call()
                 .map_err(|_| "Could not read the active sessions.")
         });
-    let mut items = Vec::new();
     match sessions {
-        Err(reason) => items.push((
-            "error".into(),
-            ("Sessions unavailable".into(), reason.into(), None),
-        )),
-        Ok(reply) if reply.sessions.is_empty() => items.push((
-            "empty".into(),
-            (
-                "No active sessions".into(),
-                "Sessions appear here when an app asks to use a model.".into(),
-                None,
-            ),
-        )),
+        Err(reason) => rows.refresh(
+            vec![(format!("error:{reason}"), reason)],
+            |reason| {
+                let row = ActionRow::builder()
+                    .title("Sessions Unavailable")
+                    .subtitle(*reason)
+                    .build();
+                (row.upcast(), ())
+            },
+            |_, _| {},
+        ),
         Ok(mut reply) => {
             reply.sessions.sort_by(|a, b| {
                 (&a.started_at, &a.session_id).cmp(&(&b.started_at, &b.session_id))
             });
-            for session in reply.sessions {
-                items.push((
-                    format!("session:{}", session.session_id),
-                    (
-                        format!("{} — {}", session.app_id, session.use_case),
-                        format!("started: {}", session.started_at),
-                        Some(session.session_id),
-                    ),
-                ));
-            }
+            rows.refresh(
+                reply
+                    .sessions
+                    .into_iter()
+                    .map(|session| (session.session_id.clone(), session))
+                    .collect(),
+                |session| (session_row(session, sender.clone()).upcast(), ()),
+                |_, _| {},
+            );
         }
     }
-    rows.refresh(
-        items,
-        |(_, _, id)| {
-            let row = ActionRow::new();
-            if let Some(id) = id.clone() {
-                let button = Button::with_label("End Session");
-                button.set_valign(gtk4::Align::Center);
-                let sender = sender.clone();
-                button.connect_clicked(move |btn| {
-                    confirm_kill_session(
-                        &id,
-                        sender.clone(),
-                        btn.root().and_downcast::<gtk4::Window>().as_ref(),
-                    )
-                });
-                row.add_suffix(&button);
-            }
-            (row.clone().upcast(), row)
-        },
-        |row, (title, subtitle, _)| {
-            row.set_title(title);
-            row.set_subtitle(subtitle);
-        },
-    );
+}
+
+fn session_row(
+    session: &SessionInfo,
+    sender: ComponentSender<ActivityPage>,
+) -> libadwaita::ExpanderRow {
+    let task = super::models_page::task_name(&session.use_case);
+    let row = libadwaita::ExpanderRow::builder()
+        .use_markup(false)
+        .title(task)
+        .subtitle(&session.app_id)
+        .build();
+    for (title, value) in [
+        ("Profile", session.profile_id.clone()),
+        (
+            "Started",
+            super::permissions_page::format_local_time(&session.started_at),
+        ),
+    ] {
+        row.add_row(
+            &ActionRow::builder()
+                .use_markup(false)
+                .title(title)
+                .subtitle(value)
+                .build(),
+        );
+    }
+    let end = libadwaita::ButtonRow::builder()
+        .title("End Session…")
+        .build();
+    end.add_css_class("destructive-action");
+    let id = session.session_id.clone();
+    let message = format!("Stop the task \"{task}\" for {}?", session.app_id);
+    end.connect_activated(move |button| {
+        confirm_kill_session(
+            &id,
+            &message,
+            sender.clone(),
+            button.root().and_downcast::<gtk4::Window>().as_ref(),
+        );
+    });
+    row.add_row(&end);
+    row
 }
 
 fn confirm_kill_session(
     session_id: &str,
+    message: &str,
     sender: ComponentSender<ActivityPage>,
     window: Option<&gtk4::Window>,
 ) {
     let dialog = AlertDialog::builder()
         .heading("End Session?")
-        .body("This immediately stops the selected app session.")
+        .body(message)
+        .body_use_markup(false)
         .build();
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("kill", "End Session");
@@ -156,6 +183,7 @@ fn confirm_kill_session(
     dialog.set_close_response("cancel");
 
     let session_id = session_id.to_string();
+    let parent = window.cloned();
     dialog.connect_response(None, move |_, response| {
         if response != "kill" {
             return;
@@ -171,6 +199,14 @@ fn confirm_kill_session(
             });
         if let Err(reason) = result {
             tracing::error!(%session_id, %reason, "failed to kill session");
+            let error = AlertDialog::builder()
+                .heading("Could Not End Session")
+                .body(&reason)
+                .body_use_markup(false)
+                .build();
+            error.add_response("close", "Close");
+            error.set_close_response("close");
+            error.present(parent.as_ref());
         }
         sender.input(ActivityMsg::Refresh);
     });

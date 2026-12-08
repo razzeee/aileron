@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use aileron_varlink::aileron_Models::OciRuntimeImage;
 use gtk4::prelude::*;
-use gtk4::{Box, Button, Label, ListBox, Orientation};
+use gtk4::{Label, ListBox};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
@@ -63,19 +63,22 @@ impl SimpleComponent for RuntimesPage {
 
 fn build_page(page: &PreferencesPage) -> Rc<RuntimeView> {
     let group = PreferencesGroup::new();
-    group.set_title("Runtime Images");
-    group.set_description(Some("Profiles share these local engines to run models."));
-
-    let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-    actions.set_halign(gtk4::Align::End);
-    actions.set_valign(gtk4::Align::Center);
-    let prune_button = Button::with_label("Remove unused");
-    prune_button.set_valign(gtk4::Align::Center);
-    prune_button.set_tooltip_text(Some(
-        "Remove Aileron runtime images that are not used by any installed profile.",
+    group.set_title("Installed Engines");
+    group.set_description(Some(
+        "Profiles can share an engine. Open one to see which profiles use it.",
     ));
-    actions.append(&prune_button);
-    group.set_header_suffix(Some(&actions));
+
+    let storage = PreferencesGroup::builder().title("Storage").build();
+    let cache = ActionRow::builder()
+        .title("Shared Download Cache")
+        .visible(false)
+        .build();
+    storage.add(&cache);
+    let prune_button = libadwaita::ButtonRow::builder()
+        .title("Remove Unused Runtime Images…")
+        .start_icon_name("edit-clear-all-symbolic")
+        .build();
+    storage.add(&prune_button);
 
     let list_box = ListBox::new();
     list_box.set_selection_mode(gtk4::SelectionMode::None);
@@ -84,18 +87,20 @@ fn build_page(page: &PreferencesPage) -> Rc<RuntimeView> {
     group.add(&list_box);
     let list_box = Rc::new(RuntimeView {
         rows: LiveList::new(&list_box),
+        cache,
         generation: RefreshGeneration::default(),
     });
 
     {
         let list_box = list_box.clone();
-        prune_button.connect_clicked(move |btn| {
+        prune_button.connect_activated(move |btn| {
             let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             confirm_prune_unused_runtime_images(&list_box, window.as_ref());
         });
     }
 
     page.add(&group);
+    page.add(&storage);
     list_box
 }
 
@@ -142,6 +147,7 @@ fn refresh_runtime_images(list_box: &Rc<RuntimeView>) {
 
 fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList, String>) {
     let mut items = Vec::new();
+    list_box.cache.set_visible(false);
     match result {
         Ok(RuntimeList {
             images,
@@ -149,21 +155,15 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
             cache_bytes,
         }) => {
             if let Some(bytes) = cache_bytes.filter(|bytes| *bytes > 0) {
-                items.push((
-                    RuntimeKey::Message("cache"),
-                    RuntimeItem::Message(
-                        format!("Shared download cache: {}", super::format_bytes(bytes)),
-                        String::new(),
-                    ),
-                ));
+                list_box.cache.set_subtitle(&super::format_bytes(bytes));
+                list_box.cache.set_visible(true);
             }
             if images.is_empty() {
                 items.push((
                     RuntimeKey::Message("empty"),
                     RuntimeItem::Message(
                         "No runtime images installed".into(),
-                        "Runtime images appear here after Aileron pulls a labeled OCI image."
-                            .into(),
+                        "Aileron downloads the runtime a profile needs when you install it.".into(),
                     ),
                 ));
             }
@@ -218,6 +218,7 @@ fn runtime_list_should_refresh(has_pending_update_check: bool, has_active_downlo
 
 struct RuntimeView {
     rows: LiveList<RuntimeRow, RuntimeKey>,
+    cache: ActionRow,
     generation: RefreshGeneration,
 }
 
@@ -239,9 +240,11 @@ enum RuntimeItem {
 enum RuntimeRow {
     Message(ActionRow),
     Image {
-        metadata: Label,
-        update: Button,
-        remove: Button,
+        row: libadwaita::ExpanderRow,
+        size: Label,
+        profiles: ActionRow,
+        update: libadwaita::ButtonRow,
+        remove: libadwaita::ButtonRow,
         fallback: Rc<std::cell::Cell<bool>>,
     },
 }
@@ -263,7 +266,9 @@ impl RuntimeView {
                 }
                 (
                     RuntimeRow::Image {
-                        metadata,
+                        row,
+                        size,
+                        profiles,
                         update,
                         remove,
                         fallback,
@@ -271,15 +276,19 @@ impl RuntimeView {
                     RuntimeItem::Image(image, download),
                 ) => {
                     fallback.set(image.removable_fallback == Some(true));
-                    metadata.set_label(&runtime_metadata(image, download.as_deref()));
-                    let profiles = (!image.used_by_profiles.is_empty())
-                        .then(|| image.used_by_profiles.join("\n"));
-                    metadata.set_tooltip_text(profiles.as_deref());
+                    row.set_subtitle(&runtime_metadata(image, download.as_deref()));
+                    size.set_label(&super::installed_size(image.size_bytes));
+                    profiles.set_visible(!image.used_by_profiles.is_empty());
+                    profiles.set_subtitle(&image.used_by_profiles.join("\n"));
                     let updating = download.is_some() || image.update_status == "updating";
                     update.set_visible(runtime_update_action_visible(image, updating));
-                    let label = if updating { "Updating" } else { "Update" };
-                    if update.label().as_deref() != Some(label) {
-                        update.set_label(label);
+                    let label = if updating {
+                        "Updating…"
+                    } else {
+                        "Update Image"
+                    };
+                    if update.title() != label {
+                        update.set_title(label);
                     }
                     update.set_sensitive(!updating);
                     remove
@@ -295,63 +304,56 @@ fn create_image_row(
     list_box: &Rc<RuntimeView>,
     image: &OciRuntimeImage,
 ) -> (gtk4::ListBoxRow, RuntimeRow) {
-    let row = Box::new(Orientation::Horizontal, 18);
-    row.set_margin_top(12);
-    row.set_margin_bottom(12);
-    row.set_margin_start(14);
-    row.set_margin_end(14);
-
-    let details = Box::new(Orientation::Vertical, 5);
-    details.set_hexpand(true);
-
-    let variant = if image.variant.is_empty() {
-        "unknown".to_string()
+    let engine = if image.runtime_id.is_empty() {
+        runtime_ref_label(&image.image_ref)
     } else {
-        image.variant.clone()
+        &image.runtime_id
     };
-
-    let title = Label::new(Some(&format!("{} ({variant})", image.runtime_id)));
-    title.set_xalign(0.0);
-    title.add_css_class("heading");
-    details.append(&title);
-
-    let image_ref = Label::new(Some(runtime_ref_label(&image.image_ref)));
-    image_ref.set_tooltip_text(Some(&image.image_ref));
-    image_ref.set_xalign(0.0);
-    image_ref.set_wrap(true);
-    image_ref.set_wrap_mode(gtk4::pango::WrapMode::Char);
-    image_ref.add_css_class("dim-label");
-    details.append(&image_ref);
-
-    let metadata = Label::new(None);
-    metadata.set_xalign(0.0);
-    metadata.set_wrap(true);
-    metadata.add_css_class("dim-label");
-    details.append(&metadata);
-
-    row.append(&details);
-
-    let actions = Box::new(Orientation::Horizontal, 8);
-    actions.set_valign(gtk4::Align::Center);
-    actions.set_halign(gtk4::Align::End);
-
-    let update = Button::with_label("Update");
-    update.add_css_class("suggested-action");
+    let variant = match image.variant.as_str() {
+        "cpu" => "CPU",
+        "vulkan" => "Vulkan",
+        "cuda" => "CUDA",
+        "" => "Unknown variant",
+        other => other,
+    };
+    let row = libadwaita::ExpanderRow::builder()
+        .use_markup(false)
+        .title(format!("{engine} ({variant})"))
+        .build();
+    let size = Label::new(None);
+    size.add_css_class("numeric");
+    row.add_suffix(&size);
+    let profiles = ActionRow::builder()
+        .title("Used by Profiles")
+        .use_markup(false)
+        .build();
+    row.add_row(&profiles);
+    let reference = ActionRow::builder()
+        .title("Image Reference")
+        .use_markup(false)
+        .subtitle(&image.image_ref)
+        .build();
+    row.add_row(&reference);
+    let update = libadwaita::ButtonRow::builder()
+        .title("Update Image")
+        .build();
     let weak = Rc::downgrade(list_box);
     let image_ref = image.image_ref.clone();
-    update.connect_clicked(move |btn| {
+    update.connect_activated(move |btn| {
         if let Some(view) = weak.upgrade() {
             btn.set_sensitive(false);
             update_runtime_image(&view, &image_ref);
         }
     });
-    let remove = Button::with_label("Remove");
+    let remove = libadwaita::ButtonRow::builder()
+        .title("Remove Image…")
+        .build();
     remove.add_css_class("destructive-action");
     let weak = Rc::downgrade(list_box);
     let id = image.image_id.clone();
     let fallback = Rc::new(std::cell::Cell::new(false));
     let current_fallback = fallback.clone();
-    remove.connect_clicked(move |btn| {
+    remove.connect_activated(move |btn| {
         if let Some(view) = weak.upgrade() {
             confirm_remove_runtime_image(
                 &view,
@@ -361,13 +363,14 @@ fn create_image_row(
             );
         }
     });
-    actions.append(&update);
-    actions.append(&remove);
-    row.append(&actions);
+    row.add_row(&update);
+    row.add_row(&remove);
     (
-        gtk4::ListBoxRow::builder().child(&row).build(),
+        row.clone().upcast(),
         RuntimeRow::Image {
-            metadata,
+            row,
+            size,
+            profiles,
             update,
             remove,
             fallback,
@@ -399,11 +402,7 @@ fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> S
         runtime_status_label(&image.update_status, &image.image_ref).to_string()
     };
 
-    format!(
-        "{} · {} · {usage} · {status}",
-        super::installed_size(image.size_bytes),
-        source_label(&image.source),
-    )
+    format!("{} · {usage} · {status}", source_label(&image.source))
 }
 
 fn runtime_update_action_visible(image: &OciRuntimeImage, has_active_download: bool) -> bool {
@@ -679,9 +678,15 @@ mod tests {
         let rows = &view.rows.list;
         let first_row = rows.row_at_index(0).unwrap();
         let second_row = rows.row_at_index(1).unwrap();
+        let expanded = first_row
+            .clone()
+            .downcast::<libadwaita::ExpanderRow>()
+            .unwrap();
+        expanded.set_expanded(true);
         refresh();
         assert_eq!(rows.row_at_index(0).unwrap(), first_row);
         assert_eq!(rows.row_at_index(1).unwrap(), second_row);
+        assert!(expanded.is_expanded());
     }
 
     #[test]

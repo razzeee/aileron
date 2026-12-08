@@ -1,12 +1,12 @@
-use super::{OperationQueue, RefreshGeneration};
+use super::{LiveList, OperationQueue, RefreshGeneration};
 use aileron_varlink::aileron_Permissions::{AppPermission, VarlinkClient, VarlinkClientInterface};
 use chrono::{DateTime, Local, TimeZone};
 use gtk4::ListBox;
 use gtk4::prelude::*;
 use libadwaita::prelude::*;
-use libadwaita::{ActionRow, AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
+use libadwaita::{AlertDialog, PreferencesGroup, PreferencesPage, SwitchRow};
 use relm4::{ComponentParts, ComponentSender, SimpleComponent};
-use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 pub struct PermissionsPage;
 
@@ -15,18 +15,22 @@ pub enum PermissionsMsg {
     Refresh,
 }
 
-type PermissionKey = (String, String);
-
 struct PermissionRow {
     widget: SwitchRow,
     handler: glib::SignalHandlerId,
 }
 
 pub struct PermissionsWidgets {
-    rows: RefCell<HashMap<PermissionKey, PermissionRow>>,
-    list_box: ListBox,
+    apps: RefCell<BTreeMap<String, AppGroup>>,
+    content: gtk4::Box,
+    status: libadwaita::StatusPage,
     refresh: RefreshGeneration,
     operations: OperationQueue,
+}
+
+struct AppGroup {
+    group: PreferencesGroup,
+    rows: LiveList<PermissionRow>,
 }
 
 impl SimpleComponent for PermissionsPage {
@@ -45,16 +49,13 @@ impl SimpleComponent for PermissionsPage {
         page: Self::Root,
         sender: ComponentSender<Self>,
     ) -> ComponentParts<Self> {
-        let list_box = build_page(&page);
-        list_box.connect_map(move |_| sender.input(PermissionsMsg::Refresh));
+        let widgets = build_page(&page);
+        widgets
+            .content
+            .connect_map(move |_| sender.input(PermissionsMsg::Refresh));
         ComponentParts {
             model: PermissionsPage,
-            widgets: Rc::new(PermissionsWidgets {
-                rows: RefCell::default(),
-                list_box,
-                refresh: RefreshGeneration::default(),
-                operations: OperationQueue::default(),
-            }),
+            widgets,
         }
     }
 
@@ -63,19 +64,24 @@ impl SimpleComponent for PermissionsPage {
     }
 }
 
-fn build_page(page: &PreferencesPage) -> ListBox {
+fn build_page(page: &PreferencesPage) -> Rc<PermissionsWidgets> {
     let group = PreferencesGroup::new();
-    group.set_title("App permissions");
-    group.set_description(Some("Choose which model capabilities each app can use."));
-
-    let list_box = ListBox::new();
-    list_box.set_selection_mode(gtk4::SelectionMode::None);
-    list_box.add_css_class("boxed-list");
-
-    group.add(&list_box);
-
+    let content = gtk4::Box::new(gtk4::Orientation::Vertical, 24);
+    let status = libadwaita::StatusPage::builder()
+        .icon_name("system-lock-screen-symbolic")
+        .title("Loading Permissions")
+        .build();
+    status.add_css_class("compact");
+    content.append(&status);
+    group.add(&content);
     page.add(&group);
-    list_box
+    Rc::new(PermissionsWidgets {
+        apps: RefCell::default(),
+        content,
+        status,
+        refresh: RefreshGeneration::default(),
+        operations: OperationQueue::default(),
+    })
 }
 
 fn permissions_client() -> anyhow::Result<VarlinkClient> {
@@ -89,7 +95,7 @@ impl PermissionsWidgets {
         let generation = self.refresh.begin();
         let page = Rc::clone(self);
         self.operations.submit(async move {
-            if !page.refresh.is_current(generation) || !page.list_box.is_mapped() {
+            if !page.refresh.is_current(generation) || !page.content.is_mapped() {
                 return;
             }
             let result = gio::spawn_blocking(|| {
@@ -100,80 +106,101 @@ impl PermissionsWidgets {
             })
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not load permissions.")));
-            if page.refresh.is_current(generation) && page.list_box.is_mapped() {
+            if page.refresh.is_current(generation) && page.content.is_mapped() {
                 page.render(result);
             }
         });
     }
 
     fn render(self: &Rc<Self>, result: anyhow::Result<Vec<AppPermission>>) {
-        let permissions = match result {
+        let mut permissions = match result {
             Ok(permissions) if !permissions.is_empty() => permissions,
             other => {
-                let row = ActionRow::new();
+                let row = &self.status;
                 match other {
                     Ok(_) => {
-                        row.set_title("No permissions recorded");
-                        row.set_subtitle(
-                            "App decisions appear here after you respond to a permission request.",
-                        );
+                        row.set_title("No App Decisions Yet");
+                        row.set_description(Some(
+                            "Apps appear here after you respond to a permission request.",
+                        ));
                     }
                     Err(error) => {
-                        row.set_title("Permissions unavailable");
-                        row.set_use_markup(false);
-                        row.set_subtitle(&error.to_string());
+                        row.set_title("Permissions Unavailable");
+                        row.set_description(Some(&glib::markup_escape_text(&error.to_string())));
                     }
                 }
-                self.list_box.set_placeholder(Some(&row));
                 Vec::new()
             }
         };
-        let mut old = self.rows.take();
-        let mut rows = self.rows.borrow_mut();
-        for perm in permissions {
-            let key = (perm.app_id, perm.capability);
-            let row = old.remove(&key).unwrap_or_else(|| {
-                let row = self.create_row(&key);
-                self.list_box.append(&row.widget);
-                row
+        permissions.sort_by(|a, b| (&a.app_id, &a.capability).cmp(&(&b.app_id, &b.capability)));
+        self.status.set_visible(permissions.is_empty());
+        let mut old = self.apps.take();
+        let mut apps = self.apps.borrow_mut();
+        let mut previous: gtk4::Widget = self.status.clone().upcast();
+        let installed_apps = std::cell::OnceCell::new();
+        for decisions in permissions.chunk_by(|a, b| a.app_id == b.app_id) {
+            let id = &decisions[0].app_id;
+            let app = old.remove(id).unwrap_or_else(|| {
+                let group = PreferencesGroup::new();
+                let desktop_id = format!("{id}.desktop");
+                let info = installed_apps
+                    .get_or_init(gio::AppInfo::all)
+                    .iter()
+                    .find(|app| app.id().as_deref() == Some(desktop_id.as_str()));
+                if let Some(info) = info {
+                    group.set_title(&info.display_name());
+                    group.set_description(Some(id));
+                } else {
+                    group.set_title(id);
+                }
+                let list = ListBox::builder()
+                    .css_classes(["boxed-list"])
+                    .selection_mode(gtk4::SelectionMode::None)
+                    .build();
+                group.add(&list);
+                self.content.insert_child_after(&group, Some(&previous));
+                AppGroup {
+                    group,
+                    rows: LiveList::new(&list),
+                }
             });
-            row.widget.block_signal(&row.handler);
-            row.widget.set_active(perm.allowed);
-            row.widget.unblock_signal(&row.handler);
-            let subtitle = match perm.last_used {
-                Some(time) => format!(
-                    "{} — last used (local): {}",
-                    key.0,
-                    format_local_time(&time)
-                ),
-                None => key.0.clone(),
-            };
-            row.widget.set_subtitle(&subtitle);
-            rows.insert(key, row);
+            let items = decisions
+                .iter()
+                .map(|p| (p.capability.clone(), p))
+                .collect();
+            app.rows.refresh(
+                items,
+                |perm| {
+                    let row = self.create_row(&perm.app_id, &perm.capability);
+                    (row.widget.clone().upcast(), row)
+                },
+                |row, perm| {
+                    row.widget.block_signal(&row.handler);
+                    row.widget.set_active(perm.allowed);
+                    row.widget.unblock_signal(&row.handler);
+                    let last_used = perm
+                        .last_used
+                        .as_ref()
+                        .map(|t| format!("Last used {}", format_local_time(t)))
+                        .unwrap_or_default();
+                    row.widget.set_subtitle(&last_used);
+                },
+            );
+            previous = app.group.clone().upcast();
+            apps.insert(id.clone(), app);
         }
-        for row in old.into_values() {
-            self.list_box.remove(&row.widget);
+        for app in old.into_values() {
+            self.content.remove(&app.group);
         }
     }
 
-    fn create_row(self: &Rc<Self>, key: &PermissionKey) -> PermissionRow {
-        let (app_id, capability) = key.clone();
+    fn create_row(self: &Rc<Self>, app_id: &str, capability: &str) -> PermissionRow {
         let widget = SwitchRow::builder()
             .use_markup(false)
-            .title(match capability.as_str() {
-                "language.generate" => "Generate text",
-                "language.embed" => "Compute text embeddings",
-                "speech.transcribe" => "Transcribe speech",
-                "speech.translate" => "Translate speech into English",
-                "speech.synthesize" => "Synthesize speech",
-                "vision.image_to_text" => "Generate text from images",
-                "language.audio_input" => "Use audio in language prompts",
-                "vision.detect" => "Detect objects in images",
-                "vision.segment" => "Segment objects in images",
-                "vision.depth" => "Estimate depth in images",
-                other => other,
-            })
+            .title(capability_label(capability))
             .build();
+        let app_id = app_id.to_owned();
+        let capability = capability.to_owned();
         let weak = Rc::downgrade(self);
         let handler = widget.connect_active_notify(move |switch| {
             if let Some(page) = weak.upgrade() {
@@ -184,7 +211,7 @@ impl PermissionsWidgets {
     }
 
     fn set_permission(self: &Rc<Self>, app_id: String, capability: String, allowed: bool) {
-        let list = self.list_box.clone();
+        let list = self.content.clone();
         self.operations.submit(async move {
             let result = gio::spawn_blocking(move || -> anyhow::Result<()> {
                 permissions_client()?
@@ -208,7 +235,23 @@ impl PermissionsWidgets {
     }
 }
 
-fn format_local_time(timestamp: &str) -> String {
+fn capability_label(capability: &str) -> &str {
+    match capability {
+        "language.generate" => "Generate text",
+        "language.embed" => "Compute text embeddings",
+        "speech.transcribe" => "Transcribe speech",
+        "speech.translate" => "Translate speech into English",
+        "speech.synthesize" => "Synthesize speech",
+        "vision.image_to_text" => "Generate text from images",
+        "language.audio_input" => "Use audio in language prompts",
+        "vision.detect" => "Detect objects in images",
+        "vision.segment" => "Segment objects in images",
+        "vision.depth" => "Estimate depth in images",
+        other => other,
+    }
+}
+
+pub(super) fn format_local_time(timestamp: &str) -> String {
     format_time_in(timestamp, &Local).unwrap_or_else(|| timestamp.to_string())
 }
 
@@ -237,14 +280,9 @@ mod tests {
     #[ignore = "requires a graphical session"]
     fn reloading_decisions_preserves_keyboard_focus() {
         libadwaita::init().unwrap();
-        let list_box = ListBox::new();
-        let window = gtk4::Window::builder().child(&list_box).build();
-        let page = Rc::new(PermissionsWidgets {
-            rows: RefCell::default(),
-            list_box,
-            refresh: RefreshGeneration::default(),
-            operations: OperationQueue::default(),
-        });
+        let view = PreferencesPage::new();
+        let window = gtk4::Window::builder().child(&view).build();
+        let page = build_page(&view);
         let decision = |app: &str, allowed| AppPermission {
             app_id: app.into(),
             capability: "language.generate".into(),
@@ -253,22 +291,29 @@ mod tests {
         };
         page.render(Ok(vec![decision("A", true), decision("B", false)]));
         window.present();
-        let row = page.list_box.row_at_index(1).unwrap();
+        let first = |id: &str| page.apps.borrow()[id].rows.list.row_at_index(0).unwrap();
+        let row = first("B");
         assert!(row.grab_focus());
         let focus = gtk4::prelude::RootExt::focus(&window).unwrap();
         page.render(Ok(vec![decision("B", true), decision("A", false)]));
-        assert_eq!(gtk4::prelude::RootExt::focus(&window), Some(focus));
-        assert_eq!(page.list_box.row_at_index(1), Some(row.clone()));
+        assert_eq!(gtk4::prelude::RootExt::focus(&window), Some(focus.clone()));
+        assert_eq!(first("B"), row);
         assert!(row.downcast::<SwitchRow>().unwrap().is_active());
-        assert!(
-            !page
-                .list_box
-                .row_at_index(0)
-                .unwrap()
-                .downcast::<SwitchRow>()
-                .unwrap()
-                .is_active()
-        );
+        assert!(!first("A").downcast::<SwitchRow>().unwrap().is_active());
+        let mut speech = decision("B", false);
+        speech.capability = "speech.transcribe".into();
+        page.render(Ok(vec![speech, decision("B", true)]));
+        assert!(!page.apps.borrow().contains_key("A"));
+        assert!(page.apps.borrow()["B"].rows.list.row_at_index(1).is_some());
+        assert_eq!(gtk4::prelude::RootExt::focus(&window), Some(focus));
+        page.render(Ok(Vec::new()));
+        assert!(page.apps.borrow().is_empty());
+        assert!(page.status.is_visible());
+        page.render(Err(anyhow::anyhow!("Daemon unavailable")));
+        assert_eq!(page.status.title(), "Permissions Unavailable");
+        page.render(Ok(vec![decision("A", true)]));
+        assert!(!page.status.is_visible());
+        assert!(first("A").downcast::<SwitchRow>().unwrap().is_active());
         window.close();
     }
 

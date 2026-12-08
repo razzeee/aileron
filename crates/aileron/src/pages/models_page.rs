@@ -6,9 +6,7 @@ use std::rc::Rc;
 use aileron_varlink::SUPPORTED_USE_CASES as USE_CASES;
 use aileron_varlink::aileron_Models::UseCaseConflict;
 use gtk4::prelude::*;
-use gtk4::{
-    Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, ScrolledWindow, SearchEntry,
-};
+use gtk4::{Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, SearchEntry};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, AlertDialog, EntryRow, PreferencesGroup, PreferencesPage};
 
@@ -26,28 +24,17 @@ pub fn build_pages(
     let installed_page = PreferencesPage::new();
 
     let models_group = PreferencesGroup::new();
-    models_group.set_title("Installed Profiles");
-
-    let import_button = Button::with_label("Add From URL…");
-    models_group.set_header_suffix(Some(&import_button));
-
-    let list_box = ListBox::new();
-    list_box.set_selection_mode(gtk4::SelectionMode::None);
-    list_box.add_css_class("boxed-list");
+    let profile_groups = Box::new(Orientation::Vertical, 24);
+    models_group.add(&profile_groups);
+    let import_button = libadwaita::ButtonRow::builder()
+        .title("Add From URL…")
+        .start_icon_name("insert-link-symbolic")
+        .build();
 
     let readiness_group = PreferencesGroup::new();
-    readiness_group.set_title("Task Readiness");
-    readiness_group.set_description(Some(
-        "Install and assign one profile for each task you want apps to use.",
-    ));
-
-    let readiness_box = ListBox::new();
-    readiness_box.set_selection_mode(gtk4::SelectionMode::None);
-    readiness_box.add_css_class("boxed-list");
+    let readiness_box = Box::new(Orientation::Vertical, 24);
 
     let library_group = PreferencesGroup::new();
-    library_group.set_title("Find a Profile");
-    library_group.set_description(Some("Best fits for this computer appear first."));
 
     let library_box = ListBox::new();
     library_box.set_selection_mode(gtk4::SelectionMode::None);
@@ -84,19 +71,14 @@ pub fn build_pages(
     ));
     library_page.add_controller(shortcuts);
 
-    let library_type = DropDown::from_strings(&["All", "Text", "Vision", "Speech", "Runtime"]);
+    let library_type =
+        DropDown::from_strings(&["All types", "Text", "Vision", "Speech", "Runtime"]);
     library_type.set_tooltip_text(Some("Filter profiles by type"));
-
-    let library_filters = Box::new(Orientation::Horizontal, 12);
-    library_filters.append(&library_search);
-    let type_label = Label::new(Some("Type"));
-    type_label.set_mnemonic_widget(Some(&library_type));
-    library_filters.append(&type_label);
-    library_filters.append(&library_type);
+    library_type.update_property(&[gtk4::accessible::Property::Label("Profile type")]);
 
     let lists = ModelLists {
         downloads,
-        profiles: list_box.clone(),
+        profiles: profile_groups.clone(),
         readiness: readiness_box.clone(),
         readiness_refresh_generation: RefreshGeneration::default(),
         library: library_box.clone(),
@@ -120,7 +102,7 @@ pub fn build_pages(
 
     {
         let lists = lists.clone();
-        import_button.connect_clicked(move |btn| {
+        import_button.connect_activated(move |btn| {
             let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
             show_url_install_dialog(window.as_ref(), lists.clone());
         });
@@ -148,22 +130,33 @@ pub fn build_pages(
 
     readiness_group.add(&readiness_box);
     tasks_page.add(&readiness_group);
-    let library_content = Box::new(Orientation::Vertical, 12);
-    library_content.append(&library_filters);
-    library_content.append(&library_box);
-    library_group.add(&library_content);
+    let search_group = PreferencesGroup::new();
+    search_group.add(&library_search);
+    library_page.add(&search_group);
+    library_group.set_title("Profiles by Fit");
+    library_group.set_header_suffix(Some(&library_type));
+    library_group.add(&library_box);
     library_page.add(&library_group);
-    models_group.add(&list_box);
     installed_page.add(&models_group);
+    let add = PreferencesGroup::builder().title("Add Profiles").build();
+    let browse = ActionRow::builder()
+        .title("Browse Profile Library")
+        .activatable(true)
+        .action_name("win.visit")
+        .action_target(&"library".to_variant())
+        .build();
+    browse.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    add.add(&browse);
+    add.add(&import_button);
+    installed_page.add(&add);
     let cleanup_group = PreferencesGroup::new();
+    cleanup_group.set_title("Storage");
     let cleanup = ActionRow::new();
-    cleanup.set_title("Unused Models");
+    cleanup.set_title("Remove Unused Models…");
     cleanup.set_subtitle("Reclaim space from model files no installed profile uses.");
-    let remove = Button::with_label("Remove unused…");
-    remove.set_valign(gtk4::Align::Center);
-    cleanup.add_suffix(&remove);
-    cleanup.set_activatable_widget(Some(&remove));
-    remove.connect_clicked(|button| {
+    cleanup.set_activatable(true);
+    cleanup.add_suffix(&gtk4::Image::from_icon_name("edit-clear-all-symbolic"));
+    cleanup.connect_activated(|button| {
         let window = button.root().and_downcast::<gtk4::Window>();
         let dialog = AlertDialog::builder()
             .heading("Remove unused models?")
@@ -208,8 +201,8 @@ pub fn build_pages(
 #[derive(Clone)]
 struct ModelLists {
     downloads: relm4::Sender<DownloadsMsg>,
-    profiles: ListBox,
-    readiness: ListBox,
+    profiles: Box,
+    readiness: Box,
     readiness_refresh_generation: RefreshGeneration,
     library: ListBox,
     library_profiles: Rc<RefCell<Option<Vec<aileron_varlink::aileron_Models::CatalogProfileInfo>>>>,
@@ -503,17 +496,31 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         .peekable();
 
     if matching_profiles.peek().is_none() {
-        let row = ActionRow::new();
-        row.set_title("No matching profiles");
-        row.set_subtitle("Try a different search or profile type.");
-        library.append(&row);
+        let empty = libadwaita::StatusPage::builder()
+            .icon_name("system-search-symbolic")
+            .title("No Matching Profiles")
+            .description("Try another model name or select a different profile type.")
+            .build();
+        empty.add_css_class("compact");
+        library.append(
+            &gtk4::ListBoxRow::builder()
+                .activatable(false)
+                .child(&empty)
+                .build(),
+        );
         return;
     }
 
     for profile in matching_profiles.by_ref().take(limit - offset).cloned() {
         let row = ActionRow::new();
         row.set_use_markup(false);
-        row.set_title(&profile.profile_id);
+        let name = profile.llmfit_model_id.trim();
+        let (source, model_name) = name.rsplit_once('/').unwrap_or(("", name));
+        row.set_title(if model_name.is_empty() {
+            &profile.profile_id
+        } else {
+            model_name
+        });
         let recommendation_reason = profile.recommendation_reason.clone();
         let recommended = if profile.installing {
             "Installing"
@@ -524,13 +531,21 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
             .filter(|_| !profile.installing)
             .map(|score| format!(" ({score})"))
             .unwrap_or_default();
-        row.set_subtitle(&format!(
-            "{} · {}{} · {}",
-            model_kind(&profile.runtime_id, &profile.use_cases),
-            recommended,
-            score,
-            format_size(profile.disk_size_gb)
-        ));
+        let kind = model_kind(&profile.runtime_id, &profile.use_cases);
+        let identity = [
+            source,
+            kind,
+            profile.quantization.as_deref().unwrap_or_default(),
+        ]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+        row.set_subtitle(&format!("{identity}\n{recommended}{score}"));
+        let size = Label::new(Some(&format_size(profile.disk_size_gb)));
+        size.add_css_class("numeric");
+        size.set_tooltip_text(Some("Install size"));
+        row.add_suffix(&size);
         row.set_tooltip_text(Some(&recommendation_reason));
 
         let score_components = profile.score_components.unwrap_or({
@@ -584,7 +599,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         let lists = lists.clone();
         row.connect_activated(move |row| {
             let window = row.root().and_downcast::<gtk4::Window>();
-            show_catalog_profile_details(window.as_ref(), &details, &lists);
+            show_catalog_profile_details(window.as_ref(), &row.title(), &details, &lists);
         });
         library.append(&row);
     }
@@ -607,6 +622,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
 
 fn show_catalog_profile_details(
     window: Option<&gtk4::Window>,
+    model_name: &str,
     details: &CatalogProfileDetails,
     lists: &ModelLists,
 ) {
@@ -649,6 +665,7 @@ fn show_catalog_profile_details(
     let list = ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.add_css_class("boxed-list");
+    add_detail_row(&list, "Profile", &details.profile_id);
     add_detail_row(&list, "Model", &details.model_id);
     if !details.llmfit_provider.is_empty() {
         add_detail_row(&list, "Provider", &details.llmfit_provider);
@@ -752,10 +769,12 @@ fn show_catalog_profile_details(
         add_detail_row(&list, "Fit notes", &fit_notes);
     }
 
-    let technical = PreferencesGroup::builder()
+    let technical = PreferencesGroup::new();
+    let disclosure = libadwaita::ExpanderRow::builder()
         .title("Technical Details")
         .build();
-    technical.add(&list);
+    disclosure.add_row(&list);
+    technical.add(&disclosure);
     page.add(&technical);
     let toolbar = libadwaita::ToolbarView::new();
     toolbar.add_top_bar(&libadwaita::HeaderBar::new());
@@ -774,7 +793,7 @@ fn show_catalog_profile_details(
         .build();
     toolbar.add_bottom_bar(&install);
     let dialog = libadwaita::Dialog::builder()
-        .title(&details.profile_id)
+        .title(model_name)
         .content_width(520)
         .content_height(560)
         .child(&toolbar)
@@ -821,6 +840,26 @@ fn show_catalog_profile_details(
 }
 
 fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails) {
+    let page = PreferencesPage::new();
+    let tasks = PreferencesGroup::builder().title("Tasks").build();
+    for (title, ids) in [
+        ("Assigned", &details.assigned_use_cases),
+        ("Supported", &details.use_cases),
+    ] {
+        let names = ids
+            .iter()
+            .map(|id| task_name(id))
+            .collect::<Vec<_>>()
+            .join(", ");
+        tasks.add(
+            &ActionRow::builder()
+                .title(title)
+                .use_markup(false)
+                .subtitle(if names.is_empty() { "None" } else { &names })
+                .build(),
+        );
+    }
+    page.add(&tasks);
     let list = ListBox::new();
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.add_css_class("boxed-list");
@@ -841,20 +880,22 @@ fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails)
         &join_or_none(&details.assigned_use_cases),
     );
 
-    let scrolled = ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Never)
-        .min_content_height(260)
-        .max_content_height(420)
-        .child(&list)
+    let technical = PreferencesGroup::new();
+    let disclosure = libadwaita::ExpanderRow::builder()
+        .title("Technical Details")
         .build();
-
-    let dialog = AlertDialog::builder()
-        .heading(&details.profile_id)
-        .body("Profile metadata and runtime wiring.")
+    disclosure.add_row(&list);
+    technical.add(&disclosure);
+    page.add(&technical);
+    let toolbar = libadwaita::ToolbarView::new();
+    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    let dialog = libadwaita::Dialog::builder()
+        .title(&details.profile_id)
+        .content_width(480)
+        .content_height(420)
+        .child(&toolbar)
         .build();
-    dialog.add_response("ok", "OK");
-    dialog.set_default_response(Some("ok"));
-    dialog.set_extra_child(Some(&scrolled));
     dialog.present(window);
 }
 
@@ -1081,8 +1122,8 @@ fn format_size(gb: f64) -> String {
 fn assignment_count(use_cases: &[String]) -> String {
     match use_cases.len() {
         0 => "Unassigned".to_string(),
-        1 => "1 use-case".to_string(),
-        n => format!("{n} use-cases"),
+        1 => "1 task".to_string(),
+        n => format!("{n} tasks"),
     }
 }
 
@@ -1335,7 +1376,9 @@ fn refresh_readiness_list(lists: &ModelLists) {
     let row = ActionRow::new();
     row.set_title("Loading tasks");
     row.set_subtitle("Checking installed and recommended profiles.");
-    list_box.append(&row);
+    let loading = PreferencesGroup::new();
+    loading.add(&row);
+    list_box.append(&loading);
 
     let lists = lists.clone();
     glib::spawn_future_local(async move {
@@ -1393,7 +1436,9 @@ fn render_readiness_list(
             let lists = lists.clone();
             retry.connect_clicked(move |_| refresh_readiness_list(&lists));
             row.add_suffix(&retry);
-            list_box.append(&row);
+            let error = PreferencesGroup::new();
+            error.add(&row);
+            list_box.append(&error);
             return;
         }
     };
@@ -1454,18 +1499,18 @@ fn render_readiness_list(
                 let row = readiness_row(
                     use_case,
                     "Ready",
-                    "success",
+                    Some(&profile.profile_id),
                     &detail,
                     button,
-                    Some(&action_hint),
+                    Some(&format!("{}: {action_hint}", candidate.profile_id)),
                     Some(&tooltip),
                 );
-                rows.push((readiness_sort_key("Ready"), row));
+                rows.push((readiness_sort_key("Ready"), use_case, row));
             } else {
                 let row = readiness_row(
                     use_case,
                     "Ready",
-                    "success",
+                    Some(&profile.profile_id),
                     &format!(
                         "Assigned to {} · {}",
                         profile.profile_id,
@@ -1475,7 +1520,7 @@ fn render_readiness_list(
                     None,
                     None,
                 );
-                rows.push((readiness_sort_key("Ready"), row));
+                rows.push((readiness_sort_key("Ready"), use_case, row));
             }
             continue;
         }
@@ -1496,13 +1541,13 @@ fn render_readiness_list(
                 let row = readiness_row(
                     use_case,
                     "Installed",
-                    "accent",
+                    Some(&profile.profile_id),
                     &detail,
                     Some(button),
-                    Some(&action_hint),
+                    Some(&format!("{}: {action_hint}", candidate.profile_id)),
                     Some(&tooltip),
                 );
-                rows.push((readiness_sort_key("Installed"), row));
+                rows.push((readiness_sort_key("Installed"), use_case, row));
             } else {
                 let button = Button::with_label("Assign");
                 button.set_valign(gtk4::Align::Center);
@@ -1520,7 +1565,7 @@ fn render_readiness_list(
                 let row = readiness_row(
                     use_case,
                     "Installed",
-                    "accent",
+                    Some(&profile.profile_id),
                     &format!(
                         "Installed: {} · Not assigned",
                         installed_task_summary(profile, &catalog, use_case)
@@ -1529,7 +1574,7 @@ fn render_readiness_list(
                     None,
                     None,
                 );
-                rows.push((readiness_sort_key("Installed"), row));
+                rows.push((readiness_sort_key("Installed"), use_case, row));
             }
             continue;
         }
@@ -1542,10 +1587,7 @@ fn render_readiness_list(
             } else {
                 fit_label(&profile.fit_level, profile.recommended)
             };
-            let detail = format!(
-                "Recommended: {}",
-                task_catalog_summary_with_status(profile, use_case, status)
-            );
+            let detail = task_catalog_metadata(profile, use_case, status);
             let button = Button::with_label("Install");
             button.set_valign(gtk4::Align::Center);
             button.set_sensitive(!profile.installing);
@@ -1563,7 +1605,7 @@ fn render_readiness_list(
                 } else {
                     "Missing"
                 },
-                "warning",
+                Some(&profile.profile_id),
                 &detail,
                 Some(button),
                 None,
@@ -1575,25 +1617,41 @@ fn render_readiness_list(
                 } else {
                     "Missing"
                 }),
+                use_case,
                 row,
             ));
         } else {
             let row = readiness_row(
                 use_case,
                 "Missing",
-                "warning",
-                "No profile in the library advertises this task.",
+                None,
+                "The library has no compatible profile for this task.",
                 None,
                 None,
                 None,
             );
-            rows.push((readiness_sort_key("Missing"), row));
+            rows.push((readiness_sort_key("Missing"), use_case, row));
         }
     }
 
-    rows.sort_by_key(|(sort_key, _)| *sort_key);
-    for (_, row) in rows {
-        list_box.append(&row);
+    rows.sort_by_key(|(sort_key, _, _)| *sort_key);
+    for kind in ["Text", "Speech", "Vision", "Task"] {
+        let group = PreferencesGroup::builder().title(kind).build();
+        let mut count = 0;
+        let mut ready = 0;
+        for (_, task, row) in &rows {
+            if use_case_kind(task) == kind {
+                group.add(row);
+                count += 1;
+                ready += usize::from(assigned.contains(task));
+            }
+        }
+        if count > 0 {
+            let count = Label::new(Some(&format!("{ready} of {count} assigned")));
+            count.add_css_class("dim-label");
+            group.set_header_suffix(Some(&count));
+            list_box.append(&group);
+        }
     }
 }
 
@@ -1604,70 +1662,95 @@ fn readiness_sort_key(status: &str) -> u8 {
 fn readiness_row(
     use_case: &str,
     status: &str,
-    status_style: &str,
+    profile: Option<&str>,
     detail: &str,
     button: Option<Button>,
     action_hint: Option<&str>,
     tooltip: Option<&str>,
-) -> Box {
-    let row = Box::new(Orientation::Horizontal, 12);
-    row.set_margin_top(10);
-    row.set_margin_bottom(10);
-    row.set_margin_start(12);
-    row.set_margin_end(12);
-    row.set_tooltip_text(tooltip);
-
-    let details = Box::new(Orientation::Vertical, 4);
-    details.set_hexpand(true);
-
-    let title = Label::new(Some(task_name(use_case)));
-    title.set_tooltip_text(Some(use_case));
-    title.set_wrap(true);
-    title.set_xalign(0.0);
-    title.add_css_class("heading");
-
-    let status_label = Label::new(Some(status));
-    status_label.add_css_class("caption");
-    status_label.add_css_class("pill");
-    status_label.add_css_class(status_style);
-
-    let subtitle = Label::new(Some(detail));
-    subtitle.set_xalign(0.0);
-    subtitle.set_wrap(true);
-    subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    subtitle.add_css_class("dim-label");
-
-    details.append(&title);
-    status_label.set_halign(gtk4::Align::Start);
-    details.append(&status_label);
-    details.append(&subtitle);
-    row.append(&details);
-
-    if button.is_some() || action_hint.is_some() {
-        let actions = Box::new(Orientation::Vertical, 6);
-        actions.set_valign(gtk4::Align::Center);
-        actions.set_halign(gtk4::Align::End);
-
-        if let Some(action_hint) = action_hint {
-            let hint = Label::new(Some(action_hint));
-            hint.add_css_class("caption");
-            hint.add_css_class("pill");
-            hint.add_css_class("accent");
-            actions.append(&hint);
-        }
-
-        if let Some(button) = button {
-            button.set_valign(gtk4::Align::Center);
-            actions.append(&button);
-        }
-
-        row.append(&actions);
+) -> ActionRow {
+    let row = ActionRow::builder()
+        .title(task_name(use_case))
+        .activatable(true)
+        .use_markup(false)
+        .tooltip_text(use_case)
+        .build();
+    let label = match status {
+        "Ready" => "Assigned",
+        "Installed" => "Profile installed",
+        "Missing" if profile.is_some() => "Not installed",
+        "Missing" => "Unavailable",
+        other => other,
+    };
+    let state = Label::new(Some(label));
+    state.add_css_class("dim-label");
+    row.add_suffix(&state);
+    row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    let details = PreferencesGroup::builder()
+        .title(match status {
+            "Ready" => "Assigned Profile",
+            "Installed" => "Installed Profile",
+            _ => "Recommended Profile",
+        })
+        .build();
+    let recommendation = ActionRow::builder()
+        .use_markup(false)
+        .title(profile.unwrap_or("No compatible profile"))
+        .subtitle(detail)
+        .build();
+    details.add(&recommendation);
+    if let Some(hint) = action_hint {
+        details.add(
+            &ActionRow::builder()
+                .use_markup(false)
+                .title("Alternative Profile")
+                .subtitle(hint)
+                .build(),
+        );
     }
-
+    let page = PreferencesPage::new();
+    page.add(&details);
+    if let Some(reason) = tooltip.filter(|s| !s.trim().is_empty()) {
+        let explanation = PreferencesGroup::builder()
+            .title("About This Recommendation")
+            .build();
+        let text = Label::builder()
+            .label(reason)
+            .wrap(true)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .xalign(0.0)
+            .build();
+        explanation.add(&text);
+        page.add(&explanation);
+    }
+    let toolbar = libadwaita::ToolbarView::new();
+    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    let dialog = libadwaita::Dialog::builder()
+        .title(task_name(use_case))
+        .content_width(460)
+        .content_height(420)
+        .child(&toolbar)
+        .build();
+    if let Some(button) = button {
+        button.add_css_class("suggested-action");
+        button.add_css_class("pill");
+        button.set_halign(gtk4::Align::Center);
+        button.set_margin_top(8);
+        button.set_margin_bottom(12);
+        button.connect_clicked(glib::clone!(
+            #[weak]
+            dialog,
+            move |_| {
+                dialog.close();
+            }
+        ));
+        toolbar.add_bottom_bar(&button);
+    }
+    row.connect_activated(move |row| dialog.present(Some(row)));
     row
 }
 
-fn task_name(task: &str) -> &str {
+pub(super) fn task_name(task: &str) -> &str {
     match task {
         "language.summarize" => "Summarize text",
         "language.translate" => "Translate text",
@@ -2144,9 +2227,9 @@ fn assign_tasks(
 }
 
 fn refresh_model_list(lists: &ModelLists) {
-    let list_box = &lists.profiles;
-    while let Some(child) = list_box.first_child() {
-        list_box.remove(&child);
+    let groups = &lists.profiles;
+    while let Some(child) = groups.first_child() {
+        groups.remove(&child);
     }
 
     use aileron_varlink::aileron_Models::VarlinkClientInterface;
@@ -2155,27 +2238,36 @@ fn refresh_model_list(lists: &ModelLists) {
         Err(e) => {
             let row = ActionRow::new();
             row.set_title(&format!("Error: {e}"));
-            list_box.append(&row);
+            let group = PreferencesGroup::new();
+            group.add(&row);
+            groups.append(&group);
             return;
         }
     };
 
     let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
     match client.list().call() {
-        Ok(reply) => {
+        Ok(mut reply) => {
             if reply.profiles.is_empty() {
-                let row = ActionRow::new();
-                row.set_title("No profiles installed");
-                row.set_subtitle("Browse the library to choose a profile for this computer.");
-                row.set_action_target_value(Some(&"library".to_variant()));
-                row.set_action_name(Some("win.visit"));
-                row.set_activatable(true);
-                row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
-                list_box.append(&row);
+                let empty = libadwaita::StatusPage::builder()
+                    .icon_name("drive-harddisk-symbolic")
+                    .title("No Installed Profiles")
+                    .description("Choose a profile from the library or add one from a URL.")
+                    .build();
+                empty.add_css_class("compact");
+                groups.append(&empty);
                 return;
             }
+            reply
+                .profiles
+                .sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
+            let assigned = PreferencesGroup::builder()
+                .title("Assigned to Tasks")
+                .build();
+            let unassigned = PreferencesGroup::builder().title("Not Assigned").build();
             for model in &reply.profiles {
-                let row = ActionRow::new();
+                let row = libadwaita::ExpanderRow::new();
+                row.set_use_markup(false);
                 row.set_title(&model.profile_id);
                 let mut summary = Vec::new();
                 if let Some(task) = model.assigned_use_cases.first() {
@@ -2184,13 +2276,20 @@ fn refresh_model_list(lists: &ModelLists) {
                 summary.extend([
                     model_kind(&model.runtime_id, &model.use_cases).to_string(),
                     source_label(&model.source).to_string(),
-                    assignment_count(&model.assigned_use_cases),
-                    super::installed_size(model.size_bytes),
                 ]);
+                if !model.assigned_use_cases.is_empty() {
+                    summary.push(assignment_count(&model.assigned_use_cases));
+                }
                 row.set_subtitle(&summary.join(" · "));
+                if model.size_bytes > 0 {
+                    let size = Label::new(Some(&super::installed_size(model.size_bytes)));
+                    size.add_css_class("numeric");
+                    row.add_suffix(&size);
+                }
 
-                let details_btn = Button::with_label("Details");
-                details_btn.set_valign(gtk4::Align::Center);
+                let details_btn = libadwaita::ButtonRow::builder()
+                    .title("Profile Details")
+                    .build();
                 let details = ProfileDetails {
                     profile_id: model.profile_id.clone(),
                     model_id: model.model_id.clone(),
@@ -2205,19 +2304,20 @@ fn refresh_model_list(lists: &ModelLists) {
                     use_cases: model.use_cases.clone(),
                     assigned_use_cases: model.assigned_use_cases.clone(),
                 };
-                details_btn.connect_clicked(move |btn| {
+                details_btn.connect_activated(move |btn| {
                     let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                     show_profile_details(window.as_ref(), &details);
                 });
-                row.add_suffix(&details_btn);
+                row.add_row(&details_btn);
 
-                let assign_btn = Button::with_label("Assign");
-                assign_btn.set_valign(gtk4::Align::Center);
+                let assign_btn = libadwaita::ButtonRow::builder()
+                    .title("Assign Tasks…")
+                    .build();
                 let profile_id_assign = model.profile_id.clone();
                 let supported_use_cases = model.use_cases.clone();
                 let current_use_cases = model.assigned_use_cases.clone();
                 let lists_assign = lists.clone();
-                assign_btn.connect_clicked(move |btn| {
+                assign_btn.connect_activated(move |btn| {
                     let dialog = AlertDialog::builder()
                         .heading("Assign Tasks")
                         .body(format!("Choose tasks to assign to {profile_id_assign}. Unselected tasks keep their current assignments."))
@@ -2268,11 +2368,12 @@ fn refresh_model_list(lists: &ModelLists) {
                         dialog.present(Some(&window));
                     }
                 });
-                row.add_suffix(&assign_btn);
+                row.add_row(&assign_btn);
 
-                let delete_btn = Button::with_label("Delete");
+                let delete_btn = libadwaita::ButtonRow::builder()
+                    .title("Delete Profile…")
+                    .build();
                 delete_btn.add_css_class("destructive-action");
-                delete_btn.set_valign(gtk4::Align::Center);
                 delete_btn.set_sensitive(model.source != "system");
                 if model.source == "system" {
                     delete_btn.set_tooltip_text(Some(
@@ -2281,12 +2382,30 @@ fn refresh_model_list(lists: &ModelLists) {
                 }
                 let profile_id = model.profile_id.clone();
                 let lists_ref = lists.clone();
-                delete_btn.connect_clicked(move |btn| {
+                delete_btn.connect_activated(move |btn| {
                     let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                     confirm_delete_profile(profile_id.clone(), lists_ref.clone(), window);
                 });
-                row.add_suffix(&delete_btn);
-                list_box.append(&row);
+                row.add_row(&delete_btn);
+                if model.assigned_use_cases.is_empty() {
+                    unassigned.add(&row);
+                } else {
+                    assigned.add(&row);
+                }
+            }
+            if reply
+                .profiles
+                .iter()
+                .any(|p| !p.assigned_use_cases.is_empty())
+            {
+                groups.append(&assigned);
+            }
+            if reply
+                .profiles
+                .iter()
+                .any(|p| p.assigned_use_cases.is_empty())
+            {
+                groups.append(&unassigned);
             }
         }
         Err(e) => {
@@ -2295,7 +2414,9 @@ fn refresh_model_list(lists: &ModelLists) {
             row.set_subtitle(&format!(
                 "{e}. If aileron-daemon is already running, restart it so its Varlink API matches this UI."
             ));
-            list_box.append(&row);
+            let group = PreferencesGroup::new();
+            group.add(&row);
+            groups.append(&group);
         }
     }
 }
@@ -2730,8 +2851,8 @@ mod tests {
             assignment_count(&use_cases),
             match count {
                 0 => "Unassigned".to_string(),
-                1 => "1 use-case".to_string(),
-                count => format!("{count} use-cases"),
+                1 => "1 task".to_string(),
+                count => format!("{count} tasks"),
             }
         );
     }
