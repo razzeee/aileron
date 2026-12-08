@@ -1,36 +1,57 @@
 use super::super::friendly_error;
 use super::super::tool_demo::{ToolDemoCase, ToolEvent, run_tool_demo};
-use super::scrollable_page;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, DropDown, Entry, Label, Orientation, ScrolledWindow, Spinner, TextBuffer,
-    TextView,
+    Align, Box, Button, DropDown, Label, Orientation, ScrolledWindow, Spinner, TextBuffer, TextView,
 };
 use libadwaita::AlertDialog;
 use libadwaita::prelude::*;
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let vbox = super::workspace(
+    let workspace = super::workspace(
         "Give the Model a Tool",
         "Pick an example and send a request. You decide whether each tool call can run.",
     );
+    let columns = Box::new(Orientation::Horizontal, 24);
+    workspace.append(&columns);
+    let vbox = Box::new(Orientation::Vertical, 10);
+    let history = Box::new(Orientation::Vertical, 8);
+    columns.append(&vbox);
+    columns.append(&history);
+    columns.set_homogeneous(true);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &columns,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
+    );
+    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
 
     let case_dropdown = DropDown::from_strings(&ToolDemoCase::labels());
     case_dropdown.set_selected(ToolDemoCase::CharacterCounter.index());
-    vbox.append(&Label::builder().label("Demo case").xalign(0.0).build());
+    let example = Label::builder()
+        .label("Example")
+        .xalign(0.0)
+        .css_classes(["heading"])
+        .build();
+    case_dropdown.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+        example.upcast_ref()
+    ])]);
+    vbox.append(&example);
     vbox.append(&case_dropdown);
 
-    let prompt_entry = Entry::builder()
-        .text(ToolDemoCase::CharacterCounter.default_prompt())
-        .hexpand(true)
-        .build();
+    let prompt_entry = TextBuffer::new(None);
+    prompt_entry.set_text(ToolDemoCase::CharacterCounter.default_prompt());
+    let prompt_editor = super::editor("Request", &prompt_entry, true, 80);
     let run_button = Button::builder()
         .label("Run Tool Demo")
         .css_classes(vec!["suggested-action"])
         .build();
     let prompt_row = Box::new(Orientation::Vertical, 8);
     run_button.set_halign(Align::Start);
-    prompt_row.append(&prompt_entry);
+    prompt_row.append(&prompt_editor);
     prompt_row.append(&run_button);
     vbox.append(&prompt_row);
 
@@ -72,6 +93,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_text.append(&status_detail);
     status_row.append(&status_text);
     vbox.append(&status_row);
+    let answer = TextBuffer::new(None);
+    vbox.append(&super::result_panel("Answer", &answer, 100));
+    for control in [
+        case_dropdown.upcast_ref::<gtk4::Widget>(),
+        prompt_editor.upcast_ref(),
+    ] {
+        run_button
+            .bind_property("sensitive", control, "sensitive")
+            .sync_create()
+            .build();
+    }
 
     {
         let status_detail = status_detail.clone();
@@ -87,23 +119,30 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .buffer(&trace_buffer)
         .editable(false)
         .monospace(true)
+        .top_margin(12)
+        .bottom_margin(12)
+        .left_margin(14)
+        .right_margin(14)
         .wrap_mode(gtk4::WrapMode::WordChar)
         .hexpand(true)
         .vexpand(true)
         .build();
-    vbox.append(
+    history.append(
         &Label::builder()
             .label("Tool Call History")
+            .css_classes(["heading"])
             .xalign(0.0)
             .build(),
     );
-    vbox.append(
-        &ScrolledWindow::builder()
-            .child(&trace_view)
-            .min_content_height(180)
-            .vexpand(true)
-            .build(),
-    );
+    let trace_scroll = ScrolledWindow::builder()
+        .css_classes(["card"])
+        .overflow(gtk4::Overflow::Hidden)
+        .child(&trace_view)
+        .min_content_height(180)
+        .vexpand(true)
+        .build();
+    stacked.add_setter(&trace_scroll, "vexpand", Some(&false.to_value()));
+    history.append(&trace_scroll);
 
     {
         let prompt_entry = prompt_entry.clone();
@@ -117,12 +156,15 @@ pub(crate) fn build_page() -> gtk4::Widget {
         run_button_for_click.connect_clicked(move |_| {
             let case = ToolDemoCase::from_index(case_dropdown.selected())
                 .unwrap_or(ToolDemoCase::CharacterCounter);
-            let prompt = prompt_entry.text().trim().to_string();
+            let (start, end) = prompt_entry.bounds();
+            let prompt = prompt_entry.text(&start, &end, false).trim().to_string();
             if prompt.is_empty() {
                 return;
             }
 
             trace_buffer.set_text("");
+            answer.set_text("");
+            let answer = answer.clone();
             run_button.set_sensitive(false);
             status_spinner.start();
             status_title.set_text("Running tool loop");
@@ -157,6 +199,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                                     &tool_name,
                                     &arguments_json,
                                 ))
+                                .body_use_markup(false)
                                 .build();
                             dialog.add_response("cancel", "Cancel");
                             dialog.add_response("run", "Run Tool");
@@ -170,9 +213,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             dialog.present(parent.as_ref());
                         }
                         Ok(ToolEvent::Final(content)) => {
-                            status_title_for_rx.set_text("Tool loop complete");
+                            answer.set_text(&content);
+                            status_title_for_rx.set_text("Request complete");
                             status_detail_for_rx
-                                .set_text("Final answer returned from the guided app loop.");
+                                .set_text("The tool call history shows how the model reached its answer.");
                             trace_buffer_for_rx.insert(
                                 &mut trace_buffer_for_rx.end_iter(),
                                 &format!("\nfinal_answer: {content}\n"),
@@ -221,7 +265,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    scrollable_page(&vbox)
+    super::responsive_workspace(&workspace, stacked)
 }
 
 fn format_tool_confirmation_body(

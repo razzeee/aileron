@@ -134,6 +134,25 @@ pub(crate) fn build_page() -> gtk4::Widget {
         "Look Inside an Answer",
         "Check which reasoning controls the assigned model supports, then try a question.",
     );
+    let setup = Box::new(Orientation::Horizontal, 24);
+    root.append(&setup);
+    let question = Box::new(Orientation::Vertical, 10);
+    let options = Box::new(Orientation::Vertical, 8);
+    setup.append(&question);
+    setup.append(&options);
+    let results = Box::new(Orientation::Horizontal, 24);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    for columns in [&setup, &results] {
+        columns.set_homogeneous(true);
+        stacked.add_setter(
+            columns,
+            "orientation",
+            Some(&Orientation::Vertical.to_value()),
+        );
+        stacked.add_setter(columns, "homogeneous", Some(&false.to_value()));
+    }
     let load = Button::builder()
         .label("Check Model Capabilities")
         .halign(gtk4::Align::Start)
@@ -147,20 +166,32 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let budget = SpinButton::with_range(1.0, 32768.0, 128.0);
     budget.set_value(2048.0);
     let status = Label::builder()
-        .label("Load capabilities for the assigned language.analyze model.")
+        .label("Check the model’s capabilities to enable Run.")
         .wrap(true)
         .xalign(0.0)
         .build();
-    root.append(&load);
-    root.append(&status);
-    let options = Box::new(Orientation::Vertical, 8);
+    options.append(
+        &Label::builder()
+            .label("Reasoning Options")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
     for (label, widget) in [
         ("Thinking", modes.clone().upcast::<gtk4::Widget>()),
         ("Effort", efforts.clone().upcast()),
         ("Total output tokens", budget.clone().upcast()),
     ] {
         let row = Box::new(Orientation::Horizontal, 8);
-        row.append(&Label::new(Some(label)));
+        let caption = Label::builder()
+            .label(label)
+            .xalign(0.0)
+            .hexpand(true)
+            .build();
+        widget.update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+            caption.upcast_ref()
+        ])]);
+        row.append(&caption);
         row.append(&widget);
         options.append(&row);
     }
@@ -172,27 +203,30 @@ pub(crate) fn build_page() -> gtk4::Widget {
             .wrap(true)
             .build(),
     );
-    root.append(
-        &gtk4::Expander::builder()
-            .label("Reasoning Options")
-            .child(&options)
-            .build(),
-    );
     let input = TextBuffer::new(None);
     input.set_text("Explain how you would check whether a proposed solution is correct.");
     let reasoning = TextBuffer::new(None);
     let answer = TextBuffer::new(None);
-    root.append(&super::editor("Question", &input, true, 96));
+    question.append(&super::editor("Question", &input, true, 96));
     let row = Box::new(Orientation::Horizontal, 8);
     let run = Button::with_label("Run");
     run.set_sensitive(false);
     let cancel = Button::with_label("Cancel");
     cancel.set_sensitive(false);
+    run.add_css_class("suggested-action");
+    row.append(&load);
     row.append(&run);
     row.append(&cancel);
-    root.append(&row);
-    root.append(&super::result_panel("Reasoning", &reasoning, 120));
-    root.append(&super::result_panel("Answer", &answer, 150));
+    question.append(&row);
+    question.append(&status);
+    root.append(&results);
+    for (title, buffer) in [("Reasoning", &reasoning), ("Answer", &answer)] {
+        let panel = super::result_panel(title, buffer, 160);
+        let scroll = panel.last_child().unwrap();
+        scroll.set_vexpand(true);
+        stacked.add_setter(&scroll, "vexpand", Some(&false.to_value()));
+        results.append(&panel);
+    }
     let state = Arc::new(Mutex::new(State::default()));
     let (tx, rx) = mpsc::channel();
     {
@@ -305,7 +339,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                     efforts.set_sensitive(names.len() > 1);
                     include.set_sensitive(output);
                     include.set_active(output);
-                    status.set_text("Capabilities loaded. Only advertised controls are enabled.");
+                    status.set_text("Ready. Choose your settings and run the question.");
                     load.set_sensitive(true);
                     run.set_sensitive(true);
                     cancel.set_sensitive(false);
@@ -322,7 +356,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         }
         glib::ControlFlow::Continue
     });
-    super::scrollable_page(&root)
+    super::responsive_workspace(&root, stacked)
 }
 
 #[cfg(test)]

@@ -3,7 +3,6 @@ use super::super::{
     describe_image, detect_image, format_depth, format_detections, format_masks, friendly_error,
     normalize_depth_for_display, ocr_image, segment_image,
 };
-use super::scrollable_page;
 use base64::Engine as _;
 use gtk4::prelude::*;
 use gtk4::{
@@ -24,8 +23,23 @@ pub(crate) fn build_page() -> gtk4::Widget {
         "Explore an Image",
         "Choose a PNG or JPEG to read its text, identify objects or estimate depth.",
     );
-    let vbox = Box::new(Orientation::Vertical, 12);
+    let vbox = Box::new(Orientation::Horizontal, 24);
     vbox.set_visible(false);
+    let preview = Box::new(Orientation::Vertical, 8);
+    preview.set_hexpand(true);
+    let controls = Box::new(Orientation::Vertical, 12);
+    controls.set_width_request(300);
+    controls.set_hexpand(false);
+    vbox.append(&preview);
+    vbox.append(&controls);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &vbox,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
+    );
 
     let selected_image = Rc::new(RefCell::new(None::<Vec<u8>>));
     let selected_image_size = Rc::new(RefCell::new(None::<(i32, i32)>));
@@ -37,9 +51,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
     let segment_prompts = Rc::new(RefCell::new(Vec::<VisionPointPromptDbus>::new()));
     let prompt_edit_mode = Rc::new(RefCell::new(PromptEditMode::Add));
 
-    let button_row = libadwaita::WrapBox::builder()
-        .child_spacing(8)
-        .line_spacing(8)
+    let tasks = gtk4::Grid::builder()
+        .column_spacing(8)
+        .row_spacing(8)
+        .column_homogeneous(true)
         .build();
     let choose_button = Button::builder()
         .label("Choose Image…")
@@ -63,46 +78,52 @@ pub(crate) fn build_page() -> gtk4::Widget {
         segment_button.clone(),
         depth_button.clone(),
     ]);
-    button_row.append(&describe_button);
-    button_row.append(&ocr_button);
-    button_row.append(&detect_button);
-    button_row.append(&segment_button);
-    button_row.append(&depth_button);
+    tasks.attach(&describe_button, 0, 0, 1, 1);
+    tasks.attach(&ocr_button, 1, 0, 1, 1);
+    tasks.attach(&detect_button, 0, 1, 1, 1);
+    tasks.attach(&depth_button, 1, 1, 1, 1);
 
     let selected_label = Label::builder()
         .label("No file selected. Choose an image.")
         .xalign(0.0)
         .wrap(true)
         .build();
-    vbox.append(&selected_label);
+    preview.append(&selected_label);
 
     let prompt_mode_row = libadwaita::WrapBox::builder()
         .child_spacing(8)
         .line_spacing(8)
         .build();
     let prompt_mode_label = Label::builder()
-        .label("Prompt mode: Add points")
+        .label("Click the image to mark the object.")
         .xalign(0.0)
         .build();
-    let add_prompt_button = Button::with_label("Add Points");
-    let remove_prompt_button = Button::with_label("Remove Points");
-    prompt_mode_row.append(&prompt_mode_label);
+    let add_prompt_button = gtk4::ToggleButton::with_label("Add Points");
+    let remove_prompt_button = gtk4::ToggleButton::with_label("Remove Points");
+    remove_prompt_button.set_group(Some(&add_prompt_button));
+    add_prompt_button.set_active(true);
     prompt_mode_row.append(&add_prompt_button);
     prompt_mode_row.append(&remove_prompt_button);
     {
         let prompt_edit_mode = prompt_edit_mode.clone();
         let prompt_mode_label = prompt_mode_label.clone();
-        add_prompt_button.connect_clicked(move |_| {
+        add_prompt_button.connect_toggled(move |button| {
+            if !button.is_active() {
+                return;
+            }
             *prompt_edit_mode.borrow_mut() = PromptEditMode::Add;
-            prompt_mode_label.set_text("Prompt mode: Add points");
+            prompt_mode_label.set_text("Click the image to mark the object.");
         });
     }
     {
         let prompt_edit_mode = prompt_edit_mode.clone();
         let prompt_mode_label = prompt_mode_label.clone();
-        remove_prompt_button.connect_clicked(move |_| {
+        remove_prompt_button.connect_toggled(move |button| {
+            if !button.is_active() {
+                return;
+            }
             *prompt_edit_mode.borrow_mut() = PromptEditMode::Remove;
-            prompt_mode_label.set_text("Prompt mode: Remove points");
+            prompt_mode_label.set_text("Click near a point to remove it.");
         });
     }
 
@@ -299,27 +320,34 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     depth_frame.set_child(Some(&depth_canvas));
     depth_frame.set_visible(false);
-    vbox.append(&image_frame);
-    vbox.append(
-        &gtk4::Expander::builder()
-            .label("Segmentation Points")
-            .child(&prompt_mode_row)
-            .build(),
-    );
+    preview.append(&image_frame);
+    preview.append(&depth_frame);
 
     let instructions_buffer = TextBuffer::new(None);
-    vbox.append(
-        &gtk4::Expander::builder()
-            .label("Additional Instructions")
-            .child(&super::editor(
-                "Instructions",
-                &instructions_buffer,
-                true,
-                80,
-            ))
+    controls.append(&super::editor(
+        "Instructions (optional)",
+        &instructions_buffer,
+        true,
+        80,
+    ));
+    controls.append(
+        &Label::builder()
+            .label("Analyze Image")
+            .xalign(0.0)
+            .css_classes(["heading"])
             .build(),
     );
-    vbox.append(&button_row);
+    controls.append(&tasks);
+    controls.append(
+        &Label::builder()
+            .label("Select an Object")
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    controls.append(&prompt_mode_row);
+    controls.append(&prompt_mode_label);
+    controls.append(&segment_button);
     page.append(&vbox);
 
     let status_row = Box::new(Orientation::Horizontal, 12);
@@ -354,7 +382,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
     status_row.append(&status_text);
     status_row.set_visible(false);
     page.append(&status_row);
-    page.append(&depth_frame);
 
     let description_buffer = TextBuffer::new(None);
     let ocr_buffer = TextBuffer::new(None);
@@ -369,7 +396,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         ("Depth Map", depth_buffer.clone()),
     ];
     for (title, buffer) in &outputs {
-        page.append(&super::result_panel(title, buffer, 120));
+        controls.append(&super::result_panel(title, buffer, 120));
     }
 
     {
@@ -447,11 +474,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             segment_prompts.borrow_mut().clear();
                             overlay_area.queue_draw();
                             depth_canvas.queue_draw();
-                            selected_label.set_text(&file.basename().unwrap_or(path).to_string_lossy());
+                            selected_label
+                                .set_text(&file.basename().unwrap_or(path).to_string_lossy());
                             status_title.set_text("Image selected");
-                            status_detail.set_text(
-                                "Click the preview to choose a segmentation point, or use the center default.",
-                            );
+                            status_detail.set_text("Choose an image task to run.");
                         }
                         Err(e) => {
                             status_title.set_text("Could not read image");
@@ -923,7 +949,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
         });
     }
 
-    scrollable_page(&page)
+    super::responsive_workspace(&page, stacked)
 }
 
 fn buffer_text(buffer: &TextBuffer) -> String {

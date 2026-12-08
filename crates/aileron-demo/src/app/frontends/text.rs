@@ -3,7 +3,6 @@ use super::super::{
     DemoEvent, DemoMode, SpeechOutput, classify_text, extract_guided, fetch_article_text,
     friendly_error, respond_text_task, summarize_streaming,
 };
-use super::scrollable_page;
 use gtk4::{Align, Box, Button, Entry, FileDialog, Label, Orientation, Spinner, TextBuffer};
 use libadwaita::prelude::*;
 use libadwaita::{ActionRow, ComboRow, PreferencesGroup, SwitchRow};
@@ -12,13 +11,32 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
-    let text_box = super::workspace(
+    let workspace = super::workspace(
         "Work With a Passage",
         "Try the field note below, paste your own text, or import an article.",
     );
+    let columns = Box::new(Orientation::Horizontal, 24);
+    columns.set_homogeneous(true);
+    workspace.append(&columns);
+    let text_box = Box::new(Orientation::Vertical, 12);
+    let response = Box::new(Orientation::Vertical, 12);
+    columns.append(&text_box);
+    columns.append(&response);
+    let stacked = libadwaita::Breakpoint::new(
+        libadwaita::BreakpointCondition::parse("max-width: 800sp").unwrap(),
+    );
+    stacked.add_setter(
+        &columns,
+        "orientation",
+        Some(&Orientation::Vertical.to_value()),
+    );
+    stacked.add_setter(&columns, "homogeneous", Some(&false.to_value()));
     let source_buffer = TextBuffer::new(None);
     source_buffer.set_text("At dawn, volunteers counted swifts over the old station. They spotted 34 birds in twenty minutes, twice as many as last week. Most circled the east roof before flying towards the river. The group will return on Friday to check whether the new nesting boxes are in use.");
     let source = super::editor("Source text", &source_buffer, true, 110);
+    let source_scroll = source.last_child().unwrap();
+    source_scroll.set_vexpand(true);
+    stacked.add_setter(&source_scroll, "vexpand", Some(&false.to_value()));
     text_box.append(&source);
 
     let url_entry = Entry::builder()
@@ -281,8 +299,21 @@ pub(crate) fn build_page() -> gtk4::Widget {
     }
 
     status_row.set_visible(false);
-    text_box.append(&status_row);
-    text_box.append(&super::result_panel("Result", &output_buffer, 150));
+    let result = gtk4::Overlay::new();
+    let result_editor = super::editor("Result", &output_buffer, false, 220);
+    let result_scroll = result_editor.last_child().unwrap();
+    result_scroll.set_vexpand(true);
+    stacked.add_setter(&result_scroll, "vexpand", Some(&false.to_value()));
+    result.set_child(Some(&result_editor));
+    let hint = Label::builder()
+        .label("Run a task to see its result here.")
+        .css_classes(["dim-label"])
+        .can_target(false)
+        .build();
+    result.add_overlay(&hint);
+    output_buffer.connect_changed(move |buffer| hint.set_visible(buffer.char_count() == 0));
+    response.append(&result);
+    response.append(&status_row);
 
     {
         let url_entry = url_entry.clone();
@@ -487,5 +518,5 @@ pub(crate) fn build_page() -> gtk4::Widget {
             });
         });
     }
-    scrollable_page(&text_box)
+    super::responsive_workspace(&workspace, stacked)
 }
