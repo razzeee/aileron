@@ -1,4 +1,5 @@
 mod chat_compaction;
+mod conversation;
 mod frontends;
 pub(crate) mod tool_demo;
 mod tts;
@@ -431,7 +432,7 @@ enum ChatEvent {
     Draft(String),
     Response(GuidedChatResponse),
     Error(String),
-    Done,
+    Interrupted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1133,14 +1134,17 @@ fn is_session_not_found_message(message: &str) -> bool {
 }
 
 fn guided_chat_turn(
-    existing_session: Option<Arc<Session>>,
-    memory: &[String],
-    messages: Vec<ChatMessage>,
-    image: Option<Arc<[u8]>>,
-    action: ChatAction,
-    summary: chat_compaction::Summary,
+    turn: conversation::ChatTurn,
     tx: std::sync::mpsc::Sender<ChatEvent>,
 ) -> anyhow::Result<()> {
+    let conversation::ChatTurn {
+        existing_session,
+        memory,
+        messages,
+        image,
+        action,
+        summary,
+    } = turn;
     let used_existing_session = existing_session.is_some();
 
     let create_chat_session = || -> anyhow::Result<Arc<Session>> {
@@ -1263,7 +1267,7 @@ fn guided_chat_turn(
             let proposed = chat_compaction::summarize(
                 &summary,
                 &history[..recent_start],
-                memory,
+                &memory,
                 |candidate| fits(session, &summary_prompt(candidate)),
             )?;
             tx.send(match proposed {
@@ -1307,7 +1311,6 @@ fn guided_chat_turn(
             other => other?,
         };
         tx.send(ChatEvent::Response(serde_json::from_str(&content)?))?;
-        tx.send(ChatEvent::Done)?;
         Ok(())
     };
     match send_turn(&session_handle) {

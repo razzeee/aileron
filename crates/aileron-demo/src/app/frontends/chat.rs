@@ -1,6 +1,8 @@
 use super::super::{
-    ChatAction, ChatEvent, ChatMessage, ChatRecovery, chat_compaction::Summary, friendly_error,
-    guided_chat_turn,
+    ChatAction, ChatEvent, ChatRecovery,
+    chat_compaction::Summary,
+    conversation::{ChatTurn, Conversation},
+    friendly_error, guided_chat_turn,
 };
 use gtk4::prelude::*;
 use gtk4::{
@@ -11,6 +13,20 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
+    build_chat_page(|turn, tx| {
+        let error_tx = tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = guided_chat_turn(turn, tx) {
+                eprintln!("[aileron-demo] chat error: {e}");
+                let _ = error_tx.send(ChatEvent::Error(friendly_error(&e)));
+            }
+        });
+    })
+}
+
+fn build_chat_page(
+    start_turn: impl Fn(ChatTurn, std::sync::mpsc::Sender<ChatEvent>) + 'static,
+) -> gtk4::Widget {
     install_chat_css();
 
     let vbox = Box::new(Orientation::Vertical, 12);
@@ -55,7 +71,8 @@ pub(crate) fn build_page() -> gtk4::Widget {
     chat_box.set_margin_end(24);
     chat_box.set_vexpand(true);
 
-    render_chat(&chat_box, &[], None);
+    let conversation = Rc::new(RefCell::new(Conversation::default()));
+    render_chat(&chat_box, &conversation.borrow(), None);
 
     let transcript = Box::new(Orientation::Vertical, 12);
     transcript.append(&chat_box);
@@ -126,29 +143,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
     attachment_row.append(&attachment_label);
     vbox.append(&attachment_row);
 
-    let history = Rc::new(RefCell::new(Vec::<ChatMessage>::new()));
-    let memory = Rc::new(RefCell::new(Vec::<String>::new()));
-    let session = Rc::new(RefCell::new(
-        None::<std::sync::Arc<aileron_portal_client::Session>>,
-    ));
     let selected_image = Rc::new(RefCell::new(None::<std::sync::Arc<[u8]>>));
     let retry = Rc::new(Cell::new(ChatAction::Send));
-    let accepted = Rc::new(RefCell::new(Summary::default()));
-    let proposal = Rc::new(RefCell::new(None::<Summary>));
     {
         let retry = retry.clone();
         let send = send_button.clone();
-        let proposal = proposal.clone();
+        let conversation = conversation.clone();
         compact.connect_clicked(move |_| {
             if !send.is_sensitive() {
                 return;
             }
-            retry.set(
-                proposal
-                    .borrow()
-                    .clone()
-                    .map_or(ChatAction::Summarize, ChatAction::Review),
-            );
+            retry.set(conversation.borrow().compact_action());
             send.emit_clicked();
         });
     }
@@ -220,9 +225,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
     let next_draft = Rc::new(RefCell::new(None::<gtk4::EntryBuffer>));
     {
-        let history = history.clone();
-        let memory = memory.clone();
-        let session = session.clone();
+        let conversation = conversation.clone();
         let input_entry = input_entry.clone();
         let send_button_for_click = send_button.clone();
         let send_button = send_button.clone();
@@ -238,8 +241,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let overlay = overlay.downgrade();
         let recovery = recovery.clone();
         let compact = compact.clone();
-        let accepted = accepted.clone();
-        let proposal = proposal.clone();
         let next_draft = next_draft.clone();
         send_button_for_click.connect_clicked(move |_| {
             let action = retry.take();
@@ -269,27 +270,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
 
             let image = selected_image.borrow().clone();
             clear_image_button.set_sensitive(false);
-            let message = ChatMessage {
-                role: "user".to_string(),
-                content: if image.is_some() {
-                    format!("{text}\n[Attached image]")
-                } else {
-                    text
-                },
-            };
-            history.borrow_mut().push(message);
-            render_chat(&chat_box, &history.borrow(), None);
-
-            let summary = accepted.borrow().clone();
-            let worker_action = action.clone();
-            let messages = history.borrow().clone();
-            let memories = memory.borrow().clone();
-            let existing_session = session.borrow().clone();
+            let turn = conversation.borrow_mut().submit(text, image, action);
+            render_chat(&chat_box, &conversation.borrow(), None);
             let (tx, rx) = std::sync::mpsc::channel::<ChatEvent>();
-
-            let history_for_rx = history.clone();
-            let memory_for_rx = memory.clone();
-            let session_for_rx = session.clone();
+            let conversation_for_rx = conversation.clone();
             let chat_box_for_rx = chat_box.clone();
             let send_button_for_rx = send_button.clone();
             let clear_button_for_rx = clear_button.clone();
@@ -300,8 +284,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let overlay = overlay.clone();
             let recovery = recovery.clone();
             let compact = compact.clone();
-            let proposal = proposal.clone();
-            let accepted = accepted.clone();
             let retry = retry.clone();
             let input_entry = input_entry.clone();
             let next_draft = next_draft.clone();
@@ -312,53 +294,43 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 let mut restore_draft = false;
                 let mut open_review = None;
                 let (title, error) = loop {
-                    match rx.try_recv() {
-                        Ok(ChatEvent::SessionReady(session)) => {
-                            *session_for_rx.borrow_mut() = Some(session);
+                    let event = match rx.try_recv() {
+                        Ok(event) => event,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => ChatEvent::Interrupted,
+                    };
+                    conversation_for_rx.borrow_mut().receive(&event);
+                    match event {
+                        ChatEvent::SessionReady(_) => {
                             status_title_for_rx.set_text("Guided session ready");
                             status_detail_for_rx.set_text(
                                 "Reusing this language.extract session for future turns.",
                             );
                         }
-                        Ok(ChatEvent::Draft(answer)) => {
+                        ChatEvent::Draft(answer) => {
                             status_title_for_rx.set_text("Streaming guided response");
                             status_detail_for_rx
                                 .set_text("Rendering the answer field as guided snapshots arrive.");
-                            render_chat(&chat_box_for_rx, &history_for_rx.borrow(), Some(&answer));
+                            render_chat(&chat_box_for_rx, &conversation_for_rx.borrow(), Some(&answer));
                         }
-                        Ok(ChatEvent::Response(response)) => {
-                            if let ChatAction::WithSummary(reviewed) = &action {
-                                *accepted.borrow_mut() = reviewed.clone();
-                            }
-                            proposal.borrow_mut().take();
-                            let answer = response.answer.trim().to_string();
-                            if !answer.is_empty() {
-                                history_for_rx.borrow_mut().push(ChatMessage {
-                                    role: "assistant".to_string(),
-                                    content: answer,
-                                });
-                            }
-
-                            let memory = response.memory.trim().to_string();
+                        ChatEvent::Response(response) => {
+                            let memory = response.memory.trim();
                             if memory.is_empty() {
-                                status_title_for_rx.set_text("Guided response received");
                                 status_detail_for_rx.set_text("No durable memory was added.");
                             } else {
-                                memory_for_rx.borrow_mut().push(memory.clone());
-                                status_title_for_rx.set_text("Guided response received");
                                 status_detail_for_rx.set_text(&format!("Added memory: {memory}"));
                             }
 
-                            render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
+                            render_chat(&chat_box_for_rx, &conversation_for_rx.borrow(), None);
+                            break ("Response complete", None);
                         }
-                        Ok(ChatEvent::Error(message)) => {
+                        ChatEvent::Error(message) => {
                             restore_draft = true;
                             recovery.set_revealed(was_recovering);
                             compact.set_visible(could_compact);
                             break ("Chat failed", Some(message));
                         }
-                        Ok(ChatEvent::SummaryReady(summary)) => {
-                            *proposal.borrow_mut() = Some(summary.clone());
+                        ChatEvent::SummaryReady(summary) => {
                             restore_draft = true;
                             compact.set_label("Review Summary");
                             compact.set_visible(true);
@@ -366,7 +338,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             open_review = Some(summary);
                             break ("Summary ready to review", None);
                         }
-                        Ok(ChatEvent::ContextFull(available)) => {
+                        ChatEvent::ContextFull(available) => {
                             restore_draft = true;
                             let detail = match available {
                                 ChatRecovery::ShortenDraft => "Shorten your message or remove its attachment to leave room for a reply.",
@@ -374,9 +346,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
                                 ChatRecovery::EditSummary => "The summary and recent messages are still too long. Shorten the summary or send just this message.",
                                 ChatRecovery::CanSummarize => "The conversation is too long. Summarize earlier messages or send just this message.",
                             };
-                            if available != ChatRecovery::EditSummary {
-                                proposal.borrow_mut().take();
-                            }
                             compact.set_label(if available == ChatRecovery::EditSummary { "Review Summary" } else { "Summarize Earlier Messages" });
                             compact.set_visible(matches!(available, ChatRecovery::CanSummarize | ChatRecovery::EditSummary));
                             recovery.set_title(detail);
@@ -388,14 +357,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                             recovery.set_revealed(true);
                             break ("Context limit reached", None);
                         }
-                        Ok(ChatEvent::Done) => {
-                            render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
-                            break ("Response complete", None);
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            return glib::ControlFlow::Continue;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        ChatEvent::Interrupted => {
                             restore_draft = true;
                             break (
                                 "Chat interrupted",
@@ -407,8 +369,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 if restore_draft {
                     *next_draft.borrow_mut() = Some(input_entry.buffer());
                     input_entry.set_buffer(&submitted_draft);
-                    history_for_rx.borrow_mut().pop();
-                    render_chat(&chat_box_for_rx, &history_for_rx.borrow(), None);
+                    render_chat(&chat_box_for_rx, &conversation_for_rx.borrow(), None);
                     clear_image_button.set_sensitive(selected_image.borrow().is_some());
                     status_detail_for_rx.set_text("You can still edit your message.");
                 } else {
@@ -431,9 +392,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 if let Some(summary) = open_review {
                     let retry = retry.clone();
                     let send = send_button_for_rx.clone();
-                    let proposal = proposal.clone();
                     review_summary(&compact, summary, move |reviewed| {
-                        *proposal.borrow_mut() = Some(reviewed.clone());
                         retry.set(ChatAction::WithSummary(reviewed));
                         send.emit_clicked();
                     });
@@ -441,13 +400,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
                 glib::ControlFlow::Break
             });
 
-            let error_tx = tx.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = guided_chat_turn(existing_session, &memories, messages, image, worker_action, summary, tx) {
-                    eprintln!("[aileron-demo] chat error: {e}");
-                    let _ = error_tx.send(ChatEvent::Error(friendly_error(&e)));
-                }
-            });
+            start_turn(turn, tx);
         });
     }
 
@@ -461,9 +414,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
     }
 
     {
-        let history = history.clone();
-        let memory = memory.clone();
-        let session = session.clone();
+        let conversation = conversation.clone();
         let chat_box = chat_box.clone();
         let status_spinner = status_spinner.clone();
         let status_title = status_title.clone();
@@ -477,14 +428,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
             }
             recovery.set_revealed(false);
             compact.set_visible(false);
-            proposal.borrow_mut().take();
-            *accepted.borrow_mut() = Summary::default();
-            session.borrow_mut().take();
-            history.borrow_mut().clear();
-            memory.borrow_mut().clear();
+            *conversation.borrow_mut() = Conversation::default();
             *selected_image.borrow_mut() = None;
             clear_attachment(&attachment_label, &clear_image_button);
-            render_chat(&chat_box, &history.borrow(), None);
+            render_chat(&chat_box, &conversation.borrow(), None);
             status_spinner.stop();
             status_title.set_text("Ready");
             status_detail.set_text("Chat and local memory cleared. The next message starts fresh.");
@@ -584,12 +531,13 @@ fn install_chat_css() {
     );
 }
 
-fn render_chat(chat_box: &Box, history: &[ChatMessage], pending_assistant: Option<&str>) {
+fn render_chat(chat_box: &Box, conversation: &Conversation, pending_assistant: Option<&str>) {
     while let Some(child) = chat_box.first_child() {
         chat_box.remove(&child);
     }
 
-    if history.is_empty() && pending_assistant.is_none() {
+    let mut history = conversation.messages().peekable();
+    if history.peek().is_none() && pending_assistant.is_none() {
         let empty_state = libadwaita::StatusPage::builder()
             .icon_name("user-available-symbolic")
             .title("Start a Conversation")
@@ -639,4 +587,137 @@ fn append_chat_bubble(chat_box: &Box, role: &str, content: &str) {
     bubble.append(&label);
     row.append(&bubble);
     chat_box.append(&row);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::app::GuidedChatResponse;
+    use libadwaita::prelude::AdwWindowExt;
+
+    fn find<W: IsA<gtk4::Widget>>(root: &gtk4::Widget, matches: impl Fn(&W) -> bool) -> W {
+        let mut widgets = vec![root.clone()];
+        while let Some(widget) = widgets.pop() {
+            if let Some(found) = widget.downcast_ref::<W>().filter(|w| matches(w)) {
+                return found.clone();
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                child = current.next_sibling();
+                widgets.push(current);
+            }
+        }
+        panic!("widget not found: {}", W::static_type());
+    }
+
+    fn wait_for_reply(send: &Button) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !send.is_sensitive() {
+            assert!(std::time::Instant::now() < deadline);
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn summary_retry_preserves_the_editable_draft() {
+        libadwaita::init().unwrap();
+        let (worker, requests) = std::sync::mpsc::channel();
+        let page = build_chat_page(move |turn, events| worker.send((turn, events)).unwrap());
+        let window = libadwaita::Window::builder().content(&page).build();
+        window.present();
+        let entry: Entry = find(&page, |_| true);
+        let recovery: libadwaita::Banner = find(&page, |_| true);
+        let send = find(&page, |b: &Button| b.label().as_deref() == Some("Send"));
+        let compact = find(&page, |b: &Button| {
+            b.label().as_deref() == Some("Summarize Earlier Messages")
+        });
+        let clear = find(&page, |b: &Button| {
+            b.tooltip_text().as_deref() == Some("Clear Conversation and Memory")
+        });
+        let response = |answer: &str| {
+            ChatEvent::Response(GuidedChatResponse {
+                answer: answer.into(),
+                memory: String::new(),
+                _confidence: 90,
+            })
+        };
+        entry.grab_focus();
+        for (message, answer) in [("older", "older reply"), ("recent", "recent reply")] {
+            entry.set_text(message);
+            send.emit_clicked();
+            let (_, events) = requests.try_recv().unwrap();
+            events.send(response(answer)).unwrap();
+            wait_for_reply(&send);
+        }
+
+        entry.set_text("submitted draft");
+        entry.emit_activate();
+        assert!(!send.is_sensitive());
+        entry.set_text("next draft");
+        let (_, events) = requests.try_recv().unwrap();
+        events
+            .send(ChatEvent::ContextFull(ChatRecovery::CanSummarize))
+            .unwrap();
+        wait_for_reply(&send);
+        assert_eq!(entry.text(), "submitted draft");
+        assert!(recovery.is_revealed());
+        assert!(compact.is_visible() && compact.is_sensitive());
+        compact.emit_clicked();
+        let (turn, events) = requests.try_recv().unwrap();
+        assert!(matches!(turn.action, ChatAction::Summarize));
+        events
+            .send(ChatEvent::SummaryReady(Summary {
+                text: "proposal".into(),
+                covered_messages: 2,
+                covered_memories: 0,
+            }))
+            .unwrap();
+        wait_for_reply(&send);
+        assert_eq!(entry.text(), "submitted draft");
+        let dialog = window
+            .visible_dialog()
+            .unwrap()
+            .downcast::<libadwaita::AlertDialog>()
+            .unwrap();
+        let editor: gtk4::TextView = find(&dialog.extra_child().unwrap(), |_| true);
+        editor.buffer().set_text("edited summary");
+        let confirm = find(dialog.upcast_ref(), |b: &Button| {
+            b.label().as_deref() == Some("Send With Summary")
+        });
+        assert!(confirm.is_visible() && confirm.is_sensitive());
+        confirm.emit_clicked();
+        let (retry, events) = requests.try_recv().unwrap();
+        assert!(matches!(retry.action, ChatAction::WithSummary(s) if s.text == "edited summary"));
+        assert_eq!(retry.messages.last().unwrap().content, "submitted draft");
+        events.send(response("second reply")).unwrap();
+        wait_for_reply(&send);
+        assert_eq!(entry.text(), "next draft");
+        send.emit_clicked();
+        let (next, events) = requests.try_recv().unwrap();
+        assert_eq!(next.summary.text, "edited summary");
+        assert_eq!(
+            next.messages
+                .iter()
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "older",
+                "older reply",
+                "recent",
+                "recent reply",
+                "submitted draft",
+                "second reply",
+                "next draft"
+            ]
+        );
+        drop(events);
+        wait_for_reply(&send);
+        assert_eq!(entry.text(), "next draft");
+        clear.emit_clicked();
+        assert!(entry.text().is_empty());
+        window.close();
+    }
 }
