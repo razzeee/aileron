@@ -936,7 +936,7 @@ fn summarize_streaming(
                         }
                     }
                 }
-                TextEvent::Reasoning(_) => {}
+                TextEvent::Reasoning(_) | TextEvent::Image(_) => {}
             }
             Ok(())
         });

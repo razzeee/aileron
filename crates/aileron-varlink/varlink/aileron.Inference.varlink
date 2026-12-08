@@ -158,7 +158,6 @@ method GetUseCaseAvailability(app_id: string, use_case: string) -> (availability
 
 # Create an inference session with stable system instructions.
 method CreateSession(app_id: string, use_case: string, instructions: string) -> (session_id: string, profile_id: string, request_scoped_cancellation: ?bool)
-method CreateSpokenReply(app_id: string, language_session_id: string, request_number: int) -> (session_id: string)
 
 # Optionally start the container for the session's assigned profile before the
 # first user-visible response. First inference also starts it on demand; Prewarm

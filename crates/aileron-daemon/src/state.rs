@@ -72,14 +72,6 @@ pub enum AdmissionError {
 }
 
 impl NumberedRequests {
-    pub fn can_link(&self, number: i64) -> bool {
-        number > self.last_admitted && number > self.cancelled_through
-    }
-
-    pub fn link_is_current(&self, number: i64) -> bool {
-        number >= self.last_admitted && number > self.cancelled_through
-    }
-
     pub fn admit(&mut self, number: i64) -> Result<Arc<AtomicBool>, AdmissionError> {
         if number <= 0 {
             return Err(AdmissionError::Invalid("request_number must be positive"));
@@ -160,15 +152,8 @@ impl SessionCancellation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParentRequest {
-    pub session_id: String,
-    pub request_number: i64,
-}
-
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub spoken_parent: Option<ParentRequest>,
     pub cancellation: Arc<SessionCancellation>,
     pub prompt_grants: HashSet<PromptInput>,
     pub numbered_requests: NumberedRequests,
@@ -200,79 +185,9 @@ pub struct Inner {
 }
 
 impl Inner {
-    pub fn revoke_sessions(&mut self, app_id: &str, capability: &str) -> Vec<Session> {
-        let mut revoked: HashSet<_> = self
-            .sessions
-            .values()
-            .filter(|session| {
-                session.app_id == app_id
-                    && (crate::permissions::capability(&session.use_case) == capability
-                        || session
-                            .prompt_grants
-                            .iter()
-                            .any(|grant| grant.capability() == capability))
-            })
-            .map(|session| session.session_id.clone())
-            .collect();
-        let parents: Vec<_> = revoked
-            .iter()
-            .filter_map(|id| self.sessions[id].spoken_parent.clone())
-            .collect();
-        for link in parents {
-            if let Some(parent) = self.sessions.get_mut(&link.session_id) {
-                if parent
-                    .numbered_requests
-                    .link_is_current(link.request_number)
-                {
-                    revoked.insert(link.session_id);
-                } else {
-                    parent.numbered_requests.cancel(link.request_number);
-                }
-            }
-        }
-        let mut removed = Vec::new();
-        for (_, session) in self.sessions.extract_if(|id, session| {
-            revoked.contains(id)
-                || session
-                    .spoken_parent
-                    .as_ref()
-                    .is_some_and(|link| revoked.contains(&link.session_id))
-        }) {
-            session.cancellation.close();
-            session.tools.lock().unwrap().cancel();
-            removed.push(session);
-        }
-        removed
-    }
-
-    fn remove_spoken_replies(&mut self, parent: &str, request_number: Option<i64>) {
-        self.sessions.retain(|_, session| {
-            if let Some(link) = &session.spoken_parent
-                && link.session_id == parent
-                && request_number.is_none_or(|requested| requested == link.request_number)
-            {
-                session.cancellation.close();
-                return false;
-            }
-            true
-        });
-    }
-
-    pub fn cancel_request(&mut self, id: &str, number: i64) -> bool {
-        let Some(session) = self.sessions.get_mut(id) else {
-            return false;
-        };
-        session.numbered_requests.cancel(number);
-        self.remove_spoken_replies(id, Some(number));
-        true
-    }
-
     pub fn remove_session(&mut self, id: &str) -> Option<Session> {
         let session = self.sessions.remove(id)?;
         session.cancellation.close();
-        if session.spoken_parent.is_none() {
-            self.remove_spoken_replies(id, None);
-        }
         Some(session)
     }
 }

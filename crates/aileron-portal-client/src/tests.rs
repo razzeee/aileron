@@ -153,14 +153,20 @@ async fn annotated_reply_pairs_the_image_with_the_answer() -> Result<()> {
     let session = portal.session().await?;
     let input = File::open("/dev/null")?;
     let media = [input];
-    let app = session.annotate("screenshot", &media, Options::new());
+    let mut events = Vec::new();
+    let options = Options::from([("annotate".into(), true.into())]);
+    let app = session.respond("screenshot", &media, options, |event| {
+        events.push(event);
+        Ok(())
+    });
     let service = async {
         let call = portal
-            .call(ModelPortal::Language.interface(), "StreamAnnotate")
+            .call(ModelPortal::Language.interface(), "StreamResponse")
             .await?;
         let (session, _, files, opts): (OwnedObjectPath, String, Vec<OwnedFd>, Options) =
             call.body().deserialize()?;
         assert_eq!(files.len(), 1);
+        assert!(bool::try_from(&opts["annotate"])?);
         let request = portal.path("request", &opts, "handle_token")?;
         portal.service.reply(&call.header(), &request).await?;
         let document = File::open("/dev/zero")?;
@@ -177,52 +183,18 @@ async fn annotated_reply_pairs_the_image_with_the_answer() -> Result<()> {
         portal.token(&request, &session, "Look here").await?;
         portal.response(&request, 0, Options::new()).await
     };
-    let (result, ()) = tokio::try_join!(app, service)?;
-    assert_eq!(result.answer, "Look here");
-    let mut byte = [1];
-    std::io::Read::read_exact(&mut &result.image, &mut byte)?;
-    assert_eq!(byte, [0]);
-    Ok(())
-}
-
-#[tokio::test]
-async fn spoken_reply_continues_after_final_text_token() -> Result<()> {
-    let mut portal = TestPortal::new().await?;
-    let session = portal.session().await?;
-    let mut events = Vec::new();
-    let app = session.respond_spoken("read this", &[], Options::new(), |event| {
-        events.push(event);
-        Ok(())
-    });
-    let service = async {
-        let call = portal
-            .call(ModelPortal::Language.interface(), "StreamSpokenResponse")
-            .await?;
-        let (session, _, _, opts): (OwnedObjectPath, String, Vec<OwnedFd>, Options) =
-            call.body().deserialize()?;
-        let request = portal.path("request", &opts, "handle_token")?;
-        portal.service.reply(&call.header(), &request).await?;
-        portal.token(&request, &session, "Answer").await?;
-        for (pcm, done) in [(vec![1u8, 2], false), (vec![], true)] {
-            portal
-                .service
-                .emit_signal(
-                    None::<()>,
-                    PATH,
-                    ModelPortal::Language.interface(),
-                    "AudioReceived",
-                    &(&request, &session, pcm, 16000u32, 1u32, "s16le", done),
-                )
-                .await?;
-        }
-        portal.response(&request, 0, Options::new()).await
-    };
     tokio::try_join!(app, service)?;
-    assert!(matches!(events.as_slice(), [
-        SpokenReplyEvent::Text(TextEvent::Token { text, done: true }),
-        SpokenReplyEvent::Audio { pcm, sample_rate: 16000, channels: 1, done: false },
-        SpokenReplyEvent::Audio { done: true, .. },
-    ] if text == "Answer" && pcm == &[1, 2]));
+    let [
+        TextEvent::Image(image),
+        TextEvent::Token { text, done: true },
+    ] = events.as_mut_slice()
+    else {
+        anyhow::bail!("expected an image followed by the final text token");
+    };
+    assert_eq!(text, "Look here");
+    let mut byte = [1];
+    std::io::Read::read_exact(image, &mut byte)?;
+    assert_eq!(byte, [0]);
     Ok(())
 }
 
