@@ -214,18 +214,20 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    container:
-      image: ghcr.io/flatpak/xdg-desktop-portal:2026-10-24.0
-      options: --privileged
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           submodules: true
           persist-credentials: false
-      - name: Build portal frontend and integration tests
-        run: meson setup target/portal-ci xdg-desktop-portal -Dtests=enabled -Dwerror=true
-      - name: Run model portal integration tests
-        run: meson test -C target/portal-ci integration/model_portals --timeout-multiplier 2 --print-errorlogs
+      - name: Build and test the portal frontend
+        run: |
+          podman run --rm --userns=keep-id --cap-drop=ALL --security-opt=no-new-privileges \
+            -v "$PWD/xdg-desktop-portal:/src:ro" \
+            ghcr.io/flatpak/xdg-desktop-portal:2026-10-24.0 sh -ec '
+              cp -R /src /tmp/portal
+              meson setup /tmp/build /tmp/portal -Dtests=enabled -Dwerror=true
+              meson test -C /tmp/build integration/model_portals --timeout-multiplier 2 --print-errorlogs
+            '
 
   llama-server-image-matrix:
     name: Select llama-server image variants
