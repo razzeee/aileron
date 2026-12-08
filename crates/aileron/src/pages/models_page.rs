@@ -544,7 +544,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         row.set_subtitle(&format!("{identity}\n{recommended}{score}"));
         let size = Label::new(Some(&format_size(profile.disk_size_gb)));
         size.add_css_class("numeric");
-        size.set_tooltip_text(Some("Install size"));
+        size.set_tooltip_text(Some("Install Size"));
         row.add_suffix(&size);
         row.set_tooltip_text(Some(&recommendation_reason));
 
@@ -769,13 +769,7 @@ fn show_catalog_profile_details(
         add_detail_row(&list, "Fit notes", &fit_notes);
     }
 
-    let technical = PreferencesGroup::new();
-    let disclosure = libadwaita::ExpanderRow::builder()
-        .title("Technical Details")
-        .build();
-    disclosure.add_row(&list);
-    technical.add(&disclosure);
-    page.add(&technical);
+    add_technical_details(&page, &list);
     let toolbar = libadwaita::ToolbarView::new();
     toolbar.add_top_bar(&libadwaita::HeaderBar::new());
     toolbar.set_content(Some(&page));
@@ -880,13 +874,7 @@ fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails)
         &join_or_none(&details.assigned_use_cases),
     );
 
-    let technical = PreferencesGroup::new();
-    let disclosure = libadwaita::ExpanderRow::builder()
-        .title("Technical Details")
-        .build();
-    disclosure.add_row(&list);
-    technical.add(&disclosure);
-    page.add(&technical);
+    add_technical_details(&page, &list);
     let toolbar = libadwaita::ToolbarView::new();
     toolbar.add_top_bar(&libadwaita::HeaderBar::new());
     toolbar.set_content(Some(&page));
@@ -897,6 +885,16 @@ fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails)
         .child(&toolbar)
         .build();
     dialog.present(window);
+}
+
+fn add_technical_details(page: &PreferencesPage, list: &ListBox) {
+    let technical = PreferencesGroup::new();
+    let disclosure = libadwaita::ExpanderRow::builder()
+        .title("Technical Details")
+        .build();
+    disclosure.add_row(list);
+    technical.add(&disclosure);
+    page.add(&technical);
 }
 
 fn add_detail_row(list: &ListBox, title: &str, value: &str) {
@@ -1498,18 +1496,18 @@ fn render_readiness_list(
                 };
                 let row = readiness_row(
                     use_case,
-                    "Ready",
+                    Readiness::Assigned,
                     Some(&profile.profile_id),
                     &detail,
                     button,
                     Some(&format!("{}: {action_hint}", candidate.profile_id)),
                     Some(&tooltip),
                 );
-                rows.push((readiness_sort_key("Ready"), use_case, row));
+                rows.push((Readiness::Assigned.sort_key(), use_case, row));
             } else {
                 let row = readiness_row(
                     use_case,
-                    "Ready",
+                    Readiness::Assigned,
                     Some(&profile.profile_id),
                     &format!(
                         "Assigned to {} · {}",
@@ -1520,7 +1518,7 @@ fn render_readiness_list(
                     None,
                     None,
                 );
-                rows.push((readiness_sort_key("Ready"), use_case, row));
+                rows.push((Readiness::Assigned.sort_key(), use_case, row));
             }
             continue;
         }
@@ -1540,14 +1538,14 @@ fn render_readiness_list(
                 let button = recommendation_button(candidate, profiles.as_slice(), use_case, lists);
                 let row = readiness_row(
                     use_case,
-                    "Installed",
+                    Readiness::Installed,
                     Some(&profile.profile_id),
                     &detail,
                     Some(button),
                     Some(&format!("{}: {action_hint}", candidate.profile_id)),
                     Some(&tooltip),
                 );
-                rows.push((readiness_sort_key("Installed"), use_case, row));
+                rows.push((Readiness::Installed.sort_key(), use_case, row));
             } else {
                 let button = Button::with_label("Assign");
                 button.set_valign(gtk4::Align::Center);
@@ -1564,7 +1562,7 @@ fn render_readiness_list(
                 });
                 let row = readiness_row(
                     use_case,
-                    "Installed",
+                    Readiness::Installed,
                     Some(&profile.profile_id),
                     &format!(
                         "Installed: {} · Not assigned",
@@ -1574,7 +1572,7 @@ fn render_readiness_list(
                     None,
                     None,
                 );
-                rows.push((readiness_sort_key("Installed"), use_case, row));
+                rows.push((Readiness::Installed.sort_key(), use_case, row));
             }
             continue;
         }
@@ -1598,39 +1596,32 @@ fn render_readiness_list(
                 let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                 install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
             });
+            let readiness = if profile.installing {
+                Readiness::Installing
+            } else {
+                Readiness::Missing
+            };
             let row = readiness_row(
                 use_case,
-                if profile.installing {
-                    "Installing"
-                } else {
-                    "Missing"
-                },
+                readiness,
                 Some(&profile.profile_id),
                 &detail,
                 Some(button),
                 None,
                 Some(&profile.recommendation_reason),
             );
-            rows.push((
-                readiness_sort_key(if profile.installing {
-                    "Installing"
-                } else {
-                    "Missing"
-                }),
-                use_case,
-                row,
-            ));
+            rows.push((readiness.sort_key(), use_case, row));
         } else {
             let row = readiness_row(
                 use_case,
-                "Missing",
+                Readiness::Missing,
                 None,
                 "The library has no compatible profile for this task.",
                 None,
                 None,
                 None,
             );
-            rows.push((readiness_sort_key("Missing"), use_case, row));
+            rows.push((Readiness::Missing.sort_key(), use_case, row));
         }
     }
 
@@ -1655,13 +1646,23 @@ fn render_readiness_list(
     }
 }
 
-fn readiness_sort_key(status: &str) -> u8 {
-    if status == "Ready" { 1 } else { 0 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Assigned,
+    Installed,
+    Installing,
+    Missing,
+}
+
+impl Readiness {
+    fn sort_key(self) -> u8 {
+        u8::from(self == Self::Assigned)
+    }
 }
 
 fn readiness_row(
     use_case: &str,
-    status: &str,
+    status: Readiness,
     profile: Option<&str>,
     detail: &str,
     button: Option<Button>,
@@ -1675,11 +1676,11 @@ fn readiness_row(
         .tooltip_text(use_case)
         .build();
     let label = match status {
-        "Ready" => "Assigned",
-        "Installed" => "Profile installed",
-        "Missing" if profile.is_some() => "Not installed",
-        "Missing" => "Unavailable",
-        other => other,
+        Readiness::Assigned => "Assigned",
+        Readiness::Installed => "Profile installed",
+        Readiness::Missing if profile.is_some() => "Not installed",
+        Readiness::Missing => "Unavailable",
+        Readiness::Installing => "Installing",
     };
     let state = Label::new(Some(label));
     state.add_css_class("dim-label");
@@ -1687,9 +1688,9 @@ fn readiness_row(
     row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
     let details = PreferencesGroup::builder()
         .title(match status {
-            "Ready" => "Assigned Profile",
-            "Installed" => "Installed Profile",
-            _ => "Recommended Profile",
+            Readiness::Assigned => "Assigned Profile",
+            Readiness::Installed => "Installed Profile",
+            Readiness::Installing | Readiness::Missing => "Recommended Profile",
         })
         .build();
     let recommendation = ActionRow::builder()
@@ -2887,10 +2888,10 @@ mod tests {
 
     #[test]
     fn readiness_sort_key_bubbles_non_ready_tasks() {
-        assert!(readiness_sort_key("Missing") < readiness_sort_key("Ready"));
-        assert!(readiness_sort_key("Installed") < readiness_sort_key("Ready"));
-        assert!(readiness_sort_key("Installing") < readiness_sort_key("Ready"));
-        assert_eq!(readiness_sort_key("Ready"), 1);
+        assert!(Readiness::Missing.sort_key() < Readiness::Assigned.sort_key());
+        assert!(Readiness::Installed.sort_key() < Readiness::Assigned.sort_key());
+        assert!(Readiness::Installing.sort_key() < Readiness::Assigned.sort_key());
+        assert_eq!(Readiness::Assigned.sort_key(), 1);
     }
 
     #[test]

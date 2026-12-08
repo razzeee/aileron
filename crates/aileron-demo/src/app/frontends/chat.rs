@@ -166,8 +166,9 @@ fn build_chat_page(
         .hexpand(true)
         .ellipsize(gtk4::pango::EllipsizeMode::Middle)
         .build();
-    clear_image_button
-        .bind_property("sensitive", &attachment_row, "visible")
+    attachment_label
+        .bind_property("label", &attachment_row, "visible")
+        .transform_to(|_, label: String| Some(!label.is_empty()))
         .sync_create()
         .build();
     attachment_row.append(&clear_image_button);
