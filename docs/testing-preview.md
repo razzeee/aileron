@@ -11,7 +11,7 @@ directory. Run the commands from that directory.
 ## Install and start
 
 ```sh
-sudo dnf install ./aileron-*.x86_64.rpm libdex xdg-desktop-portal-gnome xdg-desktop-portal-gtk
+sudo dnf install ./aileron-*.x86_64.rpm libdex glycin-libs glycin-loaders xdg-desktop-portal-gnome xdg-desktop-portal-gtk
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user ./aileron-demo.flatpak
 systemctl --user daemon-reload

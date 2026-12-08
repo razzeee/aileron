@@ -173,6 +173,7 @@ method EnableAudioInput(session_id: string, input_json: string, media_count: int
 # input_json is either content-part shorthand or a role-message array. A role-message
 # array is [{"role":"user|assistant|system|tool","content":[parts...]}].
 # media_paths contains readable request-scoped media paths referenced by fd_index.
+# With response_schema, stream structured snapshots without starting or replacing a guided tool turn.
 method StreamResponse(session_id: string, input_json: string, media_paths: []string, options: GenerationOptions, request_number: ?int) -> (event: GenerationEvent)
 
 # Stream schema-valid guided output snapshots and tool calls as generation events.

@@ -104,7 +104,7 @@ async fn generate(
             match event {
                 TextEvent::Token { text, .. } => tx.send(Event::Answer(text))?,
                 TextEvent::Reasoning(text) => tx.send(Event::Reasoning(text))?,
-                TextEvent::Loading(_) => {}
+                TextEvent::Loading(_) | TextEvent::Image(_) => {}
             }
             Ok(())
         })

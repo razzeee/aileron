@@ -14,7 +14,7 @@ jobs:
         run: >
           dnf install -y cargo gcc git tar rpm-build gtk4-devel libadwaita-devel
           openssl-devel dbus-devel meson libdex-devel python3-libdex json-glib-devel fuse3-devel
-          gdk-pixbuf2-devel gstreamer1-plugins-base-devel pipewire-devel
+          gdk-pixbuf2-devel glycin-devel gstreamer1-plugins-base-devel pipewire-devel
           wireplumber-devel geoclue2-devel libgudev-devel systemd-devel
           gettext bubblewrap glib2-devel flatpak-devel
       - uses: actions/checkout@v7

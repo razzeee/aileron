@@ -139,6 +139,8 @@ def main():
             path = root / key.lower()
             path.mkdir(mode=0o700)
             env[key] = str(path)
+        for directory in ("glycin-loaders", "mime"):
+            (Path(env["XDG_DATA_DIRS"]) / directory).symlink_to(Path("/usr/share") / directory)
         env.update(
             LD_LIBRARY_PATH=str(build.parent / "deps/lib"),
             GSETTINGS_SCHEMA_DIR="/usr/share/glib-2.0/schemas",
@@ -235,6 +237,18 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        mixed_rootfs = runtime_rootfs("aileron_mixed_ci")
+        copy_trusted_executable(stub, mixed_rootfs, "stub")
+        copy_trusted_executable(Path("/bin/bash"), mixed_rootfs, "bin/bash")
+        entrypoint = mixed_rootfs / "entrypoint"
+        entrypoint.write_text("#!/bin/bash\n"
+                              """echo '[aileron-runtime-metadata] {"image_prompts":true,"audio_prompts":true}' >&2\n"""
+                              "exec /stub\n")
+        entrypoint.chmod(0o755)
+        mixed_profile = dict(profile, profile_id="ci-mixed", use_cases=["language.analyze"],
+                             runtime_images=[dict(variant="cpu", image_ref="aileron/mixed:ci")])
+        (data / "profiles/ci-mixed.json").write_text(json.dumps(mixed_profile))
+        assignments["language.analyze"] = "ci-mixed"
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
@@ -451,7 +465,7 @@ def main():
                 guided=False,
                 fields=[],
                 tools=[],
-                options={},
+                options={"response_schema": '{"type":"object","properties":{}}'},
                 expected_error="aileron.Inference.InvalidInput",
             )
             assert "image-to-text" in rejected["reason"], rejected
@@ -554,6 +568,40 @@ def main():
             ), tokens
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
 
+            images = []
+            match = bus.add_signal_receiver(
+                lambda *event: images.append(event), signal_name="ImageReceived",
+                dbus_interface=interface.dbus_interface, bus_name="org.freedesktop.portal.Desktop",
+                path="/org/freedesktop/portal/desktop",
+            )
+            stack.callback(match.remove)
+            opened = create_session(bus, "mixed", task="language.analyze")
+            assert opened.response == 0, opened
+            mixed_session = xdp.Session.from_response(bus, opened)
+            annotation = xdp.Request(bus, interface)
+            parts = [{"type": "input_audio", "fd_index": 0, "mime_type": "audio/wav"},
+                     {"type": "input_text", "text": "compare"},
+                     {"type": "input_image", "fd_index": 1, "mime_type": "Image/PnG"}]
+            with ExitStack() as media:
+                fds = dbus.Array([], signature="h")
+                for path in (wav, image):
+                    fd = os.memfd_create(path.name, os.MFD_ALLOW_SEALING)
+                    media.callback(os.close, fd)
+                    os.write(fd, path.read_bytes())
+                    fds.append(dbus.types.UnixFd(fd))
+                reply = annotation.call("StreamResponse", session_handle=mixed_session.handle,
+                                        input_json=json.dumps(parts), media_fds=fds, options={"annotate": True})
+            assert reply is not None and reply.response == 0, reply
+            assert tuple(tokens[-1]) == (annotation.handle, mixed_session.handle, "stub", True), tokens[-1]
+            [(handle, owner, mime, output)] = images
+            assert (handle, owner, mime) == (annotation.handle, mixed_session.handle, "image/svg+xml")
+            with os.fdopen(output.take(), "rb") as document:
+                svg = document.read()
+                assert base64.b64encode(image.read_bytes()) in svg and b"<rect " in svg
+            print("PASS: one Language1 request returns text and an annotated screenshot")
+
+            mixed_session.session_interface.Close(timeout=5)
+
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
                 events = guided_events[name] = []
@@ -611,6 +659,34 @@ def main():
                     assert "summary" in json.loads(str(events[-1][2])), events
                     assert not guided_events["GuidedToolCallsReceived"], guided_events
             print("PASS: guided snapshots, terminal tool calls and tool-result continuation through the real stub")
+
+            turn = dict(session_handle=session.handle, prompt="Summarize the lookup result",
+                        media_fds=dbus.Array([], signature="h"))
+            request = xdp.Request(bus, interface)
+            reply = request.call("StreamRespondGuided", **turn, fields=fields, tools=tools, options={})
+            assert reply is not None and reply.response == 0, reply
+            handle, owner, calls, done = guided_events["GuidedToolCallsReceived"][-1]
+            assert (handle, owner, done) == (request.handle, session.handle, True)
+            [(call_id, name, _)] = calls
+            assert name == "lookup", calls
+            with os.fdopen(os.memfd_create("screenshot", os.MFD_ALLOW_SEALING), "wb", buffering=0) as png:
+                png.write(image.read_bytes())
+                annotation = xdp.Request(bus, interface)
+                reply = annotation.call("StreamResponse", session_handle=session.handle, input_json=image_input,
+                                        media_fds=dbus.Array([dbus.types.UnixFd(png.fileno())], signature="h"),
+                                        options={"annotate": True})
+            assert reply is not None and reply.response == 0, reply
+            assert images[-1][:3] == (annotation.handle, session.handle, "image/svg+xml")
+            os.close(images[-1][3].take())
+            request = xdp.Request(bus, interface)
+            reply = request.call("StreamSubmitToolResultsGuided", **turn,
+                                 results=dbus.Array([(call_id, "lookup complete", '{"ok":true}')], signature="(sss)"),
+                                 fields=fields, tools=tools, options={})
+            assert reply is not None and reply.response == 0, reply
+            handle, owner, snapshot, done = guided_events["GuidedSnapshotReceived"][-1]
+            assert (handle, owner, done) == (request.handle, session.handle, True)
+            assert "summary" in json.loads(snapshot), snapshot
+            print("PASS: annotation preserves a pending tool call on the same language session")
 
             for portal, task, method, signal_name, fd_key, contents, expected in (
                 ("experimental.SpokenLanguage1", "speech.transcribe", "StreamTranscribe",

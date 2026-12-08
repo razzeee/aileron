@@ -148,6 +148,57 @@ impl TestPortal {
 }
 
 #[tokio::test]
+async fn annotated_reply_pairs_the_image_with_the_answer() -> Result<()> {
+    let mut portal = TestPortal::new().await?;
+    let session = portal.session().await?;
+    let input = File::open("/dev/null")?;
+    let media = [input];
+    let mut events = Vec::new();
+    let options = Options::from([("annotate".into(), true.into())]);
+    let app = session.respond("screenshot", &media, options, |event| {
+        events.push(event);
+        Ok(())
+    });
+    let service = async {
+        let call = portal
+            .call(ModelPortal::Language.interface(), "StreamResponse")
+            .await?;
+        let (session, _, files, opts): (OwnedObjectPath, String, Vec<OwnedFd>, Options) =
+            call.body().deserialize()?;
+        assert_eq!(files.len(), 1);
+        assert!(bool::try_from(&opts["annotate"])?);
+        let request = portal.path("request", &opts, "handle_token")?;
+        portal.service.reply(&call.header(), &request).await?;
+        let document = File::open("/dev/zero")?;
+        portal
+            .service
+            .emit_signal(
+                None::<()>,
+                PATH,
+                ModelPortal::Language.interface(),
+                "ImageReceived",
+                &(&request, &session, "image/svg+xml", Fd::from(&document)),
+            )
+            .await?;
+        portal.token(&request, &session, "Look here").await?;
+        portal.response(&request, 0, Options::new()).await
+    };
+    tokio::try_join!(app, service)?;
+    let [
+        TextEvent::Image(image),
+        TextEvent::Token { text, done: true },
+    ] = events.as_mut_slice()
+    else {
+        anyhow::bail!("expected an image followed by the final text token");
+    };
+    assert_eq!(text, "Look here");
+    let mut byte = [1];
+    std::io::Read::read_exact(image, &mut byte)?;
+    assert_eq!(byte, [0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn availability_preserves_unknown_status() -> Result<()> {
     let mut portal = TestPortal::new().await?;
     let client = portal.client.clone();
