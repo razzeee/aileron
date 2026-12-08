@@ -139,7 +139,7 @@ the original PNG. The model selects the rectangles and can leave the screenshot
 unmarked.
 
 To read an answer aloud, pass the returned text to libspiel, as in the
-[demo’s read-aloud implementation](development.md#read-summaries-aloud).
+[demo’s read-aloud implementation](https://github.com/razzeee/aileron/blob/main/crates/aileron-demo/src/app/tts/spiel.py).
 
 ## Guided output
 
@@ -260,7 +260,7 @@ Your app controls when to send microphone audio. For an interim transcript, keep
 
 For independent recordings, call `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch.
 
-The standalone `SpokenLanguage1.StreamSynthesize` method takes one stable, non-empty phrase per request. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
+The standalone `SpokenLanguage1.StreamSynthesize` method takes one non-empty phrase per request, up to 16 KiB encoded as UTF-8. Buffer streamed text until a phrase is ready, then submit phrases one at a time to preserve their order. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
 
 `AudioReceived` carries the request handle, session handle, PCM bytes, sample rate, channel count, `s16le` format, and terminal flag. Subscribe before invoking `StreamSynthesize`, correlate both handles, and wait for both the terminal audio signal and the Request response. The final signal may have no audio bytes. Play and record the same immutable PCM chunks rather than synthesizing twice. A WAV recorder can write a placeholder 44-byte header, append PCM in order, and patch RIFF/data lengths after the last phrase drains.
 
