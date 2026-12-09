@@ -64,11 +64,11 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.title=aileron-runtime-${{ inputs.runtime }}
             org.opencontainers.image.version=cpu
-            org.opencontainers.image.description=Aileron offline CPU ${{ inputs.engine }} text-to-speech runtime.
+            org.opencontainers.image.description=Aileron offline CPU ${{ inputs.engine }} speech runtime.
             org.opencontainers.image.licenses=GPL-3.0-or-later
             org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ inputs.runtime }}/README.md
           annotations: |
-            index,manifest:org.opencontainers.image.description=Aileron offline CPU ${{ inputs.engine }} text-to-speech runtime.
+            index,manifest:org.opencontainers.image.description=Aileron offline CPU ${{ inputs.engine }} speech runtime.
             index,manifest:org.opencontainers.image.licenses=GPL-3.0-or-later
             index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/${{ inputs.runtime }}/README.md
           cache-from: type=gha,scope=aileron-runtime-${{ inputs.runtime }}-cpu

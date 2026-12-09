@@ -1,0 +1,53 @@
+{
+  "profile_id": "whisper-small-en-sherpa",
+  "runtime_id": "asr-sherpa",
+  "tier": "balanced",
+  "min_ram_gb": 4,
+  "use_cases": [
+    "speech.transcribe"
+  ],
+  "artifacts": [
+    {
+      "role": "model",
+      "filename": "model.bin",
+      "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/model.bin",
+      "sha256": "62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a",
+      "size_bytes": 483545366
+    },
+    {
+      "role": "segmentation",
+      "filename": "segmentation.onnx",
+      "url": "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx",
+      "sha256": "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+      "size_bytes": 5992913
+    },
+    {
+      "role": "embedding",
+      "filename": "embedding.onnx",
+      "url": "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/7829dca2f727a909e19d85983779c16db91a8f98/3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx",
+      "sha256": "f1ee61be04000b50392a63442e5dd9feaea7e81dddd494d3647cf1c3d88a1498",
+      "size_bytes": 39593762
+    },
+    {
+      "role": "config",
+      "filename": "config.json",
+      "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/config.json",
+      "sha256": "666a9605530ac1f61fa8177f3702b4dacec9966749e42610839fcc32661d5fae",
+      "size_bytes": 2657
+    },
+    {
+      "role": "tokenizer",
+      "filename": "tokenizer.json",
+      "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/tokenizer.json",
+      "sha256": "929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df",
+      "size_bytes": 2128466
+    },
+    {
+      "role": "vocabulary",
+      "filename": "vocabulary.txt",
+      "url": "https://huggingface.co/Systran/faster-whisper-small.en/resolve/d1d751a5f8271d482d14ca55d9e2deeebbae577f/vocabulary.txt",
+      "sha256": "ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf",
+      "size_bytes": 422309
+    }
+  ]
+}

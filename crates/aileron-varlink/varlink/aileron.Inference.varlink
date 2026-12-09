@@ -51,6 +51,8 @@ type ReasoningCapabilities (
   reasoning_output: bool
 )
 
+type SegmentTiming (start_ms: int, end_ms: int)
+type SpeakerSpan (speaker_id: int, start_ms: int, end_ms: int)
 type SpeechOptions (
   source_language_hint: string,
   execution_mode: string
@@ -209,10 +211,10 @@ method StreamClassify(session_id: string, text: string, questions_json: string, 
 # use_case: speech.transcribe (verbatim, source language) or speech.translate (translated to English).
 # audio_path: readable path for 16 kHz mono f32le PCM bytes
 # The final reply has continues=false.
-method StreamTranscribe(session_id: string, audio_path: string, options: SpeechOptions, request_number: ?int) -> (token: string)
+method StreamTranscribe(session_id: string, audio_path: string, options: SpeechOptions, request_number: ?int) -> (token: string, timing: ?SegmentTiming, speaker_turn_next: ?bool, speaker_spans: ?[]SpeakerSpan)
 
 # Independent 16 kHz mono f32le recordings. clip_index refers to input order.
-method StreamTranscribeClips(session_id: string, media_paths: []string, options: SpeechOptions, request_number: ?int) -> (clip_index: int, token: string, clip_done: bool)
+method StreamTranscribeClips(session_id: string, media_paths: []string, options: SpeechOptions, request_number: ?int) -> (clip_index: int, token: string, clip_done: bool, timing: ?SegmentTiming, speaker_turn_next: ?bool, speaker_spans: ?[]SpeakerSpan)
 
 # Stream validated interleaved PCM chunks. Session must have been created with
 # use_case: speech.synthesize. The final reply has continues=false.
