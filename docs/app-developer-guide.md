@@ -251,7 +251,11 @@ An empty array means the model assigned no speaker to this text. A missing
 field means no attribution was supplied. Overlapping spans mean that more
 than one speaker was active. Do not assign those words to a single reader.
 
-For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
+For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording.
+
+Choose one signal per batch. For text only, use `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)`. For segment metadata on version 3 or later, use `TranscriptSegmentReceived` instead. Both carry the same text. Append text from the chosen signal to the transcript for its zero-based `clip_index`.
+
+Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
 Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one stable, non-empty phrase per request and serialize requests on a speech session to preserve phrase order. For generated text, buffer token fragments until punctuation, a safe word boundary after a short timeout, a size limit, or the language stream's terminal event; never split a UTF-8 code point. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
 

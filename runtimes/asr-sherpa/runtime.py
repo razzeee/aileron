@@ -83,9 +83,12 @@ class Transcriber:
         segments, _ = self.asr.transcribe(audio, language="en", word_timestamps=True,
                                           condition_on_previous_text=False, vad_filter=False)
         for segment in segments:
-            start_ms, end_ms = round(segment.start * 1000), round(segment.end * 1000)
-            first = bisect_right(latest_ends, start_ms)
-            last = bisect_left(starts, end_ms)
+            start, end = segment.start, segment.end
+            for word in segment.words or ():
+                start = min(start, word.start)
+                end = max(end, word.end)
+            first = bisect_right(latest_ends, round(start * 1000))
+            last = bisect_left(starts, round(end * 1000))
             yield from segments_with_speakers(segment, turns[first:last])
 
 

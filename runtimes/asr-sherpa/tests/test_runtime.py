@@ -1,10 +1,32 @@
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
-from runtime import events, segments_with_speakers
+from runtime import Transcriber, events, segments_with_speakers
 
 
 class AttributionTests(unittest.TestCase):
+    def test_turns_outside_segment_overlap_aligned_words(self):
+        transcriber = Transcriber.__new__(Transcriber)
+        transcriber.diarizer = Mock()
+        transcriber.diarizer.process.return_value.sort_by_start_time.return_value = [
+            SimpleNamespace(start=0.8, end=0.95, speaker=0),
+            SimpleNamespace(start=2.05, end=2.2, speaker=1),
+        ]
+        words = [
+            SimpleNamespace(start=0.9, end=1.3, word=" One."),
+            SimpleNamespace(start=1.8, end=2.1, word=" Two."),
+        ]
+        segment = SimpleNamespace(start=1, end=2, text=" One. Two.", words=words)
+        transcriber.asr = Mock()
+        transcriber.asr.transcribe.return_value = ([segment], None)
+
+        chunks = list(transcriber.transcribe([]))
+        self.assertEqual([chunk["speaker_spans"] for chunk in chunks], [
+            [{"speaker_id": 0, "start_ms": 900, "end_ms": 950}],
+            [{"speaker_id": 1, "start_ms": 2050, "end_ms": 2100}],
+        ])
+
     def test_returning_reader_and_overlap_keep_original_text(self):
         words = [
             SimpleNamespace(start=i, end=i + 1, word=text)
