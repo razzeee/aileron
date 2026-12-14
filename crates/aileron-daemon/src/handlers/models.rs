@@ -613,7 +613,10 @@ impl VarlinkInterface for ModelsHandler {
                     parameter_count: metadata.map(|model| model.parameter_count.clone()),
                     quantization: match download {
                         Some(download) => download.quant.clone(),
-                        None => runtime.quantization,
+                        None => profile
+                            .quantization_override
+                            .map(str::to_owned)
+                            .or(runtime.quantization),
                     },
                     context_length: metadata.map(|model| i64::from(model.context_length)),
                     release_date: metadata.and_then(|model| model.release_date.clone()),
@@ -2189,6 +2192,22 @@ fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
     Ok(ids)
 }
 
+const WHISPER_REPO: &str = "ggerganov/whisper.cpp";
+
+fn discovery_repos(model: &llmfit_core::LlmModel) -> Vec<&str> {
+    if crate::llmfit_metadata::whisper_snapshot(model).is_some() {
+        vec![WHISPER_REPO]
+    } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
+        vec![&model.name]
+    } else {
+        model
+            .gguf_sources
+            .iter()
+            .map(|source| source.repo.as_str())
+            .collect()
+    }
+}
+
 fn discovery_source<'a>(profile: &'a Profile, pinned: &HashSet<String>) -> Option<&'a str> {
     let repo = profile.discovery_repo.as_deref()?;
     if profile.source != "user"
@@ -2198,12 +2217,7 @@ fn discovery_source<'a>(profile: &'a Profile, pinned: &HashSet<String>) -> Optio
         return None;
     }
     let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
-    let supported = if crate::llmfit_metadata::is_supported_vits_tts(model) {
-        repo == model.name
-    } else {
-        model.gguf_sources.iter().any(|source| source.repo == repo)
-    };
-    supported.then_some(repo)
+    discovery_repos(model).contains(&repo).then_some(repo)
 }
 
 fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
@@ -2235,11 +2249,7 @@ async fn resolve_model_update(
         .filter(|model| model.name == profile.llmfit_model_id)
         .context("The installed model is no longer in the catalog.")?;
     let info = fetch_hf_model_info(repo).await?;
-    let artifacts = if crate::llmfit_metadata::is_supported_vits_tts(model) {
-        vits_artifacts_from_model_info(repo, &info).await?
-    } else {
-        hf_artifacts_from_model_info(repo, &model.quantization, &info)?
-    };
+    let artifacts = discovery_artifacts(model, repo, &info).await?;
     let manifest = manifests::generated_llmfit_model_manifest(id, artifacts)?;
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
@@ -2270,30 +2280,49 @@ async fn install_generated_llmfit_manifest(
 async fn resolve_llmfit_hf_artifacts(
     model: &llmfit_core::LlmModel,
 ) -> anyhow::Result<(String, Vec<ManifestArtifact>)> {
-    if crate::llmfit_metadata::is_supported_vits_tts(model) {
-        let info = fetch_hf_model_info(&model.name).await?;
-        return Ok((
-            model.name.clone(),
-            vits_artifacts_from_model_info(&model.name, &info).await?,
-        ));
-    }
-
     let mut last_error = None;
-    for source in &model.gguf_sources {
-        match fetch_hf_model_info(&source.repo)
-            .await
-            .and_then(|info| hf_artifacts_from_model_info(&source.repo, &model.quantization, &info))
-        {
-            Ok(artifacts) => return Ok((source.repo.clone(), artifacts)),
+    for repo in discovery_repos(model) {
+        let result = match fetch_hf_model_info(repo).await {
+            Ok(info) => discovery_artifacts(model, repo, &info).await,
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(artifacts) => return Ok((repo.to_owned(), artifacts)),
             Err(error) => last_error = Some(error),
         }
     }
-    match last_error {
-        Some(error) => Err(error).context(format!(
-            "no installable GGUF artifact found for {}",
-            model.name
-        )),
-        None => anyhow::bail!("{} has no GGUF source repositories", model.name),
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{} has no source repositories", model.name)))
+}
+
+async fn discovery_artifacts(
+    model: &llmfit_core::LlmModel,
+    repo: &str,
+    info: &HfModelInfo,
+) -> anyhow::Result<Vec<ManifestArtifact>> {
+    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
+        anyhow::ensure!(
+            !info.sha.trim().is_empty(),
+            "Hugging Face model metadata is missing a repository revision"
+        );
+        let filename = format!("ggml-{}-q5_0.bin", snapshot.variant);
+        let lfs = info
+            .siblings
+            .iter()
+            .find(|file| file.rfilename == filename)
+            .and_then(|file| file.lfs.as_ref())
+            .with_context(|| format!("missing {filename} or its LFS checksum"))?;
+        return Ok(vec![ManifestArtifact {
+            role: "model".into(),
+            filename: "model.bin".into(),
+            url: hf_resolve_url_at_revision(repo, &info.sha, &filename),
+            sha256: lfs.sha256.clone(),
+            size_bytes: lfs.size,
+        }]);
+    }
+    if crate::llmfit_metadata::is_supported_vits_tts(model) {
+        vits_artifacts_from_model_info(repo, info).await
+    } else {
+        hf_artifacts_from_model_info(repo, &model.quantization, info)
     }
 }
 
@@ -6579,6 +6608,7 @@ mod tests {
     fn sam2_catalog_manifest(profile_id: &str, model_id: &str) -> manifests::CatalogProfileInfo {
         manifests::CatalogProfileInfo {
             gguf: None,
+            quantization_override: None,
             runtime_images: Vec::new(),
             profile_id: profile_id.to_string(),
             model_id: model_id.to_string(),
@@ -7887,6 +7917,58 @@ mod tests {
         assert!(!same_model_files(&profile, &manifest.artifacts));
         manifest.artifacts.remove(0);
         assert!(!same_model_files(&profile, &manifest.artifacts));
+    }
+
+    #[tokio::test]
+    async fn whisper_discovery_selects_the_exact_snapshot_for_install_and_update() {
+        let model = manifests::find_generated_llmfit_catalog_model("whisper-medium-q5-0").unwrap();
+        assert_eq!(discovery_repos(model), ["ggerganov/whisper.cpp"]);
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![
+                hf_sibling("ggml-medium.bin", &"a".repeat(64), 100),
+                hf_sibling("ggml-medium-q5_0.bin", &"b".repeat(64), 32),
+            ],
+        };
+        let artifacts = discovery_artifacts(model, WHISPER_REPO, &info)
+            .await
+            .unwrap();
+        let manifest =
+            manifests::generated_llmfit_model_manifest("whisper-medium-q5-0", artifacts).unwrap();
+        assert_eq!(manifest.artifacts.len(), 1);
+        let file = &manifest.artifacts[0];
+        assert_eq!(file.filename, "model.bin");
+        assert_eq!(file.sha256, "b".repeat(64));
+        assert_eq!(file.size_bytes, 32);
+        assert_eq!(
+            file.url,
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/revision/ggml-medium-q5_0.bin"
+        );
+        let mut profile = manifest.into_profile("/model".into());
+        profile.discovery_repo = Some(WHISPER_REPO.into());
+        assert_eq!(
+            discovery_source(&profile, &HashSet::new()),
+            Some(WHISPER_REPO)
+        );
+        info.sha.clear();
+        assert!(
+            discovery_artifacts(model, WHISPER_REPO, &info)
+                .await
+                .is_err()
+        );
+        info.sha = "revision".into();
+        info.siblings[1].lfs = None;
+        assert!(
+            discovery_artifacts(model, WHISPER_REPO, &info)
+                .await
+                .is_err()
+        );
+        info.siblings.pop();
+        assert!(
+            discovery_artifacts(model, WHISPER_REPO, &info)
+                .await
+                .is_err()
+        );
     }
 
     #[test]

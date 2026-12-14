@@ -151,6 +151,13 @@ and offers an update when the model files change. A manifest with the same
 profile ID disables this action. To update a pinned model, ship a revised
 manifest with the new file URLs, checksums and sizes.
 
+For Whisper Medium, Large v3 and Large v3 Turbo, Aileron resolves Q5_0
+weights from `ggerganov/whisper.cpp` and installs them as `model.bin`.
+To pin one of these profiles, use its catalog ID as the manifest filename
+stem, for example `whisper-medium-q5-0.json`. Set `runtime_id` to
+`whisper-cpp` and include `speech.translate` in `use_cases` only for
+models that support translation.
+
 Aileron derives the tier from llmfit's recommended RAM or, if unavailable,
 the manifest's `min_ram_gb`. Up to 4 GB is `small`, over 16 GB is `large`,
 and the rest is `balanced`. Models without a memory estimate default to
