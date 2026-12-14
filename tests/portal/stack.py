@@ -345,6 +345,8 @@ def main():
             if args.latency_json:
                 from portal_latency import measure
 
+                stack.callback(management, "aileron.Models.DeleteProfile",
+                               profile_id=profile["profile_id"], force=True, timeout=15)
                 management("aileron.Permissions.SetAppPermission", app_id=app_id,
                            capability="language.generate", allowed=True)
                 created = create_session(bus, "latency")
