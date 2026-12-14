@@ -65,7 +65,10 @@ pub(crate) fn whisper_variant(model: &LlmModel) -> Option<&str> {
     let variant = model.name.strip_prefix("openai/whisper-")?;
     (model.architecture.as_deref() == Some("whisper")
         && pipeline_tag(model) == Some("automatic-speech-recognition")
-        && matches!(variant, "medium" | "large-v3" | "large-v3-turbo"))
+        && !variant.is_empty()
+        && variant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
     .then_some(variant)
 }
 

@@ -139,6 +139,19 @@ impl VarlinkInterface for ModelsHandler {
         profile_id: String,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
+            if self
+                .state
+                .0
+                .lock()
+                .await
+                .installing_profiles
+                .contains_key(&profile_id)
+            {
+                return call.reply_install_failed(
+                    profile_id,
+                    "An installation is already in progress.".into(),
+                );
+            }
             match resolve_model_update(&self.state, &profile_id).await {
                 Ok(Some(update)) => call.reply(Some(update.revision), update.size_bytes),
                 Ok(None) => call.reply(None, 0),
@@ -154,7 +167,7 @@ impl VarlinkInterface for ModelsHandler {
         revision: String,
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
-            let result = async {
+            let result = install_resolved_profile(&self.state, &profile_id, async {
                 let update = resolve_model_update(&self.state, &profile_id)
                     .await?
                     .context("The model is already up to date.")?;
@@ -162,8 +175,8 @@ impl VarlinkInterface for ModelsHandler {
                     update.revision == revision,
                     "The model changed. Check for updates again."
                 );
-                install_manifest_data(&self.state, update.manifest, update.origin).await
-            }
+                Ok((update.manifest, update.origin))
+            })
             .await;
             match result {
                 Ok(_) => call.reply(),
@@ -402,7 +415,9 @@ impl VarlinkInterface for ModelsHandler {
             )
         });
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
-        let mut profiles = manifests::list_catalog_profiles().unwrap_or_default();
+        let mut profiles =
+            manifests::list_catalog_profiles_in_dirs(manifests::manifest_dirs(), &installed)
+                .unwrap_or_default();
         for profile in &mut profiles {
             let Some(saved) = installed.get(&profile.profile_id) else {
                 continue;
@@ -789,7 +804,7 @@ impl VarlinkInterface for ModelsHandler {
                 artifacts,
             };
             let (auto_assigned, conflicts) =
-                match install_manifest_data(&self.state, manifest, InstallOrigin::Explicit).await {
+                match install_manifest_data(&self.state, manifest).await {
                     Ok(result) => result,
                     Err(e) => return call.reply_install_failed(profile_id, e.to_string()),
                 };
@@ -2237,10 +2252,6 @@ async fn resolve_model_update(
     let (profile, epoch) = {
         let guard = state.0.lock().await;
         let profile = guard.profiles.get(id).context("Profile not found.")?;
-        anyhow::ensure!(
-            !guard.installing_profiles.contains_key(id),
-            "An installation is already in progress."
-        );
         (profile.clone(), state.current_profile_epoch(id))
     };
     let repo = discovery_source(&profile, &pinned_profile_ids()?)
@@ -2272,9 +2283,12 @@ async fn install_generated_llmfit_manifest(
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let model = manifests::find_generated_llmfit_catalog_model(profile_id)
         .ok_or_else(|| anyhow::anyhow!("manifest not found"))?;
-    let (repo, artifacts) = resolve_llmfit_hf_artifacts(model).await?;
-    let manifest = manifests::generated_llmfit_model_manifest(profile_id, artifacts)?;
-    install_manifest_data(state, manifest, InstallOrigin::Discovered(repo)).await
+    install_resolved_profile(state, profile_id, async {
+        let (repo, artifacts) = resolve_llmfit_hf_artifacts(model).await?;
+        let manifest = manifests::generated_llmfit_model_manifest(profile_id, artifacts)?;
+        Ok((manifest, InstallOrigin::Discovered(repo)))
+    })
+    .await
 }
 
 async fn resolve_llmfit_hf_artifacts(
@@ -2718,16 +2732,47 @@ async fn install_manifest_path(
         anyhow::bail!("manifest profile_id does not match requested profile");
     }
 
-    install_manifest_data(state, manifest, InstallOrigin::Explicit).await
+    install_manifest_data(state, manifest).await
 }
 
 async fn install_manifest_data(
     state: &SharedState,
     manifest: ModelManifest,
-    origin: InstallOrigin,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let profile_id = manifest.profile_id.clone();
-    manifests::validate_profile_id(&profile_id)?;
+    install_resolved_profile(state, &profile_id, async {
+        Ok((manifest, InstallOrigin::Explicit))
+    })
+    .await
+}
+
+async fn install_resolved_profile(
+    state: &SharedState,
+    profile_id: &str,
+    resolve: impl Future<Output = anyhow::Result<(ModelManifest, InstallOrigin)>>,
+) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
+    manifests::validate_profile_id(profile_id)?;
+    begin_install(state, profile_id, 0).await?;
+    let result = async {
+        let (manifest, origin) = during_install(state, profile_id, resolve).await?;
+        ensure_install_not_cancelled(state, profile_id).await?;
+        install_manifest_data_inner(state, manifest, origin).await
+    }
+    .await;
+    finish_install(
+        state,
+        profile_id,
+        result.as_ref().err().map(|error| error.to_string()),
+    )
+    .await;
+    result
+}
+
+async fn install_manifest_data_inner(
+    state: &SharedState,
+    manifest: ModelManifest,
+    origin: InstallOrigin,
+) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_model_id(&manifest.model_id)?;
     let total_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?;
     let total_bytes = if manifest.artifacts.iter().any(|a| a.size_bytes == 0) {
@@ -2742,25 +2787,16 @@ async fn install_manifest_data(
     if directory != legacy && !manifest.model_id.starts_with(".aileron-") && legacy.is_dir() {
         paths.push(legacy);
     }
-    begin_model_install(state, &profile_id, &manifest.model_id, paths, total_bytes).await?;
-    let result = install_manifest_data_inner(state, manifest, directory, origin).await;
-    finish_install(
+    configure_model_install(
         state,
-        &profile_id,
-        result.as_ref().err().map(|error| error.to_string()),
+        &manifest.profile_id,
+        &manifest.model_id,
+        paths,
+        total_bytes,
     )
-    .await;
-    result
-}
-
-async fn install_manifest_data_inner(
-    state: &SharedState,
-    manifest: ModelManifest,
-    artifact_dir: PathBuf,
-    origin: InstallOrigin,
-) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
+    .await?;
     manifests::validate_use_cases(&manifest.use_cases)?;
-    let mut profile = manifest.clone().into_profile(artifact_dir.clone());
+    let mut profile = manifest.clone().into_profile(directory.clone());
     let update_epoch = match origin {
         InstallOrigin::Explicit => None,
         InstallOrigin::Discovered(repo) => {
@@ -2799,7 +2835,7 @@ async fn install_manifest_data_inner(
     let installed = install_model_files(
         state,
         &manifest.profile_id,
-        &artifact_dir,
+        &directory,
         Some(&manifest.model_id),
         &manifest.artifacts,
         &runtime_images,
@@ -2838,35 +2874,14 @@ fn open_model_parent(root: &Path, relative_path: &Path) -> anyhow::Result<std::o
     Ok(parent)
 }
 
-#[cfg(test)]
 async fn begin_install(
     state: &SharedState,
     profile_id: &str,
     total_bytes: u64,
 ) -> anyhow::Result<()> {
-    begin_model_install(state, profile_id, profile_id, vec![], total_bytes).await
-}
-
-async fn begin_model_install(
-    state: &SharedState,
-    profile_id: &str,
-    model_id: &str,
-    mut artifact_paths: Vec<PathBuf>,
-    total_bytes: u64,
-) -> anyhow::Result<()> {
-    let _cleanup = model_cleanup::MODEL_CLEANUP.lock().await;
     let mut guard = state.0.lock().await;
     if guard.installing_profiles.contains_key(profile_id) {
         anyhow::bail!("install already running for {profile_id}");
-    }
-    for profile in guard.profiles.all().filter(|p| p.model_id == model_id) {
-        if profile
-            .artifact_path
-            .starts_with(crate::profiles::data_dir().join("models"))
-            && !artifact_paths.contains(&profile.artifact_path)
-        {
-            artifact_paths.push(profile.artifact_path.clone());
-        }
     }
     guard
         .recent_installs
@@ -2874,7 +2889,7 @@ async fn begin_model_install(
     guard.installing_profiles.insert(
         profile_id.to_string(),
         InstallRecord {
-            artifact_paths,
+            artifact_paths: Vec::new(),
             runtime_refs: Vec::new(),
             bytes_pulled: 0,
             total_bytes,
@@ -2886,6 +2901,37 @@ async fn begin_model_install(
             }]),
         },
     );
+    Ok(())
+}
+
+async fn configure_model_install(
+    state: &SharedState,
+    profile_id: &str,
+    model_id: &str,
+    mut artifact_paths: Vec<PathBuf>,
+    total_bytes: u64,
+) -> anyhow::Result<()> {
+    let _cleanup = model_cleanup::MODEL_CLEANUP.lock().await;
+    let mut guard = state.0.lock().await;
+    for profile in guard.profiles.all().filter(|p| p.model_id == model_id) {
+        if profile
+            .artifact_path
+            .starts_with(crate::profiles::data_dir().join("models"))
+            && !artifact_paths.contains(&profile.artifact_path)
+        {
+            artifact_paths.push(profile.artifact_path.clone());
+        }
+    }
+    let install = guard
+        .installing_profiles
+        .get_mut(profile_id)
+        .context("no active profile install")?;
+    anyhow::ensure!(
+        !install.cancel_requested,
+        "install cancelled for {profile_id}"
+    );
+    install.artifact_paths = artifact_paths;
+    install.total_bytes = total_bytes;
     Ok(())
 }
 
@@ -5863,6 +5909,30 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_metadata_resolution_releases_the_profile_for_retry() {
+        let state = install_test_state();
+        let id = "whisper-medium-q5-0";
+        let stalled = install_resolved_profile(&state, id, async {
+            let mut guard = state.0.lock().await;
+            assert_eq!(guard.installing_profiles[id].total_bytes, 0);
+            request_cancel_install(&mut guard, id);
+            drop(guard);
+            std::future::pending().await
+        });
+        let error = tokio::time::timeout(Duration::from_secs(2), stalled)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.to_string(), format!("install cancelled for {id}"));
+        let retry =
+            install_resolved_profile(&state, id, async { anyhow::bail!("metadata unavailable") })
+                .await
+                .unwrap_err();
+        assert_eq!(retry.to_string(), "metadata unavailable");
+        assert!(state.0.lock().await.installing_profiles.is_empty());
     }
 
     #[tokio::test]
