@@ -461,11 +461,7 @@ impl VarlinkInterface for ModelsHandler {
                     fit.notes
                         .push(format!("Smaller download: {}.", alternative.profile_id));
                 }
-                let tier = if profile.tier.is_empty() {
-                    "balanced".to_string()
-                } else {
-                    profile.tier
-                };
+                let tier = profile.tier;
                 let min_ram_gb = metadata
                     .map(|model| model.min_ram_gb)
                     .filter(|gb| *gb > 0.0)

@@ -1,7 +1,6 @@
 {
   "llmfit_model_id": "gradium/phonon-31m-en",
   "runtime_id": "tts-phonon",
-  "tier": "small",
   "use_cases": ["speech.synthesize"],
   "voices": [
     {"id": "Easton", "name": "Easton"},

@@ -1,6 +1,5 @@
 {
   "llmfit_model_id": "Qwen/Qwen2.5-Coder-14B-Instruct",
-  "tier": "large",
   "artifact": {
     "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/resolve/5b379ec4bf71bafecb5f9081ad28b19939128988/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
     "sha256": "2946d28c9e1bb2bcae6d42e8678863a31775df6f740315c7d7e6d6b6411f5937",

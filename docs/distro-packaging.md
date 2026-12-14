@@ -145,6 +145,11 @@ Aileron uses llmfit metadata to choose tasks for models it discovers.
 To pin the weights, ship a manifest with the file's SHA-256 checksum.
 Set `use_cases` in that manifest to override the default tasks.
 
+Aileron derives the tier from llmfit's recommended RAM or, if unavailable,
+the manifest's `min_ram_gb`. Up to 4 GB is `small`, over 16 GB is `large`,
+and the rest is `balanced`. Models without a memory estimate default to
+`balanced`. Set `tier` only to override this choice.
+
 For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
 Use `artifact` for one file or `artifacts` for an explicit list. Give every
 file in a multi-file profile a unique `role`. A llama.cpp vision profile

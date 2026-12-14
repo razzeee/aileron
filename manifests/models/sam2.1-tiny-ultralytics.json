@@ -2,7 +2,6 @@
   "profile_id": "sam2.1-tiny-ultralytics",
   "model_id": "Ultralytics/SAM2.1-tiny",
   "runtime_id": "vision-foundation",
-  "tier": "small",
   "min_ram_gb": 4.0,
   "use_cases": ["vision.segment"],
   "specializations": ["promptable-segmentation", "sam2.1", "ultralytics", "license:apache-2.0", "license:agpl-3.0"],

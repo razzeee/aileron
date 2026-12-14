@@ -1,5 +1,4 @@
 {
-  "tier": "balanced",
   "llmfit_model_id": "google/gemma-4-E4B-it",
   "runtime_options": {
     "VISION_HANDLER": "gemma4"
