@@ -34,6 +34,12 @@ pub fn all() -> &'static [LlmModel] {
     database.get_all_models().as_slice()
 }
 
+pub(crate) fn pipeline_tag(model: &LlmModel) -> Option<&'static str> {
+    DATABASE
+        .get_or_init(ModelDatabase::embedded)
+        .pipeline_tag(&model.name)
+}
+
 pub fn detect_system(memory_limit: &str) -> SystemSpecs {
     let mut system = SystemSpecs::detect();
     if let Ok(bytes) = crate::container::parse_memory_limit(memory_limit) {
