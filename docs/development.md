@@ -69,24 +69,3 @@ and its data in `~/.var/app/org.aileron.Demo/` alone. Per-app Flatpak overrides
 and sandbox preferences do not carry over. Review any old overrides with
 `flatpak override --user --show org.aileron.Demo` and reapply the ones you
 want for the new ID.
-
-### Read summaries aloud
-
-The demo uses the voice selected by libspiel for read-aloud and WAV export.
-Host installations need PyGObject, the Spiel 1.0 and GStreamer 1.0 typelibs,
-`pw-play` and a Spiel speech provider. Neither operation needs an Aileron
-speech model.
-
-The demo Flatpak can use host eSpeak, Piper and Mimic 3 providers. For another
-provider, replace `PROVIDER_BUS_NAME` with its exact session bus name:
-
-```sh
-flatpak override --user --talk-name=PROVIDER_BUS_NAME io.github.razzeee.aileron.Demo
-```
-
-Flatpak keeps separate voice preferences. To copy the host's default voice:
-
-```sh
-flatpak run --command=gsettings io.github.razzeee.aileron.Demo set org.monotonous.libspiel default-voice \
-    "$(gsettings get org.monotonous.libspiel default-voice)"
-```

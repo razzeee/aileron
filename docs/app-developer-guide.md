@@ -240,7 +240,7 @@ Your app controls when to send microphone audio. For an interim transcript, keep
 
 For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
-For speech output, use libspiel with the desktop's speech provider. The [demo](development.md) uses it for read-aloud and WAV export.
+For speech output, use libspiel with the desktop's speech provider.
 
 Pass PNG or JPEG bytes in a readable, sealable memfd. Each vision method
 accepts an `instructions` string for the image. Pass an empty string if you
