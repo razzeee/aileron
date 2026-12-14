@@ -902,6 +902,16 @@ fn generated_runtime_options(model: &LlmModel) -> HashMap<String, String> {
 }
 
 fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
+    // Retain the install and assignment IDs of profiles moved to discovery.
+    if model.quantization == "Q4_K_M" {
+        match model.name.as_str() {
+            "google/codegemma-2b" => return Some("codegemma-2b-q4-k-m".into()),
+            "Qwen/Qwen2.5-Coder-7B-Instruct" => {
+                return Some("qwen2.5-coder-7b-instruct-q4-k-m".into());
+            }
+            _ => {}
+        }
+    }
     if model.name.trim().is_empty() || model.quantization.trim().is_empty() {
         return None;
     }
@@ -923,7 +933,7 @@ fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
         return vec!["speech.synthesize".to_string()];
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
-    dedup_use_cases(language_use_cases(task))
+    dedup_use_cases(language_use_cases(model, task))
 }
 
 fn llmfit_language_use_case(model: &LlmModel) -> Option<UseCase> {
@@ -945,7 +955,10 @@ fn llmfit_language_use_case(model: &LlmModel) -> Option<UseCase> {
     }
 }
 
-fn language_use_cases(use_case: UseCase) -> Vec<&'static str> {
+fn language_use_cases(model: &LlmModel, use_case: UseCase) -> Vec<&'static str> {
+    if crate::llmfit_metadata::pipeline_tag(model) == Some("summarization") {
+        return vec!["language.summarize"];
+    }
     match use_case {
         UseCase::Embedding => vec!["language.embed"],
         UseCase::Coding => vec!["language.extract", "language.analyze"],
@@ -1183,7 +1196,7 @@ fn derive_use_cases(
         } else {
             UseCase::from_model(model)
         };
-        let mut use_cases = language_use_cases(use_case);
+        let mut use_cases = language_use_cases(model, use_case);
         if use_case == UseCase::Multimodal
             || artifacts.iter().any(|artifact| artifact.role == "mmproj")
             || model_capabilities(model).contains(&Capability::Vision)
@@ -2464,6 +2477,20 @@ mod tests {
         assert_eq!(manifest.runtime_id, LLAMA_RUNTIME_ID);
         assert_eq!(manifest.disk_size_gb, 1.0);
         assert_eq!(manifest.artifacts[0].filename, "model.gguf");
+    }
+
+    #[test]
+    fn discovered_coding_profiles_preserve_ids_and_use_cases() {
+        for id in ["codegemma-2b-q4-k-m", "qwen2.5-coder-7b-instruct-q4-k-m"] {
+            let model = find_generated_llmfit_catalog_model(id).expect("installable model");
+            let profile = generated_catalog_profile_from_model(model).unwrap();
+            assert_eq!(profile.profile_id, id);
+            assert_eq!(profile.use_cases, ["language.extract", "language.analyze"]);
+            assert_eq!(
+                derive_use_cases(LLAMA_RUNTIME_ID, &[], Some(model)).unwrap(),
+                profile.use_cases
+            );
+        }
     }
 
     #[test]

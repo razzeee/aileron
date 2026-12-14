@@ -142,6 +142,8 @@ changes under `manifests/runtimes/` and ship them together.
 Each model manifest lists the files to download, their checksums and sizes, the supported tasks, and the runtime and llmfit metadata IDs. Installing the JSON file adds the profile to the manager and makes it available to `InstallManifest`. The user chooses whether to download the weights.
 
 For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
+Discovered models use llmfit metadata to select default tasks. Ship a manifest
+to pin the download by SHA-256 or set `use_cases` to override those defaults.
 Use `artifact` for one file or `artifacts` for an explicit list. Give every
 file in a multi-file profile a unique `role`. A llama.cpp vision profile
 typically needs both `model` and `mmproj`.

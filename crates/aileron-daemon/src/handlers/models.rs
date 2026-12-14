@@ -2351,11 +2351,10 @@ fn hf_artifacts_from_model_info(
     info: &HfModelInfo,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
     let files = select_hf_model_files(quantization, &info.siblings)?;
-    let revision = if info.sha.is_empty() {
-        "main"
-    } else {
-        &info.sha
-    };
+    if info.sha.trim().is_empty() {
+        anyhow::bail!("Hugging Face model metadata is missing a repository revision");
+    }
+    let revision = &info.sha;
     let count = files.len();
     let mut artifacts = Vec::new();
     for (index, file) in files.into_iter().enumerate() {
@@ -7669,7 +7668,7 @@ mod tests {
     #[test]
     fn hf_artifact_selection_prefers_matching_unsplit_quantized_file() {
         let info = HfModelInfo {
-            sha: String::new(),
+            sha: "0123456789abcdef".to_string(),
             siblings: vec![
                 hf_sibling(
                     "UD-Q4_K_M.gguf",
@@ -7707,12 +7706,17 @@ mod tests {
         assert_eq!(artifacts[0].filename, "model.gguf");
         assert_eq!(
             artifacts[0].url,
-            "https://huggingface.co/owner/repo%20name/resolve/main/nested/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+            "https://huggingface.co/owner/repo%20name/resolve/0123456789abcdef/nested/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
         );
         assert_eq!(artifacts[0].sha256, "a".repeat(64));
         assert_eq!(artifacts[0].size_bytes, 7);
         assert_eq!(artifacts[1].role, "mmproj");
         assert_eq!(artifacts[1].filename, "mmproj.gguf");
+        assert!(
+            artifacts[1]
+                .url
+                .ends_with("/0123456789abcdef/mmproj-F16.gguf")
+        );
     }
 
     #[test]
@@ -7878,6 +7882,7 @@ mod tests {
     fn hf_lfs_metadata_accepts_sha256_field_from_api() {
         let data = r#"
         {
+          "sha": "0123456789abcdef",
           "siblings": [{
             "rfilename": "mxbai-embed-xsmall-v1.Q4_K_M.gguf",
             "lfs": {
