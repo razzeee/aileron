@@ -857,13 +857,16 @@ fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
 fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
     let runtime_id = generated_profile_runtime_id(model)?;
     let profile_id = generated_llmfit_profile_id(model)?;
-    let whisper = crate::llmfit_metadata::whisper_snapshot(model);
-    let disk_size_gb = match &whisper {
-        Some(snapshot) => snapshot.estimated_bytes as f64,
-        None => model.estimate_disk_gb(&model.quantization) * 1e9,
-    } / 1_073_741_824.0;
+    let whisper = runtime_id == WHISPER_RUNTIME_ID;
+    let estimated_gb = if whisper {
+        const Q5_0_BYTES_PER_WEIGHT: f64 = 22.0 / 32.0;
+        model.params_b() * Q5_0_BYTES_PER_WEIGHT
+    } else {
+        model.estimate_disk_gb(&model.quantization)
+    };
+    let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
     Some(CatalogProfileInfo {
-        quantization_override: whisper.map(|_| "Q5_0"),
+        quantization_override: whisper.then_some("Q5_0"),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(model.quantization.clone()),
             ..Default::default()
@@ -883,7 +886,7 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
 }
 
 fn generated_profile_runtime_id(model: &LlmModel) -> Option<&'static str> {
-    if crate::llmfit_metadata::whisper_snapshot(model).is_some() {
+    if crate::llmfit_metadata::whisper_variant(model).is_some() {
         Some(WHISPER_RUNTIME_ID)
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
@@ -921,8 +924,8 @@ fn legacy_manifest_profile_id(model: &LlmModel) -> Option<&'static str> {
 }
 
 fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
-    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
-        return Some(format!("whisper-{}-q5-0", snapshot.variant));
+    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
+        return Some(format!("whisper-{variant}-q5-0"));
     }
     if let Some(id) = legacy_manifest_profile_id(model) {
         return Some(id.to_owned());
@@ -950,8 +953,8 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
 }
 
 fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
-    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
-        return if snapshot.variant == "large-v3-turbo" {
+    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
+        return if variant == "large-v3-turbo" {
             vec!["speech.transcribe".into()]
         } else {
             WHISPER_USE_CASES.map(String::from).into()
@@ -2538,13 +2541,26 @@ mod tests {
             assert_eq!(profile.llmfit_model_id, format!("openai/whisper-{variant}"));
             assert_eq!(profile.runtime_id, WHISPER_RUNTIME_ID);
             assert_eq!(profile.quantization_override, Some("Q5_0"));
-            assert!((0.4..1.1).contains(&profile.disk_size_gb));
+            assert!(profile.disk_size_gb > 0.0);
             if variant == "large-v3-turbo" {
                 assert_eq!(profile.use_cases, ["speech.transcribe"]);
             } else {
                 assert_eq!(profile.use_cases, ["speech.transcribe", "speech.translate"]);
             }
         }
+    }
+
+    #[test]
+    fn whisper_disk_estimate_tracks_llmfit_parameter_corrections() {
+        let mut model = crate::llmfit_metadata::find("openai/whisper-medium")
+            .unwrap()
+            .clone();
+        model.parameters_raw = Some(307_000_000);
+        let previous = generated_catalog_profile_from_model(&model).unwrap();
+        model.parameters_raw = Some(769_000_000);
+        let profile = generated_catalog_profile_from_model(&model).unwrap();
+        assert!(profile.disk_size_gb > previous.disk_size_gb * 2.0);
+        assert!((0.48..0.51).contains(&profile.disk_size_gb));
     }
 
     #[test]
