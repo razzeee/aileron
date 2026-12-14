@@ -61,28 +61,12 @@ pub fn is_supported_vits_tts(model: &LlmModel) -> bool {
         && Capability::infer(model).contains(&Capability::Tts)
 }
 
-pub(crate) struct WhisperSnapshot<'a> {
-    pub variant: &'a str,
-    pub estimated_bytes: u64,
-}
-
-pub(crate) fn whisper_snapshot(model: &LlmModel) -> Option<WhisperSnapshot<'_>> {
+pub(crate) fn whisper_variant(model: &LlmModel) -> Option<&str> {
     let variant = model.name.strip_prefix("openai/whisper-")?;
-    if model.architecture.as_deref() != Some("whisper")
-        || pipeline_tag(model) != Some("automatic-speech-recognition")
-    {
-        return None;
-    }
-    let estimated_bytes = match variant {
-        "medium" => 539_212_467,
-        "large-v3" => 1_081_140_203,
-        "large-v3-turbo" => 574_041_195,
-        _ => return None,
-    };
-    Some(WhisperSnapshot {
-        variant,
-        estimated_bytes,
-    })
+    (model.architecture.as_deref() == Some("whisper")
+        && pipeline_tag(model) == Some("automatic-speech-recognition")
+        && matches!(variant, "medium" | "large-v3" | "large-v3-turbo"))
+    .then_some(variant)
 }
 
 pub fn supported_languages_option(model: &LlmModel) -> Option<String> {

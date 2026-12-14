@@ -2195,7 +2195,7 @@ fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
 const WHISPER_REPO: &str = "ggerganov/whisper.cpp";
 
 fn discovery_repos(model: &llmfit_core::LlmModel) -> Vec<&str> {
-    if crate::llmfit_metadata::whisper_snapshot(model).is_some() {
+    if crate::llmfit_metadata::whisper_variant(model).is_some() {
         vec![WHISPER_REPO]
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         vec![&model.name]
@@ -2299,12 +2299,12 @@ async fn discovery_artifacts(
     repo: &str,
     info: &HfModelInfo,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
-    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
+    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
         anyhow::ensure!(
             !info.sha.trim().is_empty(),
             "Hugging Face model metadata is missing a repository revision"
         );
-        let filename = format!("ggml-{}-q5_0.bin", snapshot.variant);
+        let filename = format!("ggml-{variant}-q5_0.bin");
         let lfs = info
             .siblings
             .iter()
