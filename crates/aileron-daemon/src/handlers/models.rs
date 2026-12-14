@@ -411,12 +411,11 @@ impl VarlinkInterface for ModelsHandler {
             )
         });
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
-        let mut profiles = manifests::list_catalog_profiles_in_dirs(
-            manifests::manifest_dirs(),
-            &installed,
-            &runtimes,
-        )
-        .unwrap_or_default();
+        let dirs = manifests::manifest_dirs();
+        let catalog =
+            manifests::RuntimeManifestStore::load_from_dirs(dirs.clone()).map_err(io_err)?;
+        let mut profiles =
+            manifests::list_catalog_profiles_in_dirs(dirs, &installed, &catalog).map_err(io_err)?;
         for profile in &mut profiles {
             let Some(saved) = installed.get(&profile.profile_id) else {
                 continue;
@@ -451,7 +450,7 @@ impl VarlinkInterface for ModelsHandler {
                 let candidates = runtimes.local_candidates_for_profile(saved, variant);
                 crate::container::installed_runtime_variant(&candidates, &config)
             } else {
-                runtimes
+                catalog
                     .candidates_for_images(&profile.runtime_id, &profile.runtime_images, variant)
                     .first()
                     .map(|candidate| candidate.variant)
@@ -2268,7 +2267,7 @@ async fn install_generated_llmfit_manifest(
     state: &SharedState,
     profile_id: &str,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
-    let runtimes = state.0.lock().await.runtimes.clone();
+    let runtimes = manifests::RuntimeManifestStore::load()?;
     let model = manifests::find_generated_llmfit_catalog_model(profile_id, &runtimes)
         .ok_or_else(|| anyhow::anyhow!("manifest not found"))?;
     install_resolved_profile(state, profile_id, async {

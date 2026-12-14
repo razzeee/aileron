@@ -688,6 +688,15 @@ exec "$REAL_SKOPEO" "$@"
         assert "whisper-cpp" in catalog and "wrong-engine" not in catalog
         assert catalog["limited"]["fit_level"] == "too_large", catalog["limited"]
         assert catalog["limited"]["memory_available_gb"] <= 1
+        vision_path = root / "runtimes/vision-foundation.json"
+        shipped = Path(__file__).resolve().parents[1] / "manifests/runtimes/vision-foundation.json"
+        vision = json.loads(shipped.read_text())
+        vision_path.write_text(json.dumps(vision))
+        assert any(p["profile_id"] == "yolo26n" for p in call("ListCatalog")["profiles"])
+        del vision["discovery"]
+        vision_path.write_text(json.dumps(vision))
+        assert not any(p["profile_id"] == "yolo26n" for p in call("ListCatalog")["profiles"])
+        vision_path.unlink()
         nested_manifest = json.loads((root / "models/llama-cpp.json").read_text())
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])
