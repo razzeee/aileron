@@ -3927,11 +3927,7 @@ mod tests {
 
     #[test]
     fn warm_context_is_reused_only_for_automatic_sizing() {
-        let manifest = crate::manifests::read_model_manifest_path(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
-        )
-        .unwrap();
+        let manifest = crate::manifests::test_gguf_manifest();
         let mut attempt = RuntimeSpawnAttempt {
             fit_profile: Some(Arc::new(manifest.into_profile("/model".into()))),
             variant: Variant::Cpu,
@@ -3951,11 +3947,7 @@ mod tests {
 
     #[test]
     fn filtered_gpu_leaves_startup_probe_for_fallback() {
-        let manifest = crate::manifests::read_model_manifest_path(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
-        )
-        .unwrap();
+        let manifest = crate::manifests::test_gguf_manifest();
         let weights = tempfile::tempdir().unwrap();
         std::fs::write(weights.path().join("model.gguf"), b"model").unwrap();
         let attempt = RuntimeSpawnAttempt {

@@ -31,7 +31,20 @@ pub struct RuntimeManifestStore {
 struct RuntimeManifest {
     runtime_id: String,
     images: HashMap<String, String>,
-    discovery: Option<WhisperDiscovery>,
+    discovery: Option<Discovery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum Discovery {
+    Whisper(WhisperDiscovery),
+    Llama { task_overrides: Vec<TaskOverride> },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TaskOverride {
+    models: Vec<String>,
+    use_cases: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -351,7 +364,10 @@ impl RuntimeManifestStore {
         &self,
         model: &'a LlmModel,
     ) -> Option<(&WhisperDiscovery, &'a str)> {
-        let rule = self.runtimes.get(WHISPER_RUNTIME_ID)?.discovery.as_ref()?;
+        let Discovery::Whisper(rule) = self.runtimes.get(WHISPER_RUNTIME_ID)?.discovery.as_ref()?
+        else {
+            return None;
+        };
         let variant = model.name.strip_prefix(&rule.model_prefix)?;
         (model.architecture.as_deref() == Some("whisper")
             && crate::llmfit_metadata::pipeline_tag(model) == Some("automatic-speech-recognition")
@@ -722,12 +738,14 @@ pub(crate) fn list_catalog_profiles_in_dirs(
         if !installed.is_empty()
             && !installed.contains_key(&profile.profile_id)
             && let Some(quant) = profile.gguf.as_ref().and_then(|d| d.quant.as_deref())
-            && let Some(short) = short_model_id(&profile.llmfit_model_id, quant)
-            && let Some(saved) = installed.get(&short)
-            && saved.llmfit_model_id == profile.llmfit_model_id
-            && !seen_profile_ids.contains(&short)
+            && let Some(saved) = short_gguf_ids(&profile.llmfit_model_id, quant)
+                .filter_map(|id| installed.get(&id))
+                .find(|saved| {
+                    saved.llmfit_model_id == profile.llmfit_model_id
+                        && !seen_profile_ids.contains(&saved.profile_id)
+                })
         {
-            profile.profile_id = short;
+            profile.profile_id.clone_from(&saved.profile_id);
             profile.model_id.clone_from(&saved.model_id);
         }
         profiles.push(profile);
@@ -759,7 +777,7 @@ pub(crate) fn find_generated_llmfit_catalog_model(
     }
     let mut aliases = models.filter(|model| {
         model.format == ModelFormat::Gguf
-            && short_model_id(&model.name, &model.quantization).as_deref() == Some(profile_id)
+            && short_gguf_ids(&model.name, &model.quantization).any(|id| id == profile_id)
     });
     let model = aliases.next()?;
     aliases.next().is_none().then_some(model)
@@ -1029,6 +1047,17 @@ fn short_model_id(name: &str, quant: &str) -> Option<String> {
         .map(|id| id.replace('_', "-"))
 }
 
+fn short_gguf_ids(name: &str, quant: &str) -> impl Iterator<Item = String> + use<> {
+    short_model_id(name, quant).into_iter().flat_map(|id| {
+        let compact = id.split_once('-').and_then(|(family, rest)| {
+            let (major, _) = rest.split_once('.')?;
+            major.parse::<u32>().ok()?;
+            Some(format!("{family}{rest}"))
+        });
+        std::iter::once(id).chain(compact)
+    })
+}
+
 fn generated_llmfit_profile_id(
     model: &LlmModel,
     runtimes: &RuntimeManifestStore,
@@ -1072,6 +1101,16 @@ fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore)
     }
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         return vec!["speech.synthesize".to_string()];
+    }
+    if let Some(Discovery::Llama { task_overrides }) = runtimes
+        .runtimes
+        .get(LLAMA_RUNTIME_ID)
+        .and_then(|runtime| runtime.discovery.as_ref())
+        && let Some(group) = task_overrides
+            .iter()
+            .find(|group| group.models.contains(&model.name))
+    {
+        return group.use_cases.clone();
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
     dedup_use_cases(language_use_cases(model, task))
@@ -1479,11 +1518,32 @@ fn parse_runtime_manifest_json(data: &str) -> Result<RuntimeManifest> {
 fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     let manifest: RuntimeManifest = serde_json::from_slice(data)?;
     validate_non_empty("runtime_id", &manifest.runtime_id)?;
-    if let Some(discovery) = &manifest.discovery {
-        if manifest.runtime_id != WHISPER_RUNTIME_ID {
-            bail!("discovery is only supported for {WHISPER_RUNTIME_ID}");
+    match (manifest.runtime_id.as_str(), &manifest.discovery) {
+        (_, None) => {}
+        (WHISPER_RUNTIME_ID, Some(Discovery::Whisper(rule))) => rule.validate()?,
+        (LLAMA_RUNTIME_ID, Some(Discovery::Llama { task_overrides })) => {
+            let mut seen = HashSet::new();
+            for group in task_overrides {
+                if group.models.is_empty() {
+                    bail!("task overrides require at least one model");
+                }
+                for model in &group.models {
+                    validate_non_empty("task_overrides.models", model)?;
+                    if !seen.insert(model) {
+                        bail!("duplicate task override for {model}");
+                    }
+                }
+                validate_use_cases(&group.use_cases)?;
+                for task in &group.use_cases {
+                    if !task.starts_with("language.")
+                        || !decision_mode_matches_use_case(LLAMA_RUNTIME_ID, task)
+                    {
+                        bail!("unsupported llama.cpp discovery task: {task}");
+                    }
+                }
+            }
         }
-        discovery.validate()?;
+        (runtime, _) => bail!("invalid discovery settings for {runtime}"),
     }
     if manifest.images.is_empty() {
         bail!("runtime manifest must define at least one image");
@@ -1606,6 +1666,22 @@ pub(crate) fn validate_model_id(id: &str) -> Result<()> {
         bail!("model_id must be a relative model store path with non-reserved components");
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_gguf_manifest() -> ModelManifest {
+    parse_model_manifest_json(
+        &serde_json::json!({
+            "llmfit_model_id": "meta-llama/Llama-3.2-3B-Instruct",
+            "artifact": {
+                "url": "https://example.invalid/model-Q4_K_M.gguf",
+                "sha256": "a".repeat(64),
+                "size_bytes": 2_000_000_000_u64
+            }
+        })
+        .to_string(),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]
@@ -2694,6 +2770,100 @@ mod tests {
                 derive_use_cases(LLAMA_RUNTIME_ID, &[], Some(model)).unwrap(),
                 profile.use_cases
             );
+        }
+    }
+
+    #[test]
+    fn discovered_text_profiles_preserve_installed_ids_and_task_groups() {
+        let runtimes = shipped_runtimes();
+        let mut installed = HashMap::new();
+        for id in [
+            "llama3.2-3b-instruct-q4-k-m",
+            "mistral-7b-instruct-v0.3-q4-k-m",
+            "qwen2.5-14b-instruct-q4-k-m",
+            "deepseek-r1-distill-qwen-7b-q4-k-m",
+        ] {
+            let model = find_generated_llmfit_catalog_model(id, &runtimes).expect(id);
+            let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+            let expected = if id.starts_with("deepseek") {
+                vec!["language.summarize", "language.extract", "language.analyze"]
+            } else {
+                vec![
+                    "language.summarize",
+                    "language.translate",
+                    "language.rephrase",
+                    "language.extract",
+                    "language.analyze",
+                ]
+            };
+            assert_eq!(profile.use_cases, expected, "{id}");
+            let manifest =
+                generated_llmfit_model_manifest(id, test_gguf_manifest().artifacts, &runtimes)
+                    .unwrap();
+            assert_eq!(manifest.use_cases, expected);
+            installed.insert(id.to_owned(), manifest.into_profile("/model".into()));
+        }
+        let catalog = list_catalog_profiles_in_dirs(vec![], &installed, &runtimes).unwrap();
+        for saved in installed.values() {
+            let mut profiles = catalog
+                .iter()
+                .filter(|p| p.llmfit_model_id == saved.llmfit_model_id);
+            assert_eq!(profiles.next().unwrap().profile_id, saved.profile_id);
+            assert!(profiles.next().is_none());
+        }
+        let other = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
+        assert!(
+            !generated_llmfit_use_cases(other, &runtimes).contains(&"language.translate".into())
+        );
+    }
+
+    #[test]
+    fn packaged_gguf_pin_replaces_runtime_task_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        let pin = serde_json::json!({
+            "llmfit_model_id": "Qwen/Qwen2.5-14B-Instruct",
+            "use_cases": ["language.summarize"],
+            "artifact": {
+                "url": "https://example.invalid/pinned-Q4_K_M.gguf",
+                "sha256": "b".repeat(64),
+                "size_bytes": 1073741824
+            }
+        });
+        std::fs::write(models.join("pinned.json"), pin.to_string()).unwrap();
+        let catalog = list_catalog_profiles_in_dirs(
+            vec![dir.path().to_owned()],
+            &HashMap::new(),
+            &shipped_runtimes(),
+        )
+        .unwrap();
+        let mut matches = catalog
+            .iter()
+            .filter(|p| p.llmfit_model_id == "Qwen/Qwen2.5-14B-Instruct");
+        let pinned = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(pinned.profile_id, "pinned");
+        assert_eq!(pinned.use_cases, ["language.summarize"]);
+        assert_eq!(pinned.disk_size_gb, 1.0);
+    }
+
+    #[test]
+    fn llama_discovery_rejects_conflicting_or_unsupported_tasks() {
+        let mut data = serde_json::json!({
+            "runtime_id": "llama-cpp",
+            "images": {"cpu": "example/llama:cpu"},
+            "discovery": {"task_overrides": [
+                {"models": ["org/model"], "use_cases": ["language.translate"]},
+                {"models": ["org/model"], "use_cases": ["language.summarize"]}
+            ]}
+        });
+        assert!(parse_runtime_manifest_json(&data.to_string()).is_err());
+        data["discovery"]["task_overrides"][1]["models"][0] = "org/another".into();
+        parse_runtime_manifest_json(&data.to_string()).unwrap();
+        for task in ["speech.transcribe", "language.classify", "language.unknown"] {
+            data["discovery"]["task_overrides"][1]["use_cases"][0] = task.into();
+            assert!(parse_runtime_manifest_json(&data.to_string()).is_err());
         }
     }
 
