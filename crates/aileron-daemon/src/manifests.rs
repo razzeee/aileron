@@ -901,16 +901,17 @@ fn generated_runtime_options(model: &LlmModel) -> HashMap<String, String> {
     options
 }
 
+fn legacy_manifest_profile_id(model: &LlmModel) -> Option<&'static str> {
+    match (model.name.as_str(), model.quantization.as_str()) {
+        ("google/codegemma-2b", "Q4_K_M") => Some("codegemma-2b-q4-k-m"),
+        ("Qwen/Qwen2.5-Coder-7B-Instruct", "Q4_K_M") => Some("qwen2.5-coder-7b-instruct-q4-k-m"),
+        _ => None,
+    }
+}
+
 fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
-    // Retain the install and assignment IDs of profiles moved to discovery.
-    if model.quantization == "Q4_K_M" {
-        match model.name.as_str() {
-            "google/codegemma-2b" => return Some("codegemma-2b-q4-k-m".into()),
-            "Qwen/Qwen2.5-Coder-7B-Instruct" => {
-                return Some("qwen2.5-coder-7b-instruct-q4-k-m".into());
-            }
-            _ => {}
-        }
+    if let Some(id) = legacy_manifest_profile_id(model) {
+        return Some(id.to_owned());
     }
     if model.name.trim().is_empty() || model.quantization.trim().is_empty() {
         return None;
