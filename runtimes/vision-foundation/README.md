@@ -112,12 +112,12 @@ The runtime selects the loader by use case and profile specialization. Detection
 
 ## Manifests
 
-The runtime image manifest is `manifests/runtimes/vision-foundation.json`.
+The [runtime manifest](../../manifests/runtimes/vision-foundation.json) pins the image and the Ultralytics release assets. The daemon builds these profiles offline:
 
-Curated model manifests are available under `manifests/models/`:
+- `yolo26n` for `vision.detect` using an AGPL-3.0 Ultralytics YOLO26 nano PyTorch artifact.
+- `sam2.1-tiny-ultralytics` for `vision.segment` using the Ultralytics-packaged SAM2.1 tiny checkpoint.
+- `yolo26n-depth` for `vision.depth` using calibrated YOLO26 nano depth.
 
-- `yolo26n.json` for `vision.detect` using an AGPL-3.0 Ultralytics YOLO26 nano PyTorch artifact.
-- `sam2.1-tiny-ultralytics.json` for `vision.segment` using the Ultralytics-packaged SAM2.1 tiny checkpoint.
-- `yolo26n-depth.json` for `vision.depth` using calibrated YOLO26 nano depth.
+Run `python3 runtimes/update-catalog.py --ultralytics-release v8.4.0` from the repository root to refresh the selected assets' SHA-256 digests and sizes from GitHub. Review the changes before publishing. The command leaves the runtime image pin alone.
 
 Ultralytics 8.4.115 is AGPL-3.0. The distributed runtime therefore relies on AGPL-3.0 unless the distributor obtains an Ultralytics enterprise license. SAM2.1's checkpoint also retains its Apache-2.0 model license. Release remains gated on confirming that the chosen Ultralytics license path is acceptable.

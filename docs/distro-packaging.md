@@ -158,11 +158,18 @@ Unsloth's QAT build. If the group includes `vision.describe` or `vision.ocr`,
 installs and updates require a projector from the same repository revision
 as the weights. Offline size estimates exclude the projector.
 
-For models installed through discovery, **Installed Profiles** offers
+For models installed through llmfit discovery, **Installed Profiles** offers
 **Check for Updates**. Aileron checks the original Hugging Face repository
 and offers an update when the model files change. A manifest with the same
 profile ID disables this action. To update a pinned model, ship a revised
 manifest with the new file URLs, checksums and sizes.
+
+The [vision runtime manifest](../manifests/runtimes/vision-foundation.json)
+pins several checkpoints from one Ultralytics release. Each asset installs
+as `model.pt`. The profile ID defaults to the asset name without `.pt`.
+To replace one checkpoint, ship an ordinary model manifest with the same
+profile ID. Omit `discovery` from the runtime to supply all checkpoints
+yourself.
 
 The [Whisper runtime manifest](../manifests/runtimes/whisper-cpp.json)
 groups the discovery settings for all Whisper profiles. Keep its `discovery`

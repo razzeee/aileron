@@ -115,10 +115,8 @@ impl ProfileStore {
             profile.retain_compatible_use_cases();
             if profile.supports_use_case("speech.translate")
                 && crate::manifests::validate_profile_id(&profile.profile_id).is_ok()
-                && let Some(manifest_path) =
-                    crate::manifests::find_model_manifest(&profile.profile_id)?
+                && let Some(manifest) = crate::manifests::find_model_manifest(&profile.profile_id)?
             {
-                let manifest = crate::manifests::read_model_manifest_path(&manifest_path)?;
                 profile.apply_catalog_speech_capability(&manifest);
             }
             profiles.insert(profile.profile_id.clone(), profile);
@@ -429,23 +427,19 @@ fn load_system_profiles(
     model_dir: &Path,
 ) -> Result<HashMap<String, Profile>> {
     let mut profiles = HashMap::new();
-    for dir in manifest_dirs {
-        for (_, manifest) in crate::manifests::catalog_manifests_in(dir)? {
-            let artifact_dir = model_dir.join(&manifest.model_id);
-            if !artifact_dir.is_dir()
-                || !system_artifacts_match(&artifact_dir, &manifest.artifacts)?
-            {
-                continue;
-            }
-
-            let mut profile = manifest.into_profile(artifact_dir);
-            profile.retain_compatible_use_cases();
-            profile.installed_at = "system".to_string();
-            profile.source = "system".to_string();
-            profiles
-                .entry(profile.profile_id.clone())
-                .or_insert(profile);
+    for manifest in crate::manifests::load_pinned_manifests(manifest_dirs)? {
+        let artifact_dir = model_dir.join(&manifest.model_id);
+        if !artifact_dir.is_dir() || !system_artifacts_match(&artifact_dir, &manifest.artifacts)? {
+            continue;
         }
+
+        let mut profile = manifest.into_profile(artifact_dir);
+        profile.retain_compatible_use_cases();
+        profile.installed_at = "system".to_string();
+        profile.source = "system".to_string();
+        profiles
+            .entry(profile.profile_id.clone())
+            .or_insert(profile);
     }
     Ok(profiles)
 }
