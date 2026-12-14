@@ -139,6 +139,9 @@ changes under `manifests/runtimes/` and ship them together.
 Each model manifest lists the files to download, their checksums and sizes, the supported tasks, and the runtime and llmfit metadata IDs. Installing the JSON file adds the profile to the manager and makes it available to `InstallManifest`. The user chooses whether to download the weights.
 
 Aileron uses llmfit metadata to choose tasks for models it discovers.
+Chat models with at least two distinct two-letter language codes in llmfit
+also offer `language.translate`. This does not guarantee translation quality
+for every language pair.
 To pin the weights, ship a manifest with the file's SHA-256 checksum.
 Set `use_cases` in that manifest to override the default tasks.
 
