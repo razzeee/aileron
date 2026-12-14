@@ -2753,12 +2753,21 @@ async fn install_resolved_profile(
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_profile_id(profile_id)?;
     begin_install(state, profile_id, 0).await?;
-    let result = async {
+    let prepared = async {
         let (manifest, origin) = during_install(state, profile_id, resolve).await?;
         ensure_install_not_cancelled(state, profile_id).await?;
-        install_manifest_data_inner(state, manifest, origin).await
+        let directory = prepare_model_install(state, &manifest).await?;
+        Ok((manifest, origin, directory))
     }
     .await;
+    let (manifest, origin, directory) = match prepared {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            finish_install(state, profile_id, None).await;
+            return Err(error);
+        }
+    };
+    let result = install_manifest_data_inner(state, manifest, origin, directory).await;
     finish_install(
         state,
         profile_id,
@@ -2768,11 +2777,10 @@ async fn install_resolved_profile(
     result
 }
 
-async fn install_manifest_data_inner(
+async fn prepare_model_install(
     state: &SharedState,
-    manifest: ModelManifest,
-    origin: InstallOrigin,
-) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
+    manifest: &ModelManifest,
+) -> anyhow::Result<PathBuf> {
     manifests::validate_model_id(&manifest.model_id)?;
     let total_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?;
     let total_bytes = if manifest.artifacts.iter().any(|a| a.size_bytes == 0) {
@@ -2795,6 +2803,15 @@ async fn install_manifest_data_inner(
         total_bytes,
     )
     .await?;
+    Ok(directory)
+}
+
+async fn install_manifest_data_inner(
+    state: &SharedState,
+    manifest: ModelManifest,
+    origin: InstallOrigin,
+    directory: PathBuf,
+) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_use_cases(&manifest.use_cases)?;
     let mut profile = manifest.clone().into_profile(directory.clone());
     let update_epoch = match origin {
@@ -5932,7 +5949,9 @@ mod tests {
                 .await
                 .unwrap_err();
         assert_eq!(retry.to_string(), "metadata unavailable");
-        assert!(state.0.lock().await.installing_profiles.is_empty());
+        let guard = state.0.lock().await;
+        assert!(guard.installing_profiles.is_empty());
+        assert!(guard.recent_installs.is_empty());
     }
 
     #[tokio::test]
