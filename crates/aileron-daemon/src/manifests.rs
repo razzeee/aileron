@@ -1184,10 +1184,25 @@ fn language_use_cases(model: &LlmModel, use_case: UseCase) -> Vec<&'static str> 
     match use_case {
         UseCase::Embedding => vec!["language.embed"],
         UseCase::Coding => vec!["language.extract", "language.analyze"],
+        UseCase::Chat if is_multilingual(model) => {
+            let mut tasks = default_language_use_cases();
+            tasks.insert(1, "language.translate");
+            tasks
+        }
         UseCase::General | UseCase::Reasoning | UseCase::Chat | UseCase::Multimodal => {
             default_language_use_cases()
         }
     }
+}
+
+fn is_multilingual(model: &LlmModel) -> bool {
+    let mut codes = model
+        .languages
+        .iter()
+        .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()));
+    codes
+        .next()
+        .is_some_and(|first| codes.any(|code| !code.eq_ignore_ascii_case(first)))
 }
 
 fn manifest_disk_size_gb(manifest: &ModelManifest) -> f64 {
@@ -2325,7 +2340,7 @@ mod tests {
         );
         assert!(manifest.use_cases.contains(&"language.analyze".to_string()));
         assert!(
-            !manifest
+            manifest
                 .use_cases
                 .contains(&"language.translate".to_string())
         );
@@ -2678,6 +2693,27 @@ mod tests {
         );
         assert!(!profile.use_cases.contains(&"vision.describe".to_string()));
         assert!(profile.disk_size_gb > 0.0);
+    }
+
+    #[test]
+    fn translation_requires_distinct_languages_on_chat_models() {
+        let mut model = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct")
+            .unwrap()
+            .clone();
+        let runtimes = RuntimeManifestStore::default();
+        model.languages = vec!["en".into(), "EN".into(), "on-device".into()];
+        assert!(
+            !generated_llmfit_use_cases(&model, &runtimes).contains(&"language.translate".into())
+        );
+        model.languages.push("fr".into());
+        assert!(
+            generated_llmfit_use_cases(&model, &runtimes).contains(&"language.translate".into())
+        );
+        model.use_case = "Code generation".into();
+        assert_eq!(
+            generated_llmfit_use_cases(&model, &runtimes),
+            ["language.extract", "language.analyze"]
+        );
     }
 
     #[test]
