@@ -50,7 +50,7 @@ you only need a [model manifest](distro-packaging.md), not another adapter.
 Implement the private [aileron.Runtime Varlink interface](../crates/aileron-runtime-wire/aileron.Runtime.varlink) on file descriptor 0. The daemon passes a connected Unix stream socket through `crun`. Read requests and write replies on that socket. After loading the model, write `[runtime-name] ready` to stderr. Use stderr for logs and startup status.
 
 The daemon and all shipped runtimes use the same Rust implementation in
-`aileron-runtime-wire`. The vision and VITS images include its CPython
+`aileron-runtime-wire`. The vision image includes its CPython
 extension. To run their adapters or benchmark clients from a source checkout,
 add `$(sh runtimes/build-python-wire.sh)` to `PYTHONPATH`.
 
@@ -68,8 +68,8 @@ overall startup deadline.
 
 - Each frame is one UTF-8 JSON object terminated by a NUL byte. Set `more: true` when calling a streaming method. Unary methods such as `Embed` and `Detect` return one reply. The examples show complete calls and reply parameters.
 - Send `continues: true` on intermediate replies. Omit it on the final reply, which can include data.
-- Send media bytes using `SCM_RIGHTS` with the frame. Replace `audio` and `image` inputs, including multimodal parts, with `{"fd":0,"size":12345}` (zero-based fd index, exact byte length). Nonempty PCM replies also use this shape. A large structured-generation `result` can instead be carried in `result_fd` as a UTF-8 attachment; the decoded result retains its operation-specific schema.
-- A file must be sealed against writes, growth and shrinkage. Read from offset zero without changing the sender's offset. Limit each attachment to 64 MiB (256 KiB for synthesized PCM), total attachments to 512 MiB and 253 fds per frame, and the control frame to 128 MiB. Close received descriptors including on errors. No path supplied by a runtime is opened on the host.
+- Send media bytes using `SCM_RIGHTS` with the frame. Replace `audio` and `image` inputs, including multimodal parts, with `{"fd":0,"size":12345}` (zero-based fd index, exact byte length). A large structured-generation `result` can instead be carried in `result_fd` as a UTF-8 attachment; the decoded result retains its operation-specific schema.
+- A file must be sealed against writes, growth and shrinkage. Read from offset zero without changing the sender's offset. Limit each attachment to 64 MiB, total attachments to 512 MiB and 253 fds per frame, and the control frame to 128 MiB. Close received descriptors including on errors. No path supplied by a runtime is opened on the host.
 - Requests with more than 253 media parts may pack several parts into one sealed file. A reference with `offset` names the byte range `[offset, offset + size)` within that file. Validate the range before reading; references without `offset` must match the entire file.
 - For `aileron.Runtime` calls, preserve the request `id` in every response,
   send `done: true` on the final response, and return errors using
@@ -498,36 +498,6 @@ Response uses the same token stream shape as text generation. ASR runtimes may e
 {"id":"request-id","token":"Hello "}
 {"id":"request-id","token":"world","done":true}
 ```
-
-## Speech synthesis
-
-Request:
-
-```json
-{
-  "method": "aileron.Runtime.Synthesize",
-  "more": true,
-  "parameters": {
-    "id": "request-id",
-    "text": "Hello there,",
-    "voice_id": "",
-    "language_hint": "en",
-    "execution_mode": "interactive"
-  }
-}
-```
-
-`text` must be non-empty and is limited to 16 KiB of UTF-8. `voice_id` and `language_hint` may be empty to select the profile defaults. The initial protocol supports `interactive` and `background` execution modes.
-
-The response descriptor contains interleaved PCM. The first non-empty event declares the format; later events may omit unchanged metadata. A successful request emits at least one non-empty chunk. The last chunk may include `done=true`, or the runtime may send a separate empty terminal event.
-
-```json
-{"id":"request-id","audio":{"fd":0,"size":2400},"sample_rate":24000,"channels":1,"sample_format":"s16le"}
-{"id":"request-id","audio":{"fd":0,"size":2400}}
-{"id":"request-id","done":true}
-```
-
-The first version accepts `s16le`, one or two channels, sample rates from 8 kHz through 192 kHz, and at most 256 KiB of PCM per event. Every chunk must end on a complete interleaved sample frame. Metadata changes, inline PCM, oversized chunks, empty successful output, and EOF before the terminal event are runtime failures and are not forwarded to applications.
 
 ## Image description
 

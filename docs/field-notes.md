@@ -23,7 +23,7 @@ They decide to print a diagram with one sentence about the washer. The notes app
 
 Lena holds up the pulley while the visitor presses the microphone button on the laptop. She dictates the instruction in German. The visitor asks for it in English, and they check the translation together.
 
-They keep the text and discard the microphone audio. The laptop can still read the instruction aloud later using a synthetic voice.
+They keep the text and discard the microphone audio. The notes app can use libspiel to read the instruction aloud later.
 
 ## Show where the washer goes {#bench}
 
@@ -96,7 +96,6 @@ A sandboxed app with version-1 entitlements declares which experimental portal i
 <dt><code>speech.transcribe</code> / StreamTranscribe</dt><dd>Write down Lena's German instruction in German using audio from the laptop microphone.</dd>
 <dt><code>speech.translate</code> / StreamTranscribe</dt><dd>Translate the same German recording into English text for the visitor.</dd>
 <dt>StreamTranscribeClips</dt><dd>On SpokenLanguage1 version 2 or later, send up to eight separate recordings in one request. Use the clip index to attach each result to the right repair note.</dd>
-<dt><code>speech.synthesize</code> / StreamSynthesize</dt><dd>Read the approved instruction aloud. The app can play or save each chunk of audio as it arrives.</dd>
 </dl>
 </details>
 <details><summary>Making a parts sheet with Vision</summary>

@@ -15,22 +15,18 @@ mod generation;
 mod schema;
 use aileron_varlink::aileron_Inference::{Call_GetReasoningCapabilities, GenerationOptions};
 
-use crate::container::{
-    AudioChunk as RuntimeAudioChunk, Container, ContainerHandle, InputMessage, InputPart,
-    MAX_SYNTHESIS_LANGUAGE_HINT_BYTES, MAX_SYNTHESIS_TEXT_BYTES, MAX_SYNTHESIS_VOICE_ID_BYTES,
-};
+use crate::container::{Container, ContainerHandle, InputMessage, InputPart};
 use crate::observability::{self, ObservabilityFailure};
 use crate::profiles::{ArtifactHash, RuntimeCandidate};
 use crate::request_execution::{self, ActiveContainerRequest, RequestCancellation};
 use crate::state::{AdmissionError, PromptInput, SharedState};
 // VarlinkCallError is a supertrait; its methods reach us via Call_* dyn objects.
 use aileron_varlink::aileron_Inference::{
-    AudioChunk, Call_CancelActiveRequest, Call_CreateSession, Call_EndSession,
-    Call_GetUseCaseAvailability, Call_Prewarm, Call_StreamDepth, Call_StreamDescribe,
-    Call_StreamDetect, Call_StreamEmbed, Call_StreamOcr, Call_StreamRespondGuided,
-    Call_StreamResponse, Call_StreamSegment, Call_StreamSubmitToolResultsGuided,
-    Call_StreamSynthesize, Call_StreamTranscribe, EmbedOptions, GuidedField, ModelAvailability,
-    SpeechOptions, SynthesisOptions, ToolCall, ToolDefinition, ToolResult, VarlinkCallError,
+    Call_CancelActiveRequest, Call_CreateSession, Call_EndSession, Call_GetUseCaseAvailability,
+    Call_Prewarm, Call_StreamDepth, Call_StreamDescribe, Call_StreamDetect, Call_StreamEmbed,
+    Call_StreamOcr, Call_StreamRespondGuided, Call_StreamResponse, Call_StreamSegment,
+    Call_StreamSubmitToolResultsGuided, Call_StreamTranscribe, EmbedOptions, GuidedField,
+    ModelAvailability, SpeechOptions, ToolCall, ToolDefinition, ToolResult, VarlinkCallError,
     VarlinkInterface, VisionDepthMap, VisionDetection, VisionMask, VisionOptions,
     VisionSegmentOptions,
 };
@@ -593,21 +589,6 @@ impl VarlinkInterface for InferenceHandler {
         ));
         call.set_continues(false);
         result.or_else(|error| error.reply(call))
-    }
-
-    fn stream_synthesize(
-        &self,
-        call: &mut dyn Call_StreamSynthesize,
-        session_id: String,
-        text: String,
-        options: SynthesisOptions,
-        request_number: Option<i64>,
-    ) -> varlink::Result<()> {
-        self.rt.block_on(async {
-            stream_synthesis(&self.state, call, session_id, request_number, text, options)
-                .await
-                .or_else(|error| error.reply(call))
-        })
     }
 
     fn stream_describe(
@@ -1247,139 +1228,6 @@ async fn stream_transcription(
         },
     )
     .await
-}
-
-async fn stream_synthesis(
-    state: &SharedState,
-    call: &mut dyn Call_StreamSynthesize,
-    session_id: String,
-    request_number: Option<i64>,
-    text: String,
-    options: SynthesisOptions,
-) -> Result<(), SpeechError> {
-    let execution_mode =
-        parse_execution_mode(&options.execution_mode).map_err(SpeechError::InvalidInput)?;
-    validate_synthesis_input(&text, &options).map_err(SpeechError::InvalidInput)?;
-    let resolved = resolve_session_runtime(state, &session_id, request_number, |use_case| {
-        ensure_exact_use_case(use_case, "speech.synthesize", "StreamSynthesize")
-    })
-    .await
-    .map_err(SpeechError::from)?;
-
-    let terminal = with_locked_container(
-        "StreamSynthesize",
-        state,
-        &session_id,
-        resolved.clone(),
-        execution_mode,
-        SpeechError::Failed,
-        |container, _handle, _spawned| {
-            let wants_more = call.wants_more();
-            let mut pending_chunk: Option<AudioChunk> = None;
-            let mut terminal_metadata: Option<(i64, i64, String)> = None;
-            let mut reply_error: Option<varlink::Error> = None;
-            let mut cancelled = false;
-            let result = container.stream_synthesize(
-                &text,
-                &options.voice_id,
-                &options.language_hint,
-                execution_mode.as_str(),
-                |chunk: RuntimeAudioChunk| {
-                    if resolved.cancellation.is_cancelled() {
-                        cancelled = true;
-                        anyhow::bail!(request_execution::request_cancelled_reason());
-                    }
-                    terminal_metadata = Some((
-                        chunk.sample_rate,
-                        chunk.channels,
-                        chunk.sample_format.clone(),
-                    ));
-                    let chunk = AudioChunk {
-                        audio_base64: chunk.audio_base64,
-                        sample_rate: chunk.sample_rate,
-                        channels: chunk.channels,
-                        sample_format: chunk.sample_format,
-                    };
-                    if wants_more {
-                        call.set_continues(true);
-                        if let Err(error) = call.reply(chunk) {
-                            reply_error = Some(error);
-                            anyhow::bail!("failed to send synthesis stream reply");
-                        }
-                    } else {
-                        pending_chunk = Some(chunk);
-                    }
-                    Ok(())
-                },
-            );
-
-            if let Some(error) = reply_error {
-                return Err(SpeechError::Reply(error));
-            }
-            if cancelled || resolved.cancellation.is_cancelled() {
-                if wants_more {
-                    call.set_continues(false);
-                }
-                return Err(SpeechError::Failed(
-                    request_execution::request_cancelled_reason(),
-                ));
-            }
-            if let Err(error) = result {
-                if wants_more {
-                    call.set_continues(false);
-                }
-                return Err(SpeechError::Failed(error.to_string()));
-            }
-
-            if wants_more {
-                let (sample_rate, channels, sample_format) = terminal_metadata
-                    .expect("validated synthesis stream has at least one audio chunk");
-                call.set_continues(false);
-                Ok(AudioChunk {
-                    audio_base64: String::new(),
-                    sample_rate,
-                    channels,
-                    sample_format,
-                })
-            } else {
-                Ok(pending_chunk.expect("validated synthesis stream has audio"))
-            }
-        },
-    )
-    .await?;
-    call.reply(terminal).map_err(SpeechError::Reply)
-}
-
-fn validate_synthesis_input(text: &str, options: &SynthesisOptions) -> Result<(), String> {
-    if text.trim().is_empty() {
-        return Err("synthesis text must not be empty".to_string());
-    }
-    if text.len() > MAX_SYNTHESIS_TEXT_BYTES {
-        return Err(format!(
-            "synthesis text exceeds maximum size of {MAX_SYNTHESIS_TEXT_BYTES} UTF-8 bytes"
-        ));
-    }
-    if text.contains('\0') {
-        return Err("synthesis text must not contain NUL characters".to_string());
-    }
-    validate_synthesis_option("voice_id", &options.voice_id, MAX_SYNTHESIS_VOICE_ID_BYTES)?;
-    validate_synthesis_option(
-        "language_hint",
-        &options.language_hint,
-        MAX_SYNTHESIS_LANGUAGE_HINT_BYTES,
-    )
-}
-
-fn validate_synthesis_option(name: &str, value: &str, max_bytes: usize) -> Result<(), String> {
-    if value.len() > max_bytes {
-        return Err(format!(
-            "{name} exceeds maximum size of {max_bytes} UTF-8 bytes"
-        ));
-    }
-    if value.chars().any(char::is_control) {
-        return Err(format!("{name} must not contain control characters"));
-    }
-    Ok(())
 }
 
 async fn stream_vision_text<C: TextStreamCall + ?Sized>(
@@ -3172,33 +3020,6 @@ fn profile_runtime_options(
     if profile.runtime_id == crate::manifests::SYSTEMONE_RUNTIME_ID {
         runtime_options.insert("AILERON_SYSTEMONE".into(), "1".into());
     }
-    if profile.runtime_id == crate::manifests::PHONON_RUNTIME_ID {
-        // xn and Rayon both size their pools from this setting. Leave room
-        // for the decoder and other threads under the container's PID limit.
-        let max_threads = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8);
-        let threads = runtime_options
-            .get("RAYON_NUM_THREADS")
-            .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or(max_threads)
-            .clamp(1, max_threads);
-        runtime_options.insert("RAYON_NUM_THREADS".into(), threads.to_string());
-        let voice_ids: Vec<_> = profile
-            .artifact_hashes
-            .iter()
-            .filter_map(|artifact| {
-                artifact
-                    .filename
-                    .strip_prefix("voice-")?
-                    .strip_suffix(".safetensors")
-            })
-            .collect();
-        runtime_options.insert(
-            "AILERON_PHONON_VOICES".into(),
-            serde_json::json!(voice_ids).to_string(),
-        );
-    }
     if !crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id) {
         return runtime_options;
     }
@@ -3765,7 +3586,7 @@ mod tests {
     fn supported_use_case_catalog_accepts_public_tokens() {
         assert!(is_supported_use_case("language.summarize"));
         assert!(is_supported_use_case("speech.translate"));
-        assert!(is_supported_use_case("speech.synthesize"));
+        assert!(!is_supported_use_case("speech.synthesize"));
         assert!(is_supported_use_case("vision.detect"));
         assert!(is_supported_use_case("vision.segment"));
         assert!(is_supported_use_case("vision.depth"));
@@ -3856,100 +3677,9 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_requires_exact_use_case() {
-        assert!(
-            ensure_exact_use_case("speech.synthesize", "speech.synthesize", "StreamSynthesize")
-                .is_ok()
-        );
-        assert_eq!(
-            ensure_exact_use_case("speech.transcribe", "speech.synthesize", "StreamSynthesize"),
-            Err(
-                "StreamSynthesize requires use-case speech.synthesize, got speech.transcribe"
-                    .to_string()
-            )
-        );
-    }
-
-    #[test]
-    fn synthesis_input_accepts_phrase_and_default_options() {
-        let options = SynthesisOptions {
-            voice_id: String::new(),
-            language_hint: "en".to_string(),
-            execution_mode: "interactive".to_string(),
-        };
-
-        assert!(validate_synthesis_input("Hello there.", &options).is_ok());
-    }
-
-    #[test]
-    fn synthesis_input_rejects_empty_oversized_and_control_values() {
-        let mut options = SynthesisOptions {
-            voice_id: String::new(),
-            language_hint: String::new(),
-            execution_mode: "interactive".to_string(),
-        };
-
-        assert!(
-            validate_synthesis_input(" \n", &options)
-                .unwrap_err()
-                .contains("not be empty")
-        );
-        assert!(
-            validate_synthesis_input(&"a".repeat(MAX_SYNTHESIS_TEXT_BYTES + 1), &options)
-                .unwrap_err()
-                .contains("maximum size")
-        );
-        options.voice_id = "bad\nvoice".to_string();
-        assert!(
-            validate_synthesis_input("hello", &options)
-                .unwrap_err()
-                .contains("control characters")
-        );
-    }
-
-    #[test]
     fn vision_ocr_allows_empty_output() {
         assert!(vision_text_allows_empty_output("vision.ocr"));
         assert!(!vision_text_allows_empty_output("vision.describe"));
-    }
-
-    #[test]
-    fn phonon_worker_pools_stay_within_the_container_task_limit() {
-        let mut profile = test_vision_profile("phonon", "phonon");
-        profile.runtime_id = crate::manifests::PHONON_RUNTIME_ID.into();
-        profile
-            .runtime_options
-            .insert("RAYON_NUM_THREADS".into(), "256".into());
-        let options = profile_runtime_options(&profile, "speech.synthesize");
-        let threads: usize = options["RAYON_NUM_THREADS"].parse().unwrap();
-        assert!((1..=8).contains(&threads));
-    }
-
-    #[test]
-    fn phonon_profile_advertises_only_installed_named_voices() {
-        let runtimes = crate::manifests::RuntimeManifestStore::load_from_dirs(vec![
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
-        ])
-        .unwrap();
-        let model = crate::llmfit_metadata::find("gradium/phonon-31m-en").unwrap();
-        let mut profile = test_vision_profile("phonon", "phonon");
-        profile.runtime_id = crate::manifests::PHONON_RUNTIME_ID.into();
-        profile.artifact_hashes = runtimes
-            .phonon_model(model)
-            .unwrap()
-            .voices
-            .iter()
-            .map(|voice| crate::profiles::ArtifactHash {
-                role: voice.role.clone(),
-                filename: voice.filename.clone(),
-                sha256: voice.sha256.clone(),
-            })
-            .collect();
-        let options = profile_runtime_options(&profile, "speech.synthesize");
-        let mut installed =
-            serde_json::from_str::<Vec<String>>(&options["AILERON_PHONON_VOICES"]).unwrap();
-        installed.sort();
-        assert_eq!(installed, ["Easton", "Zoey"]);
     }
 
     #[test]

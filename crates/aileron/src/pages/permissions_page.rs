@@ -241,7 +241,6 @@ fn capability_label(capability: &str) -> &str {
         "language.embed" => "Compute text embeddings",
         "speech.transcribe" => "Transcribe speech",
         "speech.translate" => "Translate speech into English",
-        "speech.synthesize" => "Synthesize speech",
         "vision.image_to_text" => "Generate text from images",
         "language.audio_input" => "Use audio in language prompts",
         "vision.detect" => "Detect objects in images",

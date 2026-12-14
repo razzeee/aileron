@@ -5,7 +5,6 @@ on:
     branches: ["main"]
     paths:
       - ".github/workflows/runtime-images.yml"
-      - ".github/workflows/publish-tts.yml"
       - ".github/actions/runtime-base/**"
       - ".github/actions/native-build-args/**"
       - "runtimes/torch-cpu/**"
@@ -13,8 +12,6 @@ on:
       - "Cargo.lock"
       - "runtimes/llm-vision-whisper/**"
       - "runtimes/vision-foundation/**"
-      - "runtimes/tts-vits/**"
-      - "runtimes/tts-phonon/**"
       - "runtimes/stub/**"
       - "crates/aileron-runtime/**"
       - "crates/aileron-runtime-wire/**"
@@ -235,18 +232,3 @@ jobs:
             index,manifest:org.opencontainers.image.documentation=${{ github.server_url }}/${{ github.repository }}/blob/${{ github.ref_name }}/runtimes/vision-foundation/README.md
           cache-from: type=gha,scope=aileron-runtime-vision-foundation-cpu
           cache-to: type=gha,mode=max,scope=aileron-runtime-vision-foundation-cpu
-
-  tts-vits:
-    needs: torch-base
-    uses: ./.github/workflows/publish-tts.yml
-    with:
-      runtime: tts-vits
-      engine: VITS
-      torch_image: ${{ needs.torch-base.outputs.image }}
-      refresh_bases: ${{ inputs.refresh_bases || false }}
-
-  tts-phonon:
-    uses: ./.github/workflows/publish-tts.yml
-    with:
-      runtime: tts-phonon
-      engine: Phonon

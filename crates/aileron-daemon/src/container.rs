@@ -12,7 +12,6 @@ use std::thread;
 use aileron_runtime::llama_options::{CONTEXT, GPU_LAYERS};
 use aileron_runtime_wire::InputMedia;
 use anyhow::{Context, Result, bail};
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -26,16 +25,9 @@ const NVIDIA_LIBRARY_DIR: &str = "/usr/local/nvidia/lib64";
 #[cfg(test)]
 use crate::manifests::LLAMA_RUNTIME_ID;
 const VULKAN_ICD_DIR: &str = "/usr/share/vulkan/icd.d";
-pub const MAX_SYNTHESIS_TEXT_BYTES: usize = 16 * 1024;
-pub const MAX_SYNTHESIS_VOICE_ID_BYTES: usize = 128;
-pub const MAX_SYNTHESIS_LANGUAGE_HINT_BYTES: usize = 64;
-pub const MAX_AUDIO_CHUNK_DECODED_BYTES: usize = 256 * 1024;
-pub const MAX_AUDIO_CHANNELS: i64 = 2;
-pub const MAX_AUDIO_SAMPLE_RATE: i64 = 192_000;
 pub(crate) const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const RUNTIME_PROTOCOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const STARTUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
-const MIN_AUDIO_SAMPLE_RATE: i64 = 8_000;
 const NVIDIA_DRIVER_LIBRARIES: &[&str] = &[
     "libcuda.so.1",
     "libcuda.so",
@@ -345,14 +337,6 @@ pub struct GuidedToolResponse {
     pub tool_calls: Vec<ToolCall>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AudioChunk {
-    pub audio_base64: String,
-    pub sample_rate: i64,
-    pub channels: i64,
-    pub sample_format: String,
-}
-
 pub(crate) fn is_runtime_ready_record(line: &str) -> bool {
     let mut words = line.split_whitespace();
     words
@@ -406,10 +390,10 @@ impl Container {
             .inspect_err(|_| self.process.terminate())
     }
 
-    fn receive(&self, id: &str) -> Result<aileron_runtime_wire::RuntimeEvent> {
-        aileron_runtime_wire::read_event(&self.socket)
+    fn receive(&self, id: &str) -> Result<Value> {
+        aileron_runtime_wire::next_event(&self.socket)
             .and_then(|event| {
-                anyhow::ensure!(event.event["id"] == id, "runtime reply id mismatch");
+                anyhow::ensure!(event["id"] == id, "runtime reply id mismatch");
                 Ok(event)
             })
             .inspect_err(|_| self.process.terminate())
@@ -417,16 +401,11 @@ impl Container {
 
     fn response(&self, id: &str) -> Result<ContainerResponse> {
         let event = self.receive(id)?;
-        let mut response: ContainerResponse =
-            serde_json::from_value(event.event).inspect_err(|_| self.process.terminate())?;
-        if let Some(pcm) = event.pcm {
-            response.audio = Some(SynthesisAudio::Pcm(pcm));
-        }
-        Ok(response)
+        Ok(serde_json::from_value(event).inspect_err(|_| self.process.terminate())?)
     }
 
     fn unary_event(&self, id: &str) -> Result<Value> {
-        let event = self.receive(id)?.event;
+        let event = self.receive(id)?;
         if event["done"] != true {
             self.process.terminate();
             bail!("nonterminal reply to unary runtime request");
@@ -450,7 +429,7 @@ impl Container {
         self.call(request, None)?;
         self.last_used = std::time::Instant::now();
         loop {
-            let value = self.receive(&request.id)?.into_json();
+            let value = self.receive(&request.id)?;
             let response: ContainerResponse =
                 serde_json::from_value(value.clone()).inspect_err(|_| self.process.terminate())?;
             self.check_response_error(&response)?;
@@ -868,25 +847,6 @@ impl Container {
         read_text_stream_response(&mut &*self, &id, on_token, Some(&self.process))
     }
 
-    pub fn stream_synthesize(
-        &mut self,
-        text: &str,
-        voice_id: &str,
-        language_hint: &str,
-        execution_mode: &str,
-        on_chunk: impl FnMut(AudioChunk) -> Result<()>,
-    ) -> Result<()> {
-        let id = Uuid::new_v4().to_string();
-        let mut req = ContainerRequest::new(id.clone(), "synthesize");
-        req.text = Some(text.to_string());
-        req.voice_id = Some(voice_id.to_string());
-        req.language_hint = (!language_hint.is_empty()).then(|| language_hint.to_string());
-        req.execution_mode = Some(execution_mode.to_string());
-        self.call(&req, None)?;
-        self.last_used = std::time::Instant::now();
-        read_synthesis_stream_response(&mut &*self, &id, on_chunk, Some(&self.process))
-    }
-
     /// Send a vision describe request and return the full description.
     pub fn describe(&mut self, image: Vec<u8>, instructions: &str) -> Result<String> {
         let mut result = String::new();
@@ -1131,7 +1091,7 @@ where
             line.clear();
             anyhow::ensure!(
                 self.read_line(&mut line)? > 0,
-                "container stdout closed before terminal synthesis response"
+                "container stdout closed before terminal response"
             );
             let response: ContainerResponse = serde_json::from_str(&line)?;
             if response.id == id {
@@ -1160,151 +1120,6 @@ fn read_text_stream_response(
         }
     }
     Ok(())
-}
-
-fn read_synthesis_stream_response(
-    reader: &mut impl EventReader,
-    id: &str,
-    mut on_chunk: impl FnMut(AudioChunk) -> Result<()>,
-    process: Option<&Arc<RuntimeProcessHandle>>,
-) -> Result<()> {
-    let mut metadata: Option<(i64, i64, String)> = None;
-    loop {
-        let resp = reader.matching_response(id)?;
-        check_response_error(&resp, process)?;
-
-        let done = resp.done.unwrap_or(false);
-        let result = synthesis_chunk(resp, &mut metadata).and_then(|chunk| {
-            if let Some(chunk) = chunk {
-                on_chunk(chunk)?;
-            }
-            Ok(())
-        });
-        if let Err(error) = result {
-            if !done && let Some(process) = process {
-                process.terminate();
-            }
-            return Err(error);
-        }
-        if done {
-            return Ok(());
-        }
-    }
-}
-
-fn synthesis_chunk(
-    resp: ContainerResponse,
-    metadata: &mut Option<(i64, i64, String)>,
-) -> Result<Option<AudioChunk>> {
-    let done = resp.done.unwrap_or(false);
-    let audio = resp
-        .audio
-        .unwrap_or_else(|| SynthesisAudio::Inline(String::new()));
-    if matches!(&audio, SynthesisAudio::Inline(data) if data.is_empty()) {
-        if !done {
-            bail!("synthesis response contains empty audio before terminal response");
-        }
-        if metadata.is_none() {
-            bail!("container completed synthesis without audio output");
-        }
-        if let Some(expected) = metadata.as_ref() {
-            validate_stable_audio_metadata(
-                expected,
-                resp.sample_rate,
-                resp.channels,
-                resp.sample_format.as_deref(),
-            )?;
-        }
-        return Ok(None);
-    }
-    let audio = match audio {
-        SynthesisAudio::Pcm(pcm) => pcm,
-        SynthesisAudio::Inline(audio_base64) => {
-            if audio_base64.len() > MAX_AUDIO_CHUNK_DECODED_BYTES.div_ceil(3) * 4 {
-                bail!(
-                    "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
-                );
-            }
-            base64::engine::general_purpose::STANDARD
-                .decode(&audio_base64)
-                .context("synthesis audio is not valid base64")?
-        }
-    };
-    if audio.is_empty() {
-        bail!("synthesis response contains empty decoded audio");
-    }
-    if audio.len() > MAX_AUDIO_CHUNK_DECODED_BYTES {
-        bail!(
-            "synthesis audio chunk exceeds maximum decoded size of {MAX_AUDIO_CHUNK_DECODED_BYTES} bytes"
-        );
-    }
-
-    let current = match metadata.as_ref() {
-        None => validate_initial_audio_metadata(
-            resp.sample_rate,
-            resp.channels,
-            resp.sample_format.as_deref(),
-        )?,
-        Some(expected) => validate_stable_audio_metadata(
-            expected,
-            resp.sample_rate,
-            resp.channels,
-            resp.sample_format.as_deref(),
-        )?,
-    };
-    let frame_bytes = usize::try_from(current.1)? * size_of::<i16>();
-    if audio.len() % frame_bytes != 0 {
-        bail!(
-            "synthesis audio chunk length {} is not a complete {}-byte sample frame",
-            audio.len(),
-            frame_bytes
-        );
-    }
-    metadata.get_or_insert_with(|| current.clone());
-    Ok(Some(AudioChunk {
-        audio_base64: base64::engine::general_purpose::STANDARD.encode(audio),
-        sample_rate: current.0,
-        channels: current.1,
-        sample_format: current.2,
-    }))
-}
-
-fn validate_initial_audio_metadata(
-    sample_rate: Option<i64>,
-    channels: Option<i64>,
-    sample_format: Option<&str>,
-) -> Result<(i64, i64, String)> {
-    let sample_rate = sample_rate.context("first synthesis audio chunk is missing sample_rate")?;
-    let channels = channels.context("first synthesis audio chunk is missing channels")?;
-    let sample_format =
-        sample_format.context("first synthesis audio chunk is missing sample_format")?;
-    if !(MIN_AUDIO_SAMPLE_RATE..=MAX_AUDIO_SAMPLE_RATE).contains(&sample_rate) {
-        bail!(
-            "synthesis sample_rate must be between {MIN_AUDIO_SAMPLE_RATE} and {MAX_AUDIO_SAMPLE_RATE}"
-        );
-    }
-    if !(1..=MAX_AUDIO_CHANNELS).contains(&channels) {
-        bail!("synthesis channels must be between 1 and {MAX_AUDIO_CHANNELS}");
-    }
-    if sample_format != "s16le" {
-        bail!("unsupported synthesis sample_format {sample_format}");
-    }
-    Ok((sample_rate, channels, sample_format.to_string()))
-}
-
-fn validate_stable_audio_metadata(
-    expected: &(i64, i64, String),
-    sample_rate: Option<i64>,
-    channels: Option<i64>,
-    sample_format: Option<&str>,
-) -> Result<(i64, i64, String)> {
-    if sample_rate.is_some_and(|value| value != expected.0)
-        || channels.is_some_and(|value| value != expected.1)
-        || sample_format.is_some_and(|value| value != expected.2.as_str())
-    {
-        bail!("synthesis audio metadata changed between chunks");
-    }
-    Ok(expected.clone())
 }
 
 #[doc(hidden)]
@@ -3309,8 +3124,6 @@ pub(crate) struct ContainerRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     language_hint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    voice_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) execution_mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) response_format: Option<ResponseFormat>,
@@ -3341,7 +3154,6 @@ impl ContainerRequest {
             points: None,
             boxes: None,
             language_hint: None,
-            voice_id: None,
             execution_mode: None,
             response_format: None,
             tools: None,
@@ -3376,14 +3188,6 @@ pub(crate) struct ResponseFormat {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum SynthesisAudio {
-    Inline(String),
-    #[serde(skip)]
-    Pcm(Vec<u8>),
-}
-
-#[derive(Deserialize)]
 struct ContainerResponse {
     id: String,
     token: Option<String>,
@@ -3391,10 +3195,6 @@ struct ContainerResponse {
     snapshot: Option<String>,
     tool_calls: Option<Vec<ToolCall>>,
     embedding: Option<Vec<f32>>,
-    audio: Option<SynthesisAudio>,
-    sample_rate: Option<i64>,
-    channels: Option<i64>,
-    sample_format: Option<String>,
     error: Option<String>,
     reason: Option<String>,
     prompt_tokens: Option<u64>,
@@ -3461,155 +3261,6 @@ mod tests {
         depth.maximum = 12.0;
         depth.values[1] = f64::NAN;
         assert!(validate_depth_map(&depth).is_err());
-    }
-
-    fn synthesis_response(lines: &[&str]) -> Result<Vec<AudioChunk>> {
-        let input = lines.join("\n") + "\n";
-        let mut reader = BufReader::new(std::io::Cursor::new(input));
-        let mut chunks = Vec::new();
-        read_synthesis_stream_response(
-            &mut reader,
-            "request-1",
-            |chunk| {
-                chunks.push(chunk);
-                Ok(())
-            },
-            None,
-        )?;
-        Ok(chunks)
-    }
-
-    #[test]
-    fn synthesis_parser_accepts_ordered_multichunk_pcm_and_terminal_response() {
-        let chunks = synthesis_response(&[
-            r#"{"id":"request-1","audio":"AQACAAMABAA=","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#,
-            r#"{"id":"request-1","audio":"BQAGAA=="}"#,
-            r#"{"id":"request-1","audio":"","done":true}"#,
-        ])
-        .unwrap();
-
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].audio_base64, "AQACAAMABAA=");
-        assert_eq!(chunks[1].audio_base64, "BQAGAA==");
-        assert!(chunks.iter().all(|chunk| chunk.sample_rate == 24_000));
-    }
-
-    #[test]
-    fn synthesis_parser_delivers_the_final_pcm_chunk() {
-        let (socket, peer) = UnixStream::pair().unwrap();
-        let mut container = test_container(Variant::Cpu, "test:cpu", Path::new("/model"));
-        container.socket = socket;
-        aileron_runtime_wire::reply_with_audio(&peer,
-            serde_json::json!({"id":"request-1","sample_rate":24000,"channels":1,"sample_format":"s16le","done":true}),
-            Some(&[1, 0, 2, 0])).unwrap();
-        drop(peer);
-        let mut chunks = Vec::new();
-        read_synthesis_stream_response(
-            &mut &container,
-            "request-1",
-            |chunk| {
-                chunks.push(chunk.audio_base64);
-                Ok(())
-            },
-            None,
-        )
-        .unwrap();
-        assert_eq!(chunks, ["AQACAA=="]);
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_malformed_base64() {
-        let error = synthesis_response(&[
-            r#"{"id":"request-1","audio":"%%%","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#,
-            r#"{"id":"request-1","audio":"","done":true}"#,
-        ])
-        .unwrap_err();
-
-        assert!(error.to_string().contains("valid base64"));
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_partial_sample_frames() {
-        let error = synthesis_response(&[
-            r#"{"id":"request-1","audio":"AQID","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#,
-            r#"{"id":"request-1","audio":"","done":true}"#,
-        ])
-        .unwrap_err();
-
-        assert!(error.to_string().contains("complete 2-byte sample frame"));
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_metadata_changes() {
-        let error = synthesis_response(&[
-            r#"{"id":"request-1","audio":"AQACAA==","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#,
-            r#"{"id":"request-1","audio":"AwAEAA==","sample_rate":48000}"#,
-            r#"{"id":"request-1","audio":"","done":true}"#,
-        ])
-        .unwrap_err();
-
-        assert!(error.to_string().contains("metadata changed"));
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_invalid_initial_metadata() {
-        for (sample_rate, channels, sample_format, expected) in [
-            (7_999, 1, "s16le", "sample_rate"),
-            (24_000, 3, "s16le", "channels"),
-            (24_000, 1, "f32le", "sample_format"),
-        ] {
-            let line = serde_json::json!({
-                "id": "request-1",
-                "audio": "AQACAA==",
-                "sample_rate": sample_rate,
-                "channels": channels,
-                "sample_format": sample_format
-            })
-            .to_string();
-
-            let error = synthesis_response(&[&line]).unwrap_err();
-            assert!(error.to_string().contains(expected), "{error:#}");
-        }
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_metadata_changes_on_terminal_response() {
-        let error = synthesis_response(&[
-            r#"{"id":"request-1","audio":"AQACAA==","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#,
-            r#"{"id":"request-1","audio":"","sample_rate":48000,"done":true}"#,
-        ])
-        .unwrap_err();
-
-        assert!(error.to_string().contains("metadata changed"));
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_empty_output_and_missing_terminal_response() {
-        let empty =
-            synthesis_response(&[r#"{"id":"request-1","audio":"","done":true}"#]).unwrap_err();
-        let unterminated = synthesis_response(&[r#"{"id":"request-1","audio":"AQACAA==","sample_rate":24000,"channels":1,"sample_format":"s16le"}"#])
-            .unwrap_err();
-
-        assert!(empty.to_string().contains("without audio output"));
-        assert!(unterminated.to_string().contains("before terminal"));
-    }
-
-    #[test]
-    fn synthesis_parser_rejects_oversized_decoded_chunks_before_forwarding() {
-        let audio =
-            base64::engine::general_purpose::STANDARD
-                .encode(vec![0_u8; MAX_AUDIO_CHUNK_DECODED_BYTES + 2]);
-        let line = serde_json::json!({
-            "id": "request-1",
-            "audio": audio,
-            "sample_rate": 24_000,
-            "channels": 1,
-            "sample_format": "s16le"
-        })
-        .to_string();
-        let error = synthesis_response(&[&line]).unwrap_err();
-
-        assert!(error.to_string().contains("maximum decoded size"));
     }
 
     #[test]
@@ -4833,7 +4484,7 @@ mod tests {
 
     #[test]
     fn shared_readers_retire_fatal_responses_before_child_exit() {
-        for operation in ["describe", "ocr", "detect", "transcribe", "synthesize"] {
+        for operation in ["describe", "ocr", "detect", "transcribe"] {
             for (code, fatal) in [("inference_failed", true), ("invalid_input", false)] {
                 let (socket, peer) = UnixStream::pair().unwrap();
                 let child = std::process::Command::new("python3")
@@ -4877,9 +4528,6 @@ while True:
                         "interactive",
                         |_| {},
                     ),
-                    "synthesize" => {
-                        container.stream_synthesize("hello", "", "", "interactive", |_| Ok(()))
-                    }
                     _ => unreachable!(),
                 };
                 assert!(result.unwrap_err().to_string().contains(code));
@@ -5243,10 +4891,6 @@ while True:
             snapshot: None,
             tool_calls: None,
             embedding: None,
-            audio: None,
-            sample_rate: None,
-            channels: None,
-            sample_format: None,
             error: Some("schema_validation_failed".to_string()),
             reason: Some("expected object".to_string()),
             prompt_tokens: None,
@@ -5271,10 +4915,6 @@ while True:
             snapshot: None,
             tool_calls: None,
             embedding: None,
-            audio: None,
-            sample_rate: None,
-            channels: None,
-            sample_format: None,
             error: None,
             reason: None,
             prompt_tokens: None,
@@ -5870,27 +5510,6 @@ while True:
             .expect("stream transcribe through container wrapper");
         assert!(!streamed_transcript.is_empty());
 
-        let mut synthesis_chunks = Vec::new();
-        container
-            .stream_synthesize("Hello from the stub.", "", "en", "interactive", |chunk| {
-                synthesis_chunks.push(chunk);
-                Ok(())
-            })
-            .expect("synthesize through container wrapper");
-        assert!(synthesis_chunks.len() >= 2);
-        assert!(
-            synthesis_chunks
-                .iter()
-                .all(|chunk| !chunk.audio_base64.is_empty())
-        );
-        assert!(
-            synthesis_chunks
-                .iter()
-                .all(|chunk| chunk.sample_rate == 24_000
-                    && chunk.channels == 1
-                    && chunk.sample_format == "s16le")
-        );
-
         let translation = container
             .transcribe(Vec::new(), None, "translate")
             .expect("translate through container wrapper");
@@ -5939,18 +5558,18 @@ while True:
             )
             .unwrap()
         };
-        let speech = acquire(&mut pool);
-        let error = speech
+        let mut request = ContainerRequest::new(Uuid::new_v4().to_string(), "generate");
+        request.prompt = Some("hello from the stub".into());
+        let stream = acquire(&mut pool);
+        let error = stream
             .lock()
             .unwrap()
-            .stream_synthesize("Hello from the stub.", "", "en", "interactive", |_| {
-                bail!("consumer closed")
-            })
+            .stream_generation(&request, |_| bail!("consumer closed"))
             .unwrap_err();
         assert_eq!(error.to_string(), "consumer closed");
-        assert!(speech.is_terminating());
+        assert!(stream.is_terminating());
         let replacement = acquire(&mut pool);
-        assert!(!Arc::ptr_eq(&speech.inner, &replacement.inner));
+        assert!(!Arc::ptr_eq(&stream.inner, &replacement.inner));
         assert!(
             !replacement
                 .lock()

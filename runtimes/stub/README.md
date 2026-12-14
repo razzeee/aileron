@@ -4,10 +4,8 @@ Use the stub to test the daemon, portal and clients together without loading
 a model. It implements Aileron's runtime Varlink protocol.
 
 The stub returns deterministic responses for requests including `generate`,
-`generate_structured`, `embed`, `transcribe`, `synthesize`, `describe`, `ocr`,
-`detect`, `segment` and `depth`. To test streaming or WAV output, call
-`synthesize`. It sends 24 kHz mono `s16le` PCM in frame-aligned chunks,
-then sends a terminal event.
+`generate_structured`, `embed`, `transcribe`, `describe`, `ocr`,
+`detect`, `segment` and `depth`.
 
 Run all commands below from the repository root.
 

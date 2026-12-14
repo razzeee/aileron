@@ -129,16 +129,6 @@ method Embed(id: string, prompt: string, execution_mode: ?string) -> (id: string
 method Transcribe(id: string, audio: Attachment, task: ?string, language_hint: ?string, execution_mode: ?string) -> (id: string, token: ?string, done: ?bool)
 
 # Streaming call; set more to true.
-method Synthesize(id: string, text: string, voice_id: ?string, language_hint: ?string, execution_mode: ?string) -> (
-  id: string,
-  audio: ?Attachment,
-  sample_rate: ?int,
-  channels: ?int,
-  sample_format: ?string,
-  done: ?bool
-)
-
-# Streaming call; set more to true.
 method Describe(id: string, image: Attachment, prompt: ?string, execution_mode: ?string, max_tokens: ?int) -> (
   id: string,
   token: ?string,
