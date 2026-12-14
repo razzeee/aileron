@@ -20,10 +20,11 @@ use crate::state::{
     InstallRecord, InstallSample, RuntimeUpdateCheck as CachedRuntimeUpdateCheck, SharedState,
 };
 use aileron_varlink::aileron_Models::{
-    Call_AssignUseCase, Call_CancelInstall, Call_CountInstalledRuntimeImages, Call_DeleteProfile,
-    Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
-    Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
-    Call_RemoveRuntimeImage, Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents,
+    Call_AssignUseCase, Call_CancelInstall, Call_CheckModelUpdate,
+    Call_CountInstalledRuntimeImages, Call_DeleteProfile, Call_InstallManifest,
+    Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls, Call_ListRuntimeImages,
+    Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages, Call_RemoveRuntimeImage,
+    Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents,
     InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage,
     RuntimeImageCleanupError, RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore,
     VarlinkInterface,
@@ -59,6 +60,19 @@ impl ModelsHandler {
 impl VarlinkInterface for ModelsHandler {
     fn list(&self, call: &mut dyn Call_List) -> varlink::Result<()> {
         self.rt.block_on(async {
+            let pinned = if self
+                .state
+                .0
+                .lock()
+                .await
+                .profiles
+                .all()
+                .any(|p| p.discovery_repo.is_some())
+            {
+                pinned_profile_ids()
+            } else {
+                Ok(HashSet::new())
+            };
             let guard = self.state.0.lock().await;
             let mut assignments = HashMap::<String, Vec<String>>::new();
             for &use_case in manifests::SUPPORTED_USE_CASES {
@@ -84,6 +98,11 @@ impl VarlinkInterface for ModelsHandler {
                         profile.runtime_images.clone()
                     };
                     ProfileInfo {
+                        can_check_updates: Some(
+                            pinned
+                                .as_ref()
+                                .is_ok_and(|ids| discovery_source(profile, ids).is_some()),
+                        ),
                         profile_id: profile.profile_id.clone(),
                         model_id: profile.model_id.clone(),
                         runtime_id: profile.runtime_id.clone(),
@@ -111,6 +130,45 @@ impl VarlinkInterface for ModelsHandler {
                 .collect();
 
             call.reply(profiles)
+        })
+    }
+
+    fn check_model_update(
+        &self,
+        call: &mut dyn Call_CheckModelUpdate,
+        profile_id: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            match resolve_model_update(&self.state, &profile_id).await {
+                Ok(Some(update)) => call.reply(Some(update.revision), update.size_bytes),
+                Ok(None) => call.reply(None, 0),
+                Err(error) => call.reply_install_failed(profile_id, error.to_string()),
+            }
+        })
+    }
+
+    fn update_model(
+        &self,
+        call: &mut dyn Call_UpdateModel,
+        profile_id: String,
+        revision: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            let result = async {
+                let update = resolve_model_update(&self.state, &profile_id)
+                    .await?
+                    .context("The model is already up to date.")?;
+                anyhow::ensure!(
+                    update.revision == revision,
+                    "The model changed. Check for updates again."
+                );
+                install_manifest_data(&self.state, update.manifest, update.origin).await
+            }
+            .await;
+            match result {
+                Ok(_) => call.reply(),
+                Err(error) => call.reply_install_failed(profile_id, error.to_string()),
+            }
         })
     }
 
@@ -728,7 +786,7 @@ impl VarlinkInterface for ModelsHandler {
                 artifacts,
             };
             let (auto_assigned, conflicts) =
-                match install_manifest_data(&self.state, manifest).await {
+                match install_manifest_data(&self.state, manifest, InstallOrigin::Explicit).await {
                     Ok(result) => result,
                     Err(e) => return call.reply_install_failed(profile_id, e.to_string()),
                 };
@@ -2108,23 +2166,116 @@ struct HfLfs {
     size: u64,
 }
 
+enum InstallOrigin {
+    Explicit,
+    Discovered(String),
+    Update { repo: String, epoch: u64 },
+}
+
+struct ModelUpdate {
+    revision: String,
+    size_bytes: i64,
+    manifest: ModelManifest,
+    origin: InstallOrigin,
+}
+
+fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for dir in manifests::manifest_dirs() {
+        for (_, manifest) in manifests::catalog_manifests_in(&dir)? {
+            ids.insert(manifest.profile_id);
+        }
+    }
+    Ok(ids)
+}
+
+fn discovery_source<'a>(profile: &'a Profile, pinned: &HashSet<String>) -> Option<&'a str> {
+    let repo = profile.discovery_repo.as_deref()?;
+    if profile.source != "user"
+        || pinned.contains(&profile.profile_id)
+        || profile.artifact_hashes.is_empty()
+    {
+        return None;
+    }
+    let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
+    let supported = if crate::llmfit_metadata::is_supported_vits_tts(model) {
+        repo == model.name
+    } else {
+        model.gguf_sources.iter().any(|source| source.repo == repo)
+    };
+    supported.then_some(repo)
+}
+
+fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
+    profile.artifact_hashes.len() == artifacts.len()
+        && artifacts.iter().all(|artifact| {
+            profile.artifact_hashes.iter().any(|installed| {
+                installed.filename == artifact.filename
+                    && installed.sha256.eq_ignore_ascii_case(&artifact.sha256)
+            })
+        })
+}
+
+async fn resolve_model_update(
+    state: &SharedState,
+    id: &str,
+) -> anyhow::Result<Option<ModelUpdate>> {
+    let (profile, epoch) = {
+        let guard = state.0.lock().await;
+        let profile = guard.profiles.get(id).context("Profile not found.")?;
+        anyhow::ensure!(
+            !guard.installing_profiles.contains_key(id),
+            "An installation is already in progress."
+        );
+        (profile.clone(), state.current_profile_epoch(id))
+    };
+    let repo = discovery_source(&profile, &pinned_profile_ids()?)
+        .context("Only models installed through discovery can be updated.")?;
+    let model = manifests::find_generated_llmfit_catalog_model(id)
+        .filter(|model| model.name == profile.llmfit_model_id)
+        .context("The installed model is no longer in the catalog.")?;
+    let info = fetch_hf_model_info(repo).await?;
+    let artifacts = if crate::llmfit_metadata::is_supported_vits_tts(model) {
+        vits_artifacts_from_model_info(repo, &info).await?
+    } else {
+        hf_artifacts_from_model_info(repo, &model.quantization, &info)?
+    };
+    let manifest = manifests::generated_llmfit_model_manifest(id, artifacts)?;
+    if same_model_files(&profile, &manifest.artifacts) {
+        return Ok(None);
+    }
+    let size_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?.try_into()?;
+    Ok(Some(ModelUpdate {
+        revision: info.sha,
+        size_bytes,
+        manifest,
+        origin: InstallOrigin::Update {
+            repo: repo.to_owned(),
+            epoch,
+        },
+    }))
+}
+
 async fn install_generated_llmfit_manifest(
     state: &SharedState,
     profile_id: &str,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let model = manifests::find_generated_llmfit_catalog_model(profile_id)
         .ok_or_else(|| anyhow::anyhow!("manifest not found"))?;
-    let artifacts = resolve_llmfit_hf_artifacts(model).await?;
+    let (repo, artifacts) = resolve_llmfit_hf_artifacts(model).await?;
     let manifest = manifests::generated_llmfit_model_manifest(profile_id, artifacts)?;
-    install_manifest_data(state, manifest).await
+    install_manifest_data(state, manifest, InstallOrigin::Discovered(repo)).await
 }
 
 async fn resolve_llmfit_hf_artifacts(
     model: &llmfit_core::LlmModel,
-) -> anyhow::Result<Vec<ManifestArtifact>> {
+) -> anyhow::Result<(String, Vec<ManifestArtifact>)> {
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         let info = fetch_hf_model_info(&model.name).await?;
-        return vits_artifacts_from_model_info(&model.name, &info).await;
+        return Ok((
+            model.name.clone(),
+            vits_artifacts_from_model_info(&model.name, &info).await?,
+        ));
     }
 
     let mut last_error = None;
@@ -2133,7 +2284,7 @@ async fn resolve_llmfit_hf_artifacts(
             .await
             .and_then(|info| hf_artifacts_from_model_info(&source.repo, &model.quantization, &info))
         {
-            Ok(artifacts) => return Ok(artifacts),
+            Ok(artifacts) => return Ok((source.repo.clone(), artifacts)),
             Err(error) => last_error = Some(error),
         }
     }
@@ -2538,12 +2689,13 @@ async fn install_manifest_path(
         anyhow::bail!("manifest profile_id does not match requested profile");
     }
 
-    install_manifest_data(state, manifest).await
+    install_manifest_data(state, manifest, InstallOrigin::Explicit).await
 }
 
 async fn install_manifest_data(
     state: &SharedState,
     manifest: ModelManifest,
+    origin: InstallOrigin,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     let profile_id = manifest.profile_id.clone();
     manifests::validate_profile_id(&profile_id)?;
@@ -2562,7 +2714,7 @@ async fn install_manifest_data(
         paths.push(legacy);
     }
     begin_model_install(state, &profile_id, &manifest.model_id, paths, total_bytes).await?;
-    let result = install_manifest_data_inner(state, manifest, directory).await;
+    let result = install_manifest_data_inner(state, manifest, directory, origin).await;
     finish_install(
         state,
         &profile_id,
@@ -2576,9 +2728,21 @@ async fn install_manifest_data_inner(
     state: &SharedState,
     manifest: ModelManifest,
     artifact_dir: PathBuf,
+    origin: InstallOrigin,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     manifests::validate_use_cases(&manifest.use_cases)?;
     let mut profile = manifest.clone().into_profile(artifact_dir.clone());
+    let update_epoch = match origin {
+        InstallOrigin::Explicit => None,
+        InstallOrigin::Discovered(repo) => {
+            profile.discovery_repo = Some(repo);
+            None
+        }
+        InstallOrigin::Update { repo, epoch } => {
+            profile.discovery_repo = Some(repo);
+            Some(epoch)
+        }
+    };
     validate_profile_use_case_compatibility(&profile)?;
 
     let runtime_images = {
@@ -2614,7 +2778,7 @@ async fn install_manifest_data_inner(
     .await?;
     profile.artifact_path = installed.path.clone();
     ensure_install_not_cancelled(state, &manifest.profile_id).await?;
-    register_profile(state, profile, installed).await
+    register_profile(state, profile, installed, update_epoch).await
 }
 
 fn open_model_parent(root: &Path, relative_path: &Path) -> anyhow::Result<std::os::fd::OwnedFd> {
@@ -3636,8 +3800,21 @@ async fn register_profile(
     state: &SharedState,
     profile: Profile,
     installed: InstalledModel,
+    update_epoch: Option<u64>,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
+    if update_epoch.is_some() {
+        anyhow::ensure!(
+            manifests::find_model_manifest(&profile.profile_id)?.is_none(),
+            "This model is now managed by a manifest."
+        );
+    }
     let mut guard = state.0.lock().await;
+    if let Some(epoch) = update_epoch {
+        anyhow::ensure!(
+            state.current_profile_epoch(&profile.profile_id) == epoch,
+            "The installed profile changed during the update."
+        );
+    }
     let store = crate::profiles::data_dir().join("models");
     let relative_path = profile.artifact_path.strip_prefix(&store)?;
     let parent = open_model_parent(&store, relative_path)
@@ -3650,16 +3827,18 @@ async fn register_profile(
     manifests::validate_use_cases(&profile.use_cases)?;
     let mut auto_assigned = Vec::new();
     let mut conflicts = Vec::new();
-    for use_case in &profile.use_cases {
-        match super::inference::explicit_profile_for_use_case(&guard, use_case) {
-            None if !auto_assigned.contains(use_case) => auto_assigned.push(use_case.clone()),
-            None => {}
-            Some(current) if current == profile_id => {}
-            Some(current) => conflicts.push(UseCaseConflict {
-                use_case: use_case.clone(),
-                current_profile: current.to_string(),
-                new_profile: profile_id.clone(),
-            }),
+    if update_epoch.is_none() {
+        for use_case in &profile.use_cases {
+            match super::inference::explicit_profile_for_use_case(&guard, use_case) {
+                None if !auto_assigned.contains(use_case) => auto_assigned.push(use_case.clone()),
+                None => {}
+                Some(current) if current == profile_id => {}
+                Some(current) => conflicts.push(UseCaseConflict {
+                    use_case: use_case.clone(),
+                    current_profile: current.to_string(),
+                    new_profile: profile_id.clone(),
+                }),
+            }
         }
     }
     let crate::state::Inner {
@@ -5969,6 +6148,7 @@ mod tests {
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images: Vec::new(),
             runtime_image_source: RuntimeImageSource::LegacyHints,
+            discovery_repo: None,
             use_cases: use_cases.iter().map(|value| value.to_string()).collect(),
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),
@@ -7659,6 +7839,54 @@ mod tests {
             cancel_requested: false,
             samples: std::collections::VecDeque::new(),
         }
+    }
+
+    fn discovered_test_manifest() -> ModelManifest {
+        manifests::generated_llmfit_model_manifest(
+            "codegemma-2b-q4-k-m",
+            vec![ManifestArtifact {
+                role: "model".into(),
+                filename: "model.gguf".into(),
+                url: "https://example.org/codegemma-2b-Q4_K_M.gguf".into(),
+                sha256: "a".repeat(64),
+                size_bytes: 32,
+            }],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn model_updates_require_a_recorded_discovery_source_without_a_pin() {
+        let mut profile = discovered_test_manifest().into_profile("/model".into());
+        let pins = HashSet::new();
+        assert_eq!(discovery_source(&profile, &pins), None);
+        let repo = "bartowski/codegemma-2b-GGUF";
+        profile.discovery_repo = Some(repo.into());
+        assert_eq!(discovery_source(&profile, &pins), Some(repo));
+        let pinned = HashSet::from([profile.profile_id.clone()]);
+        assert_eq!(discovery_source(&profile, &pinned), None);
+        profile.discovery_repo = Some("other/repo".into());
+        assert_eq!(discovery_source(&profile, &pins), None);
+        profile.discovery_repo = Some(repo.into());
+        profile.source = "system".into();
+        assert_eq!(discovery_source(&profile, &pins), None);
+    }
+
+    #[test]
+    fn model_updates_compare_all_files_independently_of_order_and_revision() {
+        let mut manifest = discovered_test_manifest();
+        let mut companion = manifest.artifacts[0].clone();
+        companion.role = "mmproj".into();
+        companion.filename = "mmproj.gguf".into();
+        manifest.artifacts.push(companion);
+        let profile = manifest.clone().into_profile("/model".into());
+        manifest.artifacts.reverse();
+        manifest.artifacts[0].url = "https://example.org/new-revision/projector.gguf".into();
+        assert!(same_model_files(&profile, &manifest.artifacts));
+        manifest.artifacts[0].sha256 = "b".repeat(64);
+        assert!(!same_model_files(&profile, &manifest.artifacts));
+        manifest.artifacts.remove(0);
+        assert!(!same_model_files(&profile, &manifest.artifacts));
     }
 
     #[test]

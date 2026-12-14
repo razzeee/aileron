@@ -123,6 +123,7 @@ struct RawModelManifest {
 impl ModelManifest {
     pub fn into_profile(self, artifact_path: PathBuf) -> crate::profiles::Profile {
         crate::profiles::Profile {
+            discovery_repo: None,
             gguf_quantization: GgufDownload::from_artifacts(&self.artifacts).and_then(|d| d.quant),
             profile_id: self.profile_id,
             model_id: self.model_id,
