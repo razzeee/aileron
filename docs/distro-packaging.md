@@ -164,6 +164,14 @@ and offers an update when the model files change. A manifest with the same
 profile ID disables this action. To update a pinned model, ship a revised
 manifest with the new file URLs, checksums and sizes.
 
+The [Phonon runtime manifest](../manifests/runtimes/tts-phonon.json)
+selects English-only Phonon models matching `discovery.license` in llmfit.
+The daemon downloads the Q8 weights, config, tokenizer and default voice
+from one revision. `bytes_per_weight` estimates their combined size offline.
+Named voices come from a separate repository. Pin them in `voices` with
+unique `voice_` roles and `voice-<id>.safetensors` filenames, or use `[]`
+for the default voice alone. Omit `discovery` to offer only packaged profiles.
+
 The [Whisper runtime manifest](../manifests/runtimes/whisper-cpp.json)
 groups the discovery settings for all Whisper profiles. Keep its `discovery`
 section when replacing image references. Omit it to offer only explicit

@@ -2211,7 +2211,9 @@ fn discovery_repos<'a>(
 ) -> Vec<&'a str> {
     if let Some((rule, _)) = runtimes.whisper_model(model) {
         vec![&rule.repository]
-    } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
+    } else if runtimes.phonon_model(model).is_some()
+        || crate::llmfit_metadata::is_supported_vits_tts(model)
+    {
         vec![&model.name]
     } else if let Some(source) = runtimes.gguf_source(model) {
         vec![&source.repository]
@@ -2337,11 +2339,29 @@ async fn discovery_artifacts(
     runtimes: &manifests::RuntimeManifestStore,
     installed_quant: Option<&str>,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
+    anyhow::ensure!(
+        !info.sha.trim().is_empty(),
+        "Hugging Face model metadata is missing a repository revision"
+    );
+    if let Some(rule) = runtimes.phonon_model(model) {
+        let mut artifacts = Vec::new();
+        for (filename, role) in [
+            ("model.q8.gguf", "model"),
+            ("default-voice.safetensors", "default_voice"),
+            ("config.json", "config"),
+            ("tokenizer.json", "tokenizer"),
+        ] {
+            let file = info
+                .siblings
+                .iter()
+                .find(|file| file.rfilename == filename)
+                .with_context(|| format!("Phonon snapshot is missing {filename}"))?;
+            artifacts.push(hf_snapshot_artifact(repo, &info.sha, file, role.into()).await?);
+        }
+        artifacts.extend_from_slice(&rule.voices);
+        return Ok(artifacts);
+    }
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
-        anyhow::ensure!(
-            !info.sha.trim().is_empty(),
-            "Hugging Face model metadata is missing a repository revision"
-        );
         let filename = rule.filename(variant);
         let lfs = info
             .siblings
@@ -2384,10 +2404,6 @@ async fn vits_artifacts_from_model_info(
     repo: &str,
     info: &HfModelInfo,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
-    if info.sha.trim().is_empty() {
-        anyhow::bail!("Hugging Face model metadata is missing a repository revision");
-    }
-
     let recognized_names = VITS_REQUIRED_METADATA
         .iter()
         .chain(VITS_OPTIONAL_METADATA)
@@ -6357,6 +6373,63 @@ mod tests {
         assert_eq!(runtime.min_vram_gb, Some(0.0));
         assert_eq!(runtime.run_mode.as_deref(), Some("cpu_only"));
         assert!(runtime.fit.is_none());
+    }
+
+    #[tokio::test]
+    async fn phonon_discovery_requires_a_complete_q8_snapshot_and_keeps_voice_pins() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let id = "phonon-31m-en-q8";
+        let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
+        let repo = "gradium/phonon-31m-en";
+        assert_eq!(discovery_repos(model, &runtimes), [repo]);
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: [
+                "model.safetensors",
+                "model.q8.gguf",
+                "config.json",
+                "tokenizer.json",
+                "default-voice.safetensors",
+            ]
+            .map(|name| hf_sibling(name, &"a".repeat(64), 100))
+            .into(),
+        };
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
+            .await
+            .unwrap();
+        let manifest =
+            manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
+        assert_eq!(manifest.runtime_id, manifests::PHONON_RUNTIME_ID);
+        assert_eq!(manifest.use_cases, ["speech.synthesize"]);
+        assert_eq!(manifest.artifacts.len(), 6);
+        assert_eq!(manifest.artifacts[0].filename, "model.q8.gguf");
+        assert!(
+            manifest.artifacts[..4]
+                .iter()
+                .all(|a| a.url.contains("/resolve/revision/"))
+        );
+        assert!(
+            manifest.artifacts[4..]
+                .iter()
+                .all(|a| a.url.contains("/phonon-voices/resolve/"))
+        );
+        let mut profile = manifest.into_profile("/model".into());
+        profile.discovery_repo = Some(repo.into());
+        assert_eq!(
+            discovery_source(&profile, &HashSet::new(), &runtimes),
+            Some(repo)
+        );
+        info.siblings.pop();
+        assert!(
+            discovery_artifacts(model, repo, &info, &runtimes, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("default-voice.safetensors")
+        );
     }
 
     #[tokio::test]
