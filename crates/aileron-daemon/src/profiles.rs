@@ -728,7 +728,7 @@ mod tests {
     fn legacy_fit_uses_catalog_quant_only_for_matching_weights() {
         let manifest = crate::manifests::read_model_manifest_path(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
         )
         .unwrap();
         let download = crate::manifests::GgufDownload::from_artifacts(&manifest.artifacts).unwrap();
@@ -740,7 +740,7 @@ mod tests {
         );
         profile.artifact_hashes[0].sha256 = "f".repeat(64);
         assert_eq!(profile.installed_quant(Some(&download)), None);
-        profile.artifact_hashes[0].filename = "codegemma-Q8_0.gguf".into();
+        profile.artifact_hashes[0].filename = "llama-Q8_0.gguf".into();
         assert_eq!(profile.fit_metadata().1.as_deref(), Some("Q8_0"));
     }
 

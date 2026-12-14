@@ -3929,7 +3929,7 @@ mod tests {
     fn warm_context_is_reused_only_for_automatic_sizing() {
         let manifest = crate::manifests::read_model_manifest_path(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
         )
         .unwrap();
         let mut attempt = RuntimeSpawnAttempt {
@@ -3953,7 +3953,7 @@ mod tests {
     fn filtered_gpu_leaves_startup_probe_for_fallback() {
         let manifest = crate::manifests::read_model_manifest_path(
             &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/codegemma-2b-q4-k-m.json"),
+                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
         )
         .unwrap();
         let weights = tempfile::tempdir().unwrap();

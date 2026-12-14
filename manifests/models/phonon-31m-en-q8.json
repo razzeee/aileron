@@ -2,7 +2,6 @@
   "llmfit_model_id": "gradium/phonon-31m-en",
   "runtime_id": "tts-phonon",
   "tier": "small",
-  "min_ram_gb": 1.0,
   "use_cases": ["speech.synthesize"],
   "voices": [
     {"id": "Easton", "name": "Easton"},
@@ -18,21 +17,18 @@
     },
     {
       "role": "config",
-      "filename": "config.json",
       "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/config.json",
       "sha256": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85",
       "size_bytes": 4634
     },
     {
       "role": "tokenizer",
-      "filename": "tokenizer.json",
       "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/tokenizer.json",
       "sha256": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936",
       "size_bytes": 277967
     },
     {
       "role": "default_voice",
-      "filename": "default-voice.safetensors",
       "url": "https://huggingface.co/gradium/phonon-31m-en/resolve/8f7a37c94a4c58b04c8287300c53f11d2e208eae/default-voice.safetensors",
       "sha256": "dc537478eaadc1a5257fcda2e3501ab81e14c111a5d95a5838f350db2afd0f1a",
       "size_bytes": 256136
