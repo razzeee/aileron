@@ -98,11 +98,9 @@ impl VarlinkInterface for ModelsHandler {
                         profile.runtime_images.clone()
                     };
                     ProfileInfo {
-                        can_check_updates: Some(
-                            pinned
-                                .as_ref()
-                                .is_ok_and(|ids| discovery_source(profile, ids).is_some()),
-                        ),
+                        can_check_updates: Some(pinned.as_ref().is_ok_and(|ids| {
+                            discovery_source(profile, ids, &guard.runtimes).is_some()
+                        })),
                         profile_id: profile.profile_id.clone(),
                         model_id: profile.model_id.clone(),
                         runtime_id: profile.runtime_id.clone(),
@@ -415,9 +413,12 @@ impl VarlinkInterface for ModelsHandler {
             )
         });
         let llmfit_system = crate::llmfit_metadata::detect_system(&config.container_memory);
-        let mut profiles =
-            manifests::list_catalog_profiles_in_dirs(manifests::manifest_dirs(), &installed)
-                .unwrap_or_default();
+        let mut profiles = manifests::list_catalog_profiles_in_dirs(
+            manifests::manifest_dirs(),
+            &installed,
+            &runtimes,
+        )
+        .unwrap_or_default();
         for profile in &mut profiles {
             let Some(saved) = installed.get(&profile.profile_id) else {
                 continue;
@@ -628,10 +629,7 @@ impl VarlinkInterface for ModelsHandler {
                     parameter_count: metadata.map(|model| model.parameter_count.clone()),
                     quantization: match download {
                         Some(download) => download.quant.clone(),
-                        None => profile
-                            .quantization_override
-                            .map(str::to_owned)
-                            .or(runtime.quantization),
+                        None => profile.quantization_override.or(runtime.quantization),
                     },
                     context_length: metadata.map(|model| i64::from(model.context_length)),
                     release_date: metadata.and_then(|model| model.release_date.clone()),
@@ -2207,11 +2205,12 @@ fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
     Ok(ids)
 }
 
-const WHISPER_REPO: &str = "ggerganov/whisper.cpp";
-
-fn discovery_repos(model: &llmfit_core::LlmModel) -> Vec<&str> {
-    if crate::llmfit_metadata::whisper_variant(model).is_some() {
-        vec![WHISPER_REPO]
+fn discovery_repos<'a>(
+    model: &'a llmfit_core::LlmModel,
+    runtimes: &'a manifests::RuntimeManifestStore,
+) -> Vec<&'a str> {
+    if let Some((rule, _)) = runtimes.whisper_model(model) {
+        vec![&rule.repository]
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         vec![&model.name]
     } else {
@@ -2223,7 +2222,11 @@ fn discovery_repos(model: &llmfit_core::LlmModel) -> Vec<&str> {
     }
 }
 
-fn discovery_source<'a>(profile: &'a Profile, pinned: &HashSet<String>) -> Option<&'a str> {
+fn discovery_source<'a>(
+    profile: &'a Profile,
+    pinned: &HashSet<String>,
+    runtimes: &manifests::RuntimeManifestStore,
+) -> Option<&'a str> {
     let repo = profile.discovery_repo.as_deref()?;
     if profile.source != "user"
         || pinned.contains(&profile.profile_id)
@@ -2232,7 +2235,9 @@ fn discovery_source<'a>(profile: &'a Profile, pinned: &HashSet<String>) -> Optio
         return None;
     }
     let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
-    discovery_repos(model).contains(&repo).then_some(repo)
+    discovery_repos(model, runtimes)
+        .contains(&repo)
+        .then_some(repo)
 }
 
 fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
@@ -2249,19 +2254,23 @@ async fn resolve_model_update(
     state: &SharedState,
     id: &str,
 ) -> anyhow::Result<Option<ModelUpdate>> {
-    let (profile, epoch) = {
+    let (profile, epoch, runtimes) = {
         let guard = state.0.lock().await;
         let profile = guard.profiles.get(id).context("Profile not found.")?;
-        (profile.clone(), state.current_profile_epoch(id))
+        (
+            profile.clone(),
+            state.current_profile_epoch(id),
+            guard.runtimes.clone(),
+        )
     };
-    let repo = discovery_source(&profile, &pinned_profile_ids()?)
+    let repo = discovery_source(&profile, &pinned_profile_ids()?, &runtimes)
         .context("Only models installed through discovery can be updated.")?;
-    let model = manifests::find_generated_llmfit_catalog_model(id)
+    let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes)
         .filter(|model| model.name == profile.llmfit_model_id)
         .context("The installed model is no longer in the catalog.")?;
     let info = fetch_hf_model_info(repo).await?;
-    let artifacts = discovery_artifacts(model, repo, &info).await?;
-    let manifest = manifests::generated_llmfit_model_manifest(id, artifacts)?;
+    let artifacts = discovery_artifacts(model, repo, &info, &runtimes).await?;
+    let manifest = manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes)?;
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
     }
@@ -2281,11 +2290,13 @@ async fn install_generated_llmfit_manifest(
     state: &SharedState,
     profile_id: &str,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
-    let model = manifests::find_generated_llmfit_catalog_model(profile_id)
+    let runtimes = state.0.lock().await.runtimes.clone();
+    let model = manifests::find_generated_llmfit_catalog_model(profile_id, &runtimes)
         .ok_or_else(|| anyhow::anyhow!("manifest not found"))?;
     install_resolved_profile(state, profile_id, async {
-        let (repo, artifacts) = resolve_llmfit_hf_artifacts(model).await?;
-        let manifest = manifests::generated_llmfit_model_manifest(profile_id, artifacts)?;
+        let (repo, artifacts) = resolve_llmfit_hf_artifacts(model, &runtimes).await?;
+        let manifest =
+            manifests::generated_llmfit_model_manifest(profile_id, artifacts, &runtimes)?;
         Ok((manifest, InstallOrigin::Discovered(repo)))
     })
     .await
@@ -2293,11 +2304,12 @@ async fn install_generated_llmfit_manifest(
 
 async fn resolve_llmfit_hf_artifacts(
     model: &llmfit_core::LlmModel,
+    runtimes: &manifests::RuntimeManifestStore,
 ) -> anyhow::Result<(String, Vec<ManifestArtifact>)> {
     let mut last_error = None;
-    for repo in discovery_repos(model) {
+    for repo in discovery_repos(model, runtimes) {
         let result = match fetch_hf_model_info(repo).await {
-            Ok(info) => discovery_artifacts(model, repo, &info).await,
+            Ok(info) => discovery_artifacts(model, repo, &info, runtimes).await,
             Err(error) => Err(error),
         };
         match result {
@@ -2312,13 +2324,14 @@ async fn discovery_artifacts(
     model: &llmfit_core::LlmModel,
     repo: &str,
     info: &HfModelInfo,
+    runtimes: &manifests::RuntimeManifestStore,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
-    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
+    if let Some((rule, variant)) = runtimes.whisper_model(model) {
         anyhow::ensure!(
             !info.sha.trim().is_empty(),
             "Hugging Face model metadata is missing a repository revision"
         );
-        let filename = format!("ggml-{variant}-q5_0.bin");
+        let filename = rule.filename(variant);
         let lfs = info
             .siblings
             .iter()
@@ -7970,25 +7983,27 @@ mod tests {
                 sha256: "a".repeat(64),
                 size_bytes: 32,
             }],
+            &manifests::RuntimeManifestStore::default(),
         )
         .unwrap()
     }
 
     #[test]
     fn model_updates_require_a_recorded_discovery_source_without_a_pin() {
+        let runtimes = manifests::RuntimeManifestStore::default();
         let mut profile = discovered_test_manifest().into_profile("/model".into());
         let pins = HashSet::new();
-        assert_eq!(discovery_source(&profile, &pins), None);
+        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
         let repo = "bartowski/codegemma-2b-GGUF";
         profile.discovery_repo = Some(repo.into());
-        assert_eq!(discovery_source(&profile, &pins), Some(repo));
+        assert_eq!(discovery_source(&profile, &pins, &runtimes), Some(repo));
         let pinned = HashSet::from([profile.profile_id.clone()]);
-        assert_eq!(discovery_source(&profile, &pinned), None);
+        assert_eq!(discovery_source(&profile, &pinned, &runtimes), None);
         profile.discovery_repo = Some("other/repo".into());
-        assert_eq!(discovery_source(&profile, &pins), None);
+        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
         profile.discovery_repo = Some(repo.into());
         profile.source = "system".into();
-        assert_eq!(discovery_source(&profile, &pins), None);
+        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
     }
 
     #[test]
@@ -8010,8 +8025,15 @@ mod tests {
 
     #[tokio::test]
     async fn whisper_discovery_selects_the_exact_snapshot_for_install_and_update() {
-        let model = manifests::find_generated_llmfit_catalog_model("whisper-medium-q5-0").unwrap();
-        assert_eq!(discovery_repos(model), ["ggerganov/whisper.cpp"]);
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let model =
+            manifests::find_generated_llmfit_catalog_model("whisper-medium-q5-0", &runtimes)
+                .unwrap();
+        let repo = "ggerganov/whisper.cpp";
+        assert_eq!(discovery_repos(model, &runtimes), [repo]);
         let mut info = HfModelInfo {
             sha: "revision".into(),
             siblings: vec![
@@ -8019,11 +8041,12 @@ mod tests {
                 hf_sibling("ggml-medium-q5_0.bin", &"b".repeat(64), 32),
             ],
         };
-        let artifacts = discovery_artifacts(model, WHISPER_REPO, &info)
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes)
             .await
             .unwrap();
         let manifest =
-            manifests::generated_llmfit_model_manifest("whisper-medium-q5-0", artifacts).unwrap();
+            manifests::generated_llmfit_model_manifest("whisper-medium-q5-0", artifacts, &runtimes)
+                .unwrap();
         assert_eq!(manifest.artifacts.len(), 1);
         let file = &manifest.artifacts[0];
         assert_eq!(file.filename, "model.bin");
@@ -8034,27 +8057,27 @@ mod tests {
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/revision/ggml-medium-q5_0.bin"
         );
         let mut profile = manifest.into_profile("/model".into());
-        profile.discovery_repo = Some(WHISPER_REPO.into());
+        profile.discovery_repo = Some(repo.into());
         assert_eq!(
-            discovery_source(&profile, &HashSet::new()),
-            Some(WHISPER_REPO)
+            discovery_source(&profile, &HashSet::new(), &runtimes),
+            Some(repo)
         );
         info.sha.clear();
         assert!(
-            discovery_artifacts(model, WHISPER_REPO, &info)
+            discovery_artifacts(model, repo, &info, &runtimes)
                 .await
                 .is_err()
         );
         info.sha = "revision".into();
         info.siblings[1].lfs = None;
         assert!(
-            discovery_artifacts(model, WHISPER_REPO, &info)
+            discovery_artifacts(model, repo, &info, &runtimes)
                 .await
                 .is_err()
         );
         info.siblings.pop();
         assert!(
-            discovery_artifacts(model, WHISPER_REPO, &info)
+            discovery_artifacts(model, repo, &info, &runtimes)
                 .await
                 .is_err()
         );
@@ -8232,6 +8255,7 @@ mod tests {
         let manifest = manifests::generated_llmfit_model_manifest(
             "qwen_qwen2.5-7b-instruct-q4_k_m",
             artifacts,
+            &manifests::RuntimeManifestStore::default(),
         )
         .unwrap();
         let mut alternates = info.siblings.clone();

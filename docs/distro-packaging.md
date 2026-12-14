@@ -151,8 +151,19 @@ and offers an update when the model files change. A manifest with the same
 profile ID disables this action. To update a pinned model, ship a revised
 manifest with the new file URLs, checksums and sizes.
 
-For Whisper Medium, Large v3 and Large v3 Turbo, Aileron resolves Q5_0
-weights from `ggerganov/whisper.cpp` and installs them as `model.bin`.
+The [Whisper runtime manifest](../manifests/runtimes/whisper-cpp.json)
+groups the discovery settings for all Whisper profiles. Keep its `discovery`
+section when replacing image references. Omit it to offer only explicit
+Whisper profiles.
+
+For matching llmfit speech recognition models, Aileron strips `model_prefix`
+to get `{variant}` and lowercases `{quantization}` in the download filename.
+For example, `openai/whisper-medium` selects `ggml-medium-q5_0.bin` from
+`ggerganov/whisper.cpp`. The runtime reads the installed file as `model.bin`.
+`bytes_per_weight` estimates disk usage offline. Downloads use the size and
+checksum reported for the selected revision. Variants matching
+`transcription_only_suffixes` do not offer translation.
+
 To pin one of these profiles, use its catalog ID as the manifest filename
 stem, for example `whisper-medium-q5-0.json`. Set `runtime_id` to
 `whisper-cpp` and include `speech.translate` in `use_cases` only for

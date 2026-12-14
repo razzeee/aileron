@@ -61,17 +61,6 @@ pub fn is_supported_vits_tts(model: &LlmModel) -> bool {
         && Capability::infer(model).contains(&Capability::Tts)
 }
 
-pub(crate) fn whisper_variant(model: &LlmModel) -> Option<&str> {
-    let variant = model.name.strip_prefix("openai/whisper-")?;
-    (model.architecture.as_deref() == Some("whisper")
-        && pipeline_tag(model) == Some("automatic-speech-recognition")
-        && !variant.is_empty()
-        && variant
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
-    .then_some(variant)
-}
-
 pub fn supported_languages_option(model: &LlmModel) -> Option<String> {
     let mut languages = model
         .languages
