@@ -34,7 +34,9 @@ jobs:
           restore-keys: core-${{ runner.os }}-
 
       - name: Install system deps
-        run: sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config skopeo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config skopeo
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
