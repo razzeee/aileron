@@ -25,6 +25,25 @@
           "language.extract",
           "language.analyze"
         ]
+      },
+      {
+        "models": [
+          "google/gemma-4-E4B-it"
+        ],
+        "gguf": {
+          "repository": "unsloth/gemma-4-E4B-it-qat-GGUF",
+          "quantization": "UD-Q4_K_XL"
+        },
+        "use_cases": [
+          "language.summarize",
+          "language.translate",
+          "language.rephrase",
+          "language.extract",
+          "language.analyze",
+          "language.embed",
+          "vision.describe",
+          "vision.ocr"
+        ]
       }
     ]
   },

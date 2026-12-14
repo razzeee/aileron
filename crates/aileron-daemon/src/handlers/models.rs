@@ -2213,6 +2213,8 @@ fn discovery_repos<'a>(
         vec![&rule.repository]
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         vec![&model.name]
+    } else if let Some(source) = runtimes.gguf_source(model) {
+        vec![&source.repository]
     } else {
         model
             .gguf_sources
@@ -2349,7 +2351,13 @@ async fn discovery_artifacts(
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         vits_artifacts_from_model_info(repo, info).await
     } else {
-        hf_artifacts_from_model_info(repo, &model.quantization, info)
+        let artifacts =
+            hf_artifacts_from_model_info(repo, runtimes.model_quantization(model), info)?;
+        anyhow::ensure!(
+            !runtimes.requires_projector(model) || artifacts.iter().any(|a| a.role == "mmproj"),
+            "vision tasks require a GGUF projector with an LFS checksum"
+        );
+        Ok(artifacts)
     }
 }
 
@@ -6342,13 +6350,42 @@ mod tests {
         assert!(runtime.fit.is_none());
     }
 
-    #[test]
-    fn gemma_fit_uses_the_download_quant_and_includes_the_projector() {
-        let manifest = manifests::parse_model_manifest_json(include_str!(
-            "../../../../manifests/models/gemma-4-e4b-it-q4-k-xl.json"
-        ))
+    #[tokio::test]
+    async fn gemma_fit_uses_the_download_quant_and_includes_the_projector() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
         .unwrap();
-        let model = crate::llmfit_metadata::find(&manifest.llmfit_model_id).unwrap();
+        let id = "gemma-4-e4b-it-q4-k-xl";
+        let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
+        let repo = "unsloth/gemma-4-E4B-it-qat-GGUF";
+        assert_eq!(discovery_repos(model, &runtimes), [repo]);
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![
+                hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 100),
+                hf_sibling("model-UD-Q4_K_XL.gguf", &"b".repeat(64), 4_215_693_760),
+            ],
+        };
+        assert!(
+            discovery_artifacts(model, repo, &info, &runtimes)
+                .await
+                .is_err()
+        );
+        info.siblings
+            .push(hf_sibling("mmproj-F16.gguf", &"c".repeat(64), 990_372_672));
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes)
+            .await
+            .unwrap();
+        assert!(
+            artifacts
+                .iter()
+                .all(|a| a.url.contains("/resolve/revision/"))
+        );
+        let manifest =
+            manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
+        assert_eq!(manifest.runtime_options["VISION_HANDLER"], "gemma4");
+        assert!(manifest.use_cases.iter().any(|task| task == "vision.ocr"));
         let download = manifests::GgufDownload::from_artifacts(&manifest.artifacts).unwrap();
         assert_eq!(download.quant.as_deref(), Some("UD-Q4_K_XL"));
         assert_eq!(download.bytes, Some(4_215_693_760 + 990_372_672));

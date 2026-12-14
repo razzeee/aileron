@@ -148,9 +148,15 @@ Set `use_cases` in that manifest to override the default tasks.
 To change tasks without pinning weights, use `discovery.task_overrides`
 in the [llama.cpp runtime manifest](../manifests/runtimes/llama-cpp.json).
 Each group lists exact llmfit model IDs in `models` and the complete set of
-language tasks in `use_cases`. A model can belong to only one group. Other
+language and vision tasks in `use_cases`. A model can belong to only one group. Other
 discovered models use llmfit defaults. Explicit model manifests take
 precedence over discovery.
+
+For a single-model group, set `gguf.repository` and `gguf.quantization`
+to select a build outside llmfit's defaults. For example, Gemma uses
+Unsloth's QAT build. If the group includes `vision.describe` or `vision.ocr`,
+installs and updates require a projector from the same repository revision
+as the weights. Offline size estimates exclude the projector.
 
 For models installed through discovery, **Installed Profiles** offers
 **Check for Updates**. Aileron checks the original Hugging Face repository

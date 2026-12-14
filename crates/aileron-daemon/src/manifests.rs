@@ -45,6 +45,13 @@ enum Discovery {
 struct TaskOverride {
     models: Vec<String>,
     use_cases: Vec<String>,
+    gguf: Option<GgufSource>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct GgufSource {
+    pub repository: String,
+    quantization: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -55,6 +62,22 @@ pub(crate) struct WhisperDiscovery {
     quantization: String,
     bytes_per_weight: f64,
     transcription_only_suffixes: Vec<String>,
+}
+
+fn valid_hf_token(s: &str) -> bool {
+    valid_store_component(s)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn validate_hf_repository(repository: &str) -> Result<()> {
+    if !repository
+        .split_once('/')
+        .is_some_and(|(owner, repo)| valid_hf_token(owner) && valid_hf_token(repo))
+    {
+        bail!("discovery.repository must be a Hugging Face owner/repository");
+    }
+    Ok(())
 }
 
 impl WhisperDiscovery {
@@ -74,23 +97,11 @@ impl WhisperDiscovery {
         {
             bail!("discovery.model_prefix must include the publisher and model prefix");
         }
-        let valid_token = |s: &str| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                && valid_store_component(s)
-        };
-        if !self
-            .repository
-            .split_once('/')
-            .is_some_and(|(owner, repo)| valid_token(owner) && valid_token(repo))
-        {
-            bail!("discovery.repository must be a Hugging Face owner/repository");
-        }
-        if !valid_token(&self.quantization) || self.bytes_per_weight <= 0.0 {
+        validate_hf_repository(&self.repository)?;
+        if !valid_hf_token(&self.quantization) || self.bytes_per_weight <= 0.0 {
             bail!("invalid discovery quantization or bytes_per_weight");
         }
-        if !self.filename.contains("{variant}") || !valid_token(&self.filename("variant")) {
+        if !self.filename.contains("{variant}") || !valid_hf_token(&self.filename("variant")) {
             bail!("invalid discovery filename pattern");
         }
         for suffix in &self.transcription_only_suffixes {
@@ -360,6 +371,35 @@ fn parse_quant_label(suffix: &str) -> Option<String> {
 }
 
 impl RuntimeManifestStore {
+    fn llama_override(&self, model: &LlmModel) -> Option<&TaskOverride> {
+        let Discovery::Llama { task_overrides } =
+            self.runtimes.get(LLAMA_RUNTIME_ID)?.discovery.as_ref()?
+        else {
+            return None;
+        };
+        task_overrides
+            .iter()
+            .find(|group| group.models.contains(&model.name))
+    }
+
+    pub(crate) fn gguf_source(&self, model: &LlmModel) -> Option<&GgufSource> {
+        self.llama_override(model)?.gguf.as_ref()
+    }
+
+    pub(crate) fn model_quantization<'a>(&'a self, model: &'a LlmModel) -> &'a str {
+        self.gguf_source(model)
+            .map_or(&model.quantization, |source| &source.quantization)
+    }
+
+    pub(crate) fn requires_projector(&self, model: &LlmModel) -> bool {
+        self.llama_override(model).is_some_and(|group| {
+            group
+                .use_cases
+                .iter()
+                .any(|task| LLAMA_VISION_USE_CASES.contains(&task.as_str()))
+        })
+    }
+
     pub(crate) fn whisper_model<'a>(
         &self,
         model: &'a LlmModel,
@@ -777,7 +817,8 @@ pub(crate) fn find_generated_llmfit_catalog_model(
     }
     let mut aliases = models.filter(|model| {
         model.format == ModelFormat::Gguf
-            && short_gguf_ids(&model.name, &model.quantization).any(|id| id == profile_id)
+            && short_gguf_ids(&model.name, runtimes.model_quantization(model))
+                .any(|id| id == profile_id)
     });
     let model = aliases.next()?;
     aliases.next().is_none().then_some(model)
@@ -794,7 +835,7 @@ pub(crate) fn generated_llmfit_model_manifest(
         bail!("generated catalog profile requires at least one artifact");
     }
     let disk_size_gb = artifact_size_bytes(&artifacts)? as f64 / 1_073_741_824.0;
-    let mut runtime_options = generated_runtime_options(model);
+    let mut runtime_options = generated_runtime_options(model, runtimes);
     if let Some(first) = artifacts.iter().find(|a| {
         a.role == "model" && a.filename != "model.gguf" && model.format == ModelFormat::Gguf
     }) {
@@ -982,16 +1023,17 @@ fn generated_catalog_profile_from_model(
     let runtime_id = generated_profile_runtime_id(model, runtimes)?;
     let profile_id = generated_llmfit_profile_id(model, runtimes)?;
     let whisper = runtimes.whisper_model(model);
+    let quantization = runtimes.model_quantization(model);
     let estimated_gb = if let Some((rule, _)) = whisper {
         model.params_b() * rule.bytes_per_weight
     } else {
-        model.estimate_disk_gb(&model.quantization)
+        model.estimate_disk_gb(quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
     Some(CatalogProfileInfo {
         quantization_override: whisper.map(|(rule, _)| rule.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
-            quant: Some(model.quantization.clone()),
+            quant: Some(quantization.to_owned()),
             ..Default::default()
         }),
         runtime_images: Vec::new(),
@@ -999,7 +1041,7 @@ fn generated_catalog_profile_from_model(
         model_id: profile_id,
         llmfit_model_id: model.name.clone(),
         runtime_id: runtime_id.to_string(),
-        runtime_options: generated_runtime_options(model),
+        runtime_options: generated_runtime_options(model, runtimes),
         tier: catalog_tier(Some(model), model.min_ram_gb).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
@@ -1020,15 +1062,25 @@ fn generated_profile_runtime_id(
         || llmfit_language_use_case(model).is_none()
     {
         None
-    } else if model.format == ModelFormat::Gguf && !model.gguf_sources.is_empty() {
+    } else if model.format == ModelFormat::Gguf
+        && (!model.gguf_sources.is_empty() || runtimes.gguf_source(model).is_some())
+    {
         Some(LLAMA_RUNTIME_ID)
     } else {
         None
     }
 }
 
-fn generated_runtime_options(model: &LlmModel) -> HashMap<String, String> {
+fn generated_runtime_options(
+    model: &LlmModel,
+    runtimes: &RuntimeManifestStore,
+) -> HashMap<String, String> {
     let mut options = HashMap::new();
+    if runtimes.requires_projector(model)
+        && let Some(architecture) = &model.architecture
+    {
+        options.insert("VISION_HANDLER".into(), architecture.clone());
+    }
     if crate::llmfit_metadata::is_supported_vits_tts(model)
         && let Some(languages) = crate::llmfit_metadata::supported_languages_option(model)
     {
@@ -1048,14 +1100,20 @@ fn short_model_id(name: &str, quant: &str) -> Option<String> {
 }
 
 fn short_gguf_ids(name: &str, quant: &str) -> impl Iterator<Item = String> + use<> {
-    short_model_id(name, quant).into_iter().flat_map(|id| {
-        let compact = id.split_once('-').and_then(|(family, rest)| {
-            let (major, _) = rest.split_once('.')?;
-            major.parse::<u32>().ok()?;
-            Some(format!("{family}{rest}"))
-        });
-        std::iter::once(id).chain(compact)
-    })
+    let unprefixed = quant
+        .strip_prefix("UD-")
+        .and_then(|quant| short_model_id(name, quant));
+    short_model_id(name, quant)
+        .into_iter()
+        .flat_map(|id| {
+            let compact = id.split_once('-').and_then(|(family, rest)| {
+                let (major, _) = rest.split_once('.')?;
+                major.parse::<u32>().ok()?;
+                Some(format!("{family}{rest}"))
+            });
+            std::iter::once(id).chain(compact)
+        })
+        .chain(unprefixed)
 }
 
 fn generated_llmfit_profile_id(
@@ -1065,10 +1123,11 @@ fn generated_llmfit_profile_id(
     if let Some((rule, _)) = runtimes.whisper_model(model) {
         return short_model_id(&model.name, &rule.quantization);
     }
-    if model.name.trim().is_empty() || model.quantization.trim().is_empty() {
+    let quantization = runtimes.model_quantization(model);
+    if model.name.trim().is_empty() || quantization.trim().is_empty() {
         return None;
     }
-    normalize_manifest_id(&format!("{}-{}", model.name, model.quantization)).ok()
+    normalize_manifest_id(&format!("{}-{quantization}", model.name)).ok()
 }
 
 fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
@@ -1102,14 +1161,7 @@ fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore)
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         return vec!["speech.synthesize".to_string()];
     }
-    if let Some(Discovery::Llama { task_overrides }) = runtimes
-        .runtimes
-        .get(LLAMA_RUNTIME_ID)
-        .and_then(|runtime| runtime.discovery.as_ref())
-        && let Some(group) = task_overrides
-            .iter()
-            .find(|group| group.models.contains(&model.name))
-    {
+    if let Some(group) = runtimes.llama_override(model) {
         return group.use_cases.clone();
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
@@ -1527,6 +1579,17 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
                 if group.models.is_empty() {
                     bail!("task overrides require at least one model");
                 }
+                if let Some(source) = &group.gguf {
+                    if group.models.len() != 1 {
+                        bail!("a GGUF source must refer to exactly one model");
+                    }
+                    validate_hf_repository(&source.repository)?;
+                    if !valid_hf_token(&source.quantization)
+                        || !is_artifact_quant(&source.quantization)
+                    {
+                        bail!("invalid GGUF quantization: {}", source.quantization);
+                    }
+                }
                 for model in &group.models {
                     validate_non_empty("task_overrides.models", model)?;
                     if !seen.insert(model) {
@@ -1535,7 +1598,8 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
                 }
                 validate_use_cases(&group.use_cases)?;
                 for task in &group.use_cases {
-                    if !task.starts_with("language.")
+                    if (!task.starts_with("language.")
+                        && !LLAMA_VISION_USE_CASES.contains(&task.as_str()))
                         || !decision_mode_matches_use_case(LLAMA_RUNTIME_ID, task)
                     {
                         bail!("unsupported llama.cpp discovery task: {task}");
@@ -3044,7 +3108,6 @@ mod tests {
     #[test]
     fn validates_profile_library_model_manifests() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
-        let mut use_cases = HashSet::new();
         for entry in std::fs::read_dir(&dir).expect("read profile library model manifests") {
             let path = entry.expect("read profile library model entry").path();
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
@@ -3074,9 +3137,17 @@ mod tests {
                 );
             }
             assert!(manifest_disk_size_gb(&manifest) > 0.0);
-            use_cases.extend(manifest.use_cases.iter().cloned());
         }
 
+        let use_cases: HashSet<_> = list_catalog_profiles_in_dirs(
+            vec![dir.parent().unwrap().to_owned()],
+            &HashMap::new(),
+            &shipped_runtimes(),
+        )
+        .unwrap()
+        .into_iter()
+        .flat_map(|profile| profile.use_cases)
+        .collect();
         assert!(use_cases.contains("language.extract"));
         assert!(use_cases.contains("vision.describe"));
         assert!(use_cases.contains("vision.depth"));
