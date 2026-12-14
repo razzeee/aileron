@@ -678,6 +678,18 @@ exec "$REAL_SKOPEO" "$@"
         AILERON_MANIFEST_DIRS=str(root),
     )
     check_profile_recovery(root, env, daemon, call)
+    mirror_id = "whisper-medium-q5-0"
+    mirror_dir = data / "models" / mirror_id
+    mirror_dir.mkdir()
+    (mirror_dir / "model.bin").write_bytes(b"mirror")
+    mirror = dict(
+        json.loads((data / "profiles/whisper-cpp.json").read_text()),
+        profile_id=mirror_id, model_id=mirror_id, artifact_path=str(mirror_dir),
+        runtime_id="whisper-cpp", llmfit_model_id="openai/whisper-medium",
+        discovery_repo="example/whisper-mirror",
+        artifact_hashes=[dict(role="model", filename="model.bin", sha256=hashlib.sha256(b"mirror").hexdigest())],
+    )
+    (data / "profiles" / f"{mirror_id}.json").write_text(json.dumps(mirror))
     process = subprocess.Popen([daemon], env=env, cwd=root)
     try:
         wait_for(endpoint.exists)
@@ -689,14 +701,34 @@ exec "$REAL_SKOPEO" "$@"
         assert catalog["limited"]["fit_level"] == "too_large", catalog["limited"]
         assert catalog["limited"]["memory_available_gb"] <= 1
         vision_path = root / "runtimes/vision-foundation.json"
-        shipped = Path(__file__).resolve().parents[1] / "manifests/runtimes/vision-foundation.json"
-        vision = json.loads(shipped.read_text())
+        shipped = Path(__file__).resolve().parents[1] / "manifests/runtimes"
+        vision = json.loads((shipped / "vision-foundation.json").read_text())
         vision_path.write_text(json.dumps(vision))
         assert any(p["profile_id"] == "yolo26n" for p in call("ListCatalog")["profiles"])
         del vision["discovery"]
         vision_path.write_text(json.dumps(vision))
         assert not any(p["profile_id"] == "yolo26n" for p in call("ListCatalog")["profiles"])
         vision_path.unlink()
+        whisper_path = root / "runtimes/whisper-cpp.json"
+        original = whisper_path.read_text()
+        whisper = json.loads(original)
+        whisper["discovery"] = json.loads((shipped / "whisper-cpp.json").read_text())["discovery"]
+        whisper["discovery"]["repository"] = mirror["discovery_repo"]
+        whisper_path.write_text(json.dumps(whisper))
+
+        def mirror_can_update():
+            return next(p for p in call("List")["profiles"] if p["profile_id"] == mirror_id)["can_check_updates"]
+
+        assert mirror_can_update()
+        whisper["discovery"]["quantization"] = "Q8_0"
+        whisper_path.write_text(json.dumps(whisper))
+        reply = request("CheckModelUpdate", profile_id=mirror_id)
+        assert "no longer in the catalog" in reply["parameters"]["reason"], reply
+        whisper_path.write_text(original)
+        assert not mirror_can_update()
+        reply = request("CheckModelUpdate", profile_id=mirror_id)
+        assert "Only models installed through discovery" in reply["parameters"]["reason"], reply
+        call("DeleteProfile", profile_id=mirror_id, force=True)
         nested_manifest = json.loads((root / "models/llama-cpp.json").read_text())
         engine = ("bin/llama", b"llama")
         initial = publish("llama-cpp", [base, engine, ("entrypoint", b"v1")])

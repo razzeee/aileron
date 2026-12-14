@@ -60,7 +60,7 @@ impl ModelsHandler {
 impl VarlinkInterface for ModelsHandler {
     fn list(&self, call: &mut dyn Call_List) -> varlink::Result<()> {
         self.rt.block_on(async {
-            let pinned = if self
+            let updates = if self
                 .state
                 .0
                 .lock()
@@ -69,9 +69,9 @@ impl VarlinkInterface for ModelsHandler {
                 .all()
                 .any(|p| p.discovery_repo.is_some())
             {
-                pinned_profile_ids()
+                model_update_catalog().ok()
             } else {
-                Ok(HashSet::new())
+                None
             };
             let guard = self.state.0.lock().await;
             let mut assignments = HashMap::<String, Vec<String>>::new();
@@ -98,8 +98,8 @@ impl VarlinkInterface for ModelsHandler {
                         profile.runtime_images.clone()
                     };
                     ProfileInfo {
-                        can_check_updates: Some(pinned.as_ref().is_ok_and(|ids| {
-                            discovery_source(profile, ids, &guard.runtimes).is_some()
+                        can_check_updates: Some(updates.as_ref().is_some_and(|(runtimes, ids)| {
+                            discovery_source(profile, ids, runtimes).is_some()
                         })),
                         profile_id: profile.profile_id.clone(),
                         model_id: profile.model_id.clone(),
@@ -2166,13 +2166,14 @@ struct ModelUpdate {
     origin: InstallOrigin,
 }
 
-fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
-    Ok(
-        manifests::load_pinned_manifests(&manifests::manifest_dirs())?
-            .into_iter()
-            .map(|m| m.profile_id)
-            .collect(),
-    )
+fn model_update_catalog() -> anyhow::Result<(manifests::RuntimeManifestStore, HashSet<String>)> {
+    let dirs = manifests::manifest_dirs();
+    let runtimes = manifests::RuntimeManifestStore::load_from_dirs(dirs.clone())?;
+    let pinned = manifests::pinned_manifests(&dirs, &runtimes)?
+        .into_iter()
+        .map(|m| m.profile_id)
+        .collect();
+    Ok((runtimes, pinned))
 }
 
 fn discovery_repos<'a>(
@@ -2225,16 +2226,13 @@ async fn resolve_model_update(
     state: &SharedState,
     id: &str,
 ) -> anyhow::Result<Option<ModelUpdate>> {
-    let (profile, epoch, runtimes) = {
+    let (profile, epoch) = {
         let guard = state.0.lock().await;
         let profile = guard.profiles.get(id).context("Profile not found.")?;
-        (
-            profile.clone(),
-            state.current_profile_epoch(id),
-            guard.runtimes.clone(),
-        )
+        (profile.clone(), state.current_profile_epoch(id))
     };
-    let repo = discovery_source(&profile, &pinned_profile_ids()?, &runtimes)
+    let (runtimes, pinned) = model_update_catalog()?;
+    let repo = discovery_source(&profile, &pinned, &runtimes)
         .context("Only models installed through discovery can be updated.")?;
     let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes)
         .filter(|model| model.name == profile.llmfit_model_id)
