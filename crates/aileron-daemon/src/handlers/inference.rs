@@ -3927,25 +3927,29 @@ mod tests {
 
     #[test]
     fn phonon_profile_advertises_only_installed_named_voices() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../manifests/models/phonon-31m-en-q8.json");
-        let manifest = crate::manifests::read_model_manifest_path(&path).unwrap();
-        let data: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let mut advertised: Vec<_> = data["voices"]
-            .as_array()
+        let runtimes = crate::manifests::RuntimeManifestStore::load_from_dirs(vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let model = crate::llmfit_metadata::find("gradium/phonon-31m-en").unwrap();
+        let mut profile = test_vision_profile("phonon", "phonon");
+        profile.runtime_id = crate::manifests::PHONON_RUNTIME_ID.into();
+        profile.artifact_hashes = runtimes
+            .phonon_model(model)
             .unwrap()
+            .voices
             .iter()
-            .map(|voice| voice["id"].as_str().unwrap())
+            .map(|voice| crate::profiles::ArtifactHash {
+                role: voice.role.clone(),
+                filename: voice.filename.clone(),
+                sha256: voice.sha256.clone(),
+            })
             .collect();
-        assert!(!advertised.is_empty());
-        let profile = manifest.into_profile(PathBuf::from("/model"));
         let options = profile_runtime_options(&profile, "speech.synthesize");
         let mut installed =
             serde_json::from_str::<Vec<String>>(&options["AILERON_PHONON_VOICES"]).unwrap();
         installed.sort();
-        advertised.sort_unstable();
-        assert_eq!(installed, advertised);
+        assert_eq!(installed, ["Easton", "Zoey"]);
     }
 
     #[test]

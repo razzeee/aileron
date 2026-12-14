@@ -38,7 +38,15 @@ struct RuntimeManifest {
 #[serde(untagged)]
 enum Discovery {
     Whisper(WhisperDiscovery),
+    Phonon(PhononDiscovery),
     Llama { task_overrides: Vec<TaskOverride> },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PhononDiscovery {
+    license: String,
+    bytes_per_weight: f64,
+    pub voices: Vec<ManifestArtifact>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -371,6 +379,25 @@ fn parse_quant_label(suffix: &str) -> Option<String> {
 }
 
 impl RuntimeManifestStore {
+    pub(crate) fn phonon_model(&self, model: &LlmModel) -> Option<&PhononDiscovery> {
+        if model.architecture.as_deref() != Some("gradium_phonon_tts") {
+            return None;
+        }
+        let Discovery::Phonon(rule) = self.runtimes.get(PHONON_RUNTIME_ID)?.discovery.as_ref()?
+        else {
+            return None;
+        };
+        (model.license.as_ref() == Some(&rule.license)
+            && crate::llmfit_metadata::pipeline_tag(model) == Some("text-to-speech")
+            && model
+                .languages
+                .iter()
+                .filter(|s| s.as_str() != "on-device")
+                .map(String::as_str)
+                .eq(["en"]))
+        .then_some(rule)
+    }
+
     fn llama_override(&self, model: &LlmModel) -> Option<&TaskOverride> {
         let Discovery::Llama { task_overrides } =
             self.runtimes.get(LLAMA_RUNTIME_ID)?.discovery.as_ref()?
@@ -1025,6 +1052,9 @@ fn generated_catalog_profile_from_model(
     let quantization = runtimes.model_quantization(model);
     let estimated_gb = if let Some((rule, _)) = whisper {
         model.params_b() * rule.bytes_per_weight
+    } else if let Some(rule) = runtimes.phonon_model(model) {
+        model.params_b() * rule.bytes_per_weight
+            + artifact_size_bytes(&rule.voices).ok()? as f64 / 1e9
     } else {
         model.estimate_disk_gb(quantization)
     };
@@ -1055,6 +1085,8 @@ fn generated_profile_runtime_id(
 ) -> Option<&'static str> {
     if runtimes.whisper_model(model).is_some() {
         Some(WHISPER_RUNTIME_ID)
+    } else if runtimes.phonon_model(model).is_some() {
+        Some(PHONON_RUNTIME_ID)
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
     } else if Capability::infer(model).contains(&Capability::Tts)
@@ -1127,6 +1159,9 @@ fn generated_llmfit_profile_id(
     if let Some((rule, _)) = runtimes.whisper_model(model) {
         return short_model_id(&model.name, &rule.quantization);
     }
+    if runtimes.phonon_model(model).is_some() {
+        return short_model_id(&model.name, "q8");
+    }
     let quantization = runtimes.model_quantization(model);
     if model.name.trim().is_empty() || quantization.trim().is_empty() {
         return None;
@@ -1162,7 +1197,9 @@ fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore)
             WHISPER_USE_CASES.map(String::from).into()
         };
     }
-    if crate::llmfit_metadata::is_supported_vits_tts(model) {
+    if runtimes.phonon_model(model).is_some()
+        || crate::llmfit_metadata::is_supported_vits_tts(model)
+    {
         return vec!["speech.synthesize".to_string()];
     }
     if let Some(group) = runtimes.llama_override(model) {
@@ -1577,6 +1614,31 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     match (manifest.runtime_id.as_str(), &manifest.discovery) {
         (_, None) => {}
         (WHISPER_RUNTIME_ID, Some(Discovery::Whisper(rule))) => rule.validate()?,
+        (PHONON_RUNTIME_ID, Some(Discovery::Phonon(rule))) => {
+            validate_non_empty("discovery.license", &rule.license)?;
+            if rule.bytes_per_weight <= 0.0 {
+                bail!("Phonon bytes_per_weight must be positive");
+            }
+            artifact_size_bytes(&rule.voices)?;
+            let mut ids = HashSet::new();
+            let mut roles = HashSet::new();
+            for voice in &rule.voices {
+                validate_artifact(voice)?;
+                let id = voice
+                    .filename
+                    .strip_prefix("voice-")
+                    .and_then(|s| s.strip_suffix(".safetensors"))
+                    .context("expected voice-<id>.safetensors")?;
+                if id.is_empty()
+                    || id == "default"
+                    || !ids.insert(id)
+                    || !voice.role.starts_with("voice_")
+                    || !roles.insert(&voice.role)
+                {
+                    bail!("invalid or duplicate Phonon voice: {}", voice.filename);
+                }
+            }
+        }
         (LLAMA_RUNTIME_ID, Some(Discovery::Llama { task_overrides })) => {
             let mut seen = HashSet::new();
             for group in task_overrides {
@@ -3061,6 +3123,24 @@ mod tests {
             profile.profile_id == "qwen_qwen2.5-7b-instruct-q4_k_m"
                 && profile.llmfit_model_id == "Qwen/Qwen2.5-7B-Instruct"
         }));
+    }
+
+    #[test]
+    fn phonon_discovery_matches_only_english_models_with_the_configured_license() {
+        let runtimes = shipped_runtimes();
+        let model = crate::llmfit_metadata::find("gradium/phonon-31m-en").unwrap();
+        let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        assert_eq!(profile.profile_id, "phonon-31m-en-q8");
+        assert_eq!(profile.runtime_id, PHONON_RUNTIME_ID);
+        assert!(
+            generated_catalog_profile_from_model(model, &RuntimeManifestStore::default()).is_none()
+        );
+        let mut other = model.clone();
+        other.languages.push("de".into());
+        assert!(generated_catalog_profile_from_model(&other, &runtimes).is_none());
+        other.languages.clone_from(&model.languages);
+        other.license = Some("cc-by-nc-4.0".into());
+        assert!(generated_catalog_profile_from_model(&other, &runtimes).is_none());
     }
 
     #[test]
