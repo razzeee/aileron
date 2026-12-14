@@ -75,7 +75,7 @@ fn handle_transcribe(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    params.set_no_timestamps(true);
+    params.set_no_timestamps(false);
     params.set_translate(req.task.as_deref() == Some("translate"));
     params.set_no_context(true);
     match req.language_hint.as_deref().filter(|hint| !hint.is_empty()) {
@@ -87,21 +87,26 @@ fn handle_transcribe(
     for segment in state.as_iter() {
         let text = segment.to_str_lossy()?.to_string();
         if !text.is_empty() {
-            send(json!({"id": req.id, "token": text}))?;
+            send(json!({
+                "id": req.id,
+                "token": text,
+                "timing": {
+                    "start_ms": segment.start_timestamp() * 10,
+                    "end_ms": segment.end_timestamp() * 10,
+                }
+            }))?;
         }
     }
     send(json!({"id": req.id, "done": true}))
 }
 
 fn decode_pcm_f32le(raw: &[u8]) -> Result<Vec<f32>> {
-    if raw.len() % 4 != 0 {
+    let (samples, remainder) = raw.as_chunks::<4>();
+    if !remainder.is_empty() {
         bail!("audio byte length is not a multiple of f32 sample size");
     }
 
-    Ok(raw
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
+    Ok(samples.iter().copied().map(f32::from_le_bytes).collect())
 }
 
 #[cfg(test)]

@@ -16,6 +16,8 @@ type Measurement (input_tokens: int, context_window_tokens: int, requested_outpu
 type EngineTiming (prompt_ms: ?float, decode_ms: ?float, prompt_evaluated_tokens: ?int, cached_tokens: ?int, decoded_tokens: ?int)
 type TimingPass (first_reasoning_ms: ?int, last_reasoning_ms: ?int, first_content_ms: ?int, engine: ?EngineTiming, elapsed_ms: int)
 type Point (x: float, y: float, positive: ?bool)
+type SegmentTiming (start_ms: int, end_ms: int)
+type SpeakerSpan (speaker_id: int, start_ms: int, end_ms: int)
 type BoxPrompt (x: float, y: float, width: float, height: float)
 type Detection (label: string, confidence: float, x: float, y: float, width: float, height: float)
 type Mask (label: string, confidence: float, x: float, y: float, width: float, height: float, mask: Attachment, mask_width: int, mask_height: int)
@@ -126,7 +128,7 @@ method Classify(id: string, text: string, questions: object, execution_mode: ?st
 method Embed(id: string, prompt: string, execution_mode: ?string) -> (id: string, embedding: []float, done: bool)
 
 # Streaming call; set more to true.
-method Transcribe(id: string, audio: Attachment, task: ?string, language_hint: ?string, execution_mode: ?string) -> (id: string, token: ?string, done: ?bool)
+method Transcribe(id: string, audio: Attachment, task: ?string, language_hint: ?string, execution_mode: ?string) -> (id: string, token: ?string, timing: ?SegmentTiming, speaker_turn_next: ?bool, speaker_spans: ?[]SpeakerSpan, done: ?bool)
 
 # Streaming call; set more to true.
 method Synthesize(id: string, text: string, voice_id: ?string, language_hint: ?string, execution_mode: ?string) -> (

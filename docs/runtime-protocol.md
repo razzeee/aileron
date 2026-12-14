@@ -492,7 +492,14 @@ Request:
 
 The audio descriptor contains raw PCM bytes. The current portal-facing API documents 16 kHz mono `f32le` input. `language_hint` is an optional source-language hint and is omitted when the caller leaves the hint unspecified. `task` is `transcribe` for a verbatim transcript in the source language (the default when omitted) or `translate` to translate the speech to English.
 
-Response uses the same token stream shape as text generation. ASR runtimes may emit one `token` per recognized segment; the daemon forwards those tokens progressively through `StreamTranscribe` without changing this container protocol.
+ASR runtimes may emit one `token` per recognized segment. Include `timing` when the runtime knows the segment boundaries, for example `{"id":"r1","token":"Hello","timing":{"start_ms":0,"end_ms":520}}`. Offsets are nonnegative integer milliseconds relative to this recording, with `end_ms >= start_ms`. Omit `timing` for untimed text.
+
+Set `speaker_turn_next` to `true` when the model predicts a speaker change after this segment, or `false` when it detects none. Omit the field when the profile does not support turn detection.
+
+An attributed token carries `speaker_spans`, for example
+`[{"speaker_id":0,"start_ms":150,"end_ms":520}]`. IDs are nonnegative and
+local to one recording. Clip half-open intervals to the token's timing and
+retain simultaneous speakers. Send an empty array for unassigned text.
 
 ```json
 {"id":"request-id","token":"Hello "}
