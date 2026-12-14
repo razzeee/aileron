@@ -34,8 +34,8 @@ an app, use the [desktop portal](app-developer-guide.md).
 </figure>
 
 1. The app requests `speech.transcribe` through the portal. The daemon looks
-   up the profile assigned to that task. The [Whisper Medium profile](../manifests/models/whisper-medium-q5-0.json)
-   specifies the model weights and the `whisper-cpp` runtime.
+   up the profile assigned to that task. In this example, the profile uses
+   Whisper Medium weights and the `whisper-cpp` runtime.
 2. The daemon starts or reuses the profile's container and sends the audio
    to its adapter in an [`aileron.Runtime.Transcribe` request](#audio-transcription-and-translation).
 3. The [Whisper adapter](../crates/aileron-runtime/src/bin/asr_whisper_cpp.rs)

@@ -160,6 +160,7 @@ pub struct RuntimeManifestInfo {
 pub struct CatalogProfileInfo {
     pub profile_id: String,
     pub gguf: Option<GgufDownload>,
+    pub quantization_override: Option<&'static str>,
     pub runtime_images: Vec<RuntimeImage>,
     pub model_id: String,
     pub llmfit_model_id: String,
@@ -620,6 +621,7 @@ fn list_catalog_profiles_in_dirs(dirs: Vec<PathBuf>) -> Result<Vec<CatalogProfil
             }
             profiles.push(CatalogProfileInfo {
                 gguf: GgufDownload::from_artifacts(&manifest.artifacts),
+                quantization_override: None,
                 runtime_images: manifest.runtime_images,
                 profile_id: manifest.profile_id,
                 model_id: manifest.model_id,
@@ -855,8 +857,13 @@ fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
 fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
     let runtime_id = generated_profile_runtime_id(model)?;
     let profile_id = generated_llmfit_profile_id(model)?;
-    let disk_size_gb = model.estimate_disk_gb(&model.quantization) * 1e9 / 1_073_741_824.0;
+    let whisper = crate::llmfit_metadata::whisper_snapshot(model);
+    let disk_size_gb = match &whisper {
+        Some(snapshot) => snapshot.estimated_bytes as f64,
+        None => model.estimate_disk_gb(&model.quantization) * 1e9,
+    } / 1_073_741_824.0;
     Some(CatalogProfileInfo {
+        quantization_override: whisper.map(|_| "Q5_0"),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(model.quantization.clone()),
             ..Default::default()
@@ -876,7 +883,9 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
 }
 
 fn generated_profile_runtime_id(model: &LlmModel) -> Option<&'static str> {
-    if crate::llmfit_metadata::is_supported_vits_tts(model) {
+    if crate::llmfit_metadata::whisper_snapshot(model).is_some() {
+        Some(WHISPER_RUNTIME_ID)
+    } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
     } else if Capability::infer(model).contains(&Capability::Tts)
         || llmfit_language_use_case(model).is_none()
@@ -906,11 +915,15 @@ fn legacy_manifest_profile_id(model: &LlmModel) -> Option<&'static str> {
     match (model.name.as_str(), model.quantization.as_str()) {
         ("google/codegemma-2b", "Q4_K_M") => Some("codegemma-2b-q4-k-m"),
         ("Qwen/Qwen2.5-Coder-7B-Instruct", "Q4_K_M") => Some("qwen2.5-coder-7b-instruct-q4-k-m"),
+        ("Qwen/Qwen2.5-Coder-14B-Instruct", "Q4_K_M") => Some("qwen2.5-coder-14b-instruct-q4-k-m"),
         _ => None,
     }
 }
 
 fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
+    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
+        return Some(format!("whisper-{}-q5-0", snapshot.variant));
+    }
     if let Some(id) = legacy_manifest_profile_id(model) {
         return Some(id.to_owned());
     }
@@ -937,6 +950,13 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
 }
 
 fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
+    if let Some(snapshot) = crate::llmfit_metadata::whisper_snapshot(model) {
+        return if snapshot.variant == "large-v3-turbo" {
+            vec!["speech.transcribe".into()]
+        } else {
+            WHISPER_USE_CASES.map(String::from).into()
+        };
+    }
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         return vec!["speech.synthesize".to_string()];
     }
@@ -2493,7 +2513,11 @@ mod tests {
 
     #[test]
     fn discovered_coding_profiles_preserve_ids_and_use_cases() {
-        for id in ["codegemma-2b-q4-k-m", "qwen2.5-coder-7b-instruct-q4-k-m"] {
+        for id in [
+            "codegemma-2b-q4-k-m",
+            "qwen2.5-coder-7b-instruct-q4-k-m",
+            "qwen2.5-coder-14b-instruct-q4-k-m",
+        ] {
             let model = find_generated_llmfit_catalog_model(id).expect("installable model");
             let profile = generated_catalog_profile_from_model(model).unwrap();
             assert_eq!(profile.profile_id, id);
@@ -2503,6 +2527,51 @@ mod tests {
                 profile.use_cases
             );
         }
+    }
+
+    #[test]
+    fn discovered_whisper_profiles_keep_their_speech_tasks_and_quantization() {
+        let profiles = list_catalog_profiles_in_dirs(vec![]).unwrap();
+        for variant in ["medium", "large-v3", "large-v3-turbo"] {
+            let id = format!("whisper-{variant}-q5-0");
+            let profile = profiles.iter().find(|p| p.profile_id == id).expect(&id);
+            assert_eq!(profile.llmfit_model_id, format!("openai/whisper-{variant}"));
+            assert_eq!(profile.runtime_id, WHISPER_RUNTIME_ID);
+            assert_eq!(profile.quantization_override, Some("Q5_0"));
+            assert!((0.4..1.1).contains(&profile.disk_size_gb));
+            if variant == "large-v3-turbo" {
+                assert_eq!(profile.use_cases, ["speech.transcribe"]);
+            } else {
+                assert_eq!(profile.use_cases, ["speech.transcribe", "speech.translate"]);
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_whisper_pin_replaces_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        let pin = serde_json::json!({
+            "runtime_id": "whisper-cpp",
+            "llmfit_model_id": "openai/whisper-medium",
+            "use_cases": ["speech.transcribe"],
+            "artifact": {
+                "url": "https://example.org/medium.bin",
+                "sha256": "a".repeat(64),
+                "size_bytes": 1073741824
+            }
+        });
+        std::fs::write(models.join("whisper-medium-q5-0.json"), pin.to_string()).unwrap();
+        let catalog = list_catalog_profiles_in_dirs(vec![dir.path().to_owned()]).unwrap();
+        let mut matches = catalog
+            .iter()
+            .filter(|p| p.llmfit_model_id == "openai/whisper-medium");
+        let profile = matches.next().unwrap();
+        assert!(matches.next().is_none());
+        assert_eq!(profile.use_cases, ["speech.transcribe"]);
+        assert_eq!(profile.disk_size_gb, 1.0);
+        assert_eq!(profile.quantization_override, None);
     }
 
     #[test]
@@ -2568,7 +2637,6 @@ mod tests {
     #[test]
     fn validates_profile_library_model_manifests() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
-        let mut count = 0;
         let mut use_cases = HashSet::new();
         for entry in std::fs::read_dir(&dir).expect("read profile library model manifests") {
             let path = entry.expect("read profile library model entry").path();
@@ -2600,12 +2668,9 @@ mod tests {
             }
             assert!(manifest_disk_size_gb(&manifest) > 0.0);
             use_cases.extend(manifest.use_cases.iter().cloned());
-            count += 1;
         }
 
-        assert!(count >= 8, "expected at least 8 curated model manifests");
         assert!(use_cases.contains("language.extract"));
-        assert!(use_cases.contains("speech.transcribe"));
         assert!(use_cases.contains("vision.describe"));
         assert!(use_cases.contains("vision.depth"));
     }
