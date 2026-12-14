@@ -190,9 +190,7 @@ impl VarlinkInterface for ModelsHandler {
     ) -> varlink::Result<()> {
         self.rt.block_on(async {
             let result = match crate::manifests::find_model_manifest(&profile_id) {
-                Ok(Some(path)) => {
-                    install_manifest_path(&self.state, path, Some(profile_id.clone())).await
-                }
+                Ok(Some(manifest)) => install_manifest_data(&self.state, manifest).await,
                 Ok(None) => install_generated_llmfit_manifest(&self.state, &profile_id).await,
                 Err(e) => Err(e),
             };
@@ -2170,13 +2168,12 @@ struct ModelUpdate {
 }
 
 fn pinned_profile_ids() -> anyhow::Result<HashSet<String>> {
-    let mut ids = HashSet::new();
-    for dir in manifests::manifest_dirs() {
-        for (_, manifest) in manifests::catalog_manifests_in(&dir)? {
-            ids.insert(manifest.profile_id);
-        }
-    }
-    Ok(ids)
+    Ok(
+        manifests::load_pinned_manifests(&manifests::manifest_dirs())?
+            .into_iter()
+            .map(|m| m.profile_id)
+            .collect(),
+    )
 }
 
 fn discovery_repos<'a>(
@@ -2529,21 +2526,6 @@ fn percent_encode_path_segment(segment: &str) -> String {
         }
     }
     encoded
-}
-
-async fn install_manifest_path(
-    state: &SharedState,
-    path: PathBuf,
-    requested_profile_id: Option<String>,
-) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
-    let manifest = manifests::read_model_manifest_path(&path)?;
-    if let Some(requested) = requested_profile_id
-        && manifest.profile_id != requested
-    {
-        anyhow::bail!("manifest profile_id does not match requested profile");
-    }
-
-    install_manifest_data(state, manifest).await
 }
 
 async fn install_manifest_data(

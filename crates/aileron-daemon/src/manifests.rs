@@ -37,7 +37,65 @@ struct RuntimeManifest {
 #[serde(untagged)]
 enum Discovery {
     Whisper(WhisperDiscovery),
-    Llama { task_overrides: Vec<TaskOverride> },
+    Llama {
+        task_overrides: Vec<TaskOverride>,
+    },
+    Vision {
+        release: String,
+        assets: Vec<VisionAsset>,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct VisionAsset {
+    name: String,
+    profile_id: Option<String>,
+    model_id: String,
+    use_case: String,
+    min_ram_gb: f64,
+    specializations: Vec<String>,
+    sha256: String,
+    size_bytes: u64,
+}
+
+impl VisionAsset {
+    fn manifest(&self, release: &str) -> Result<ModelManifest> {
+        if !valid_source_component(&self.name)
+            || !self.name.ends_with(".pt")
+            || self.size_bytes == 0
+        {
+            bail!("invalid vision checkpoint: {}", self.name);
+        }
+        if !matches!(
+            self.use_case.as_str(),
+            "vision.detect" | "vision.segment" | "vision.depth"
+        ) {
+            bail!("unsupported vision checkpoint task: {}", self.use_case);
+        }
+        validated_model_manifest(
+            RawModelManifest {
+                profile_id: self
+                    .profile_id
+                    .as_deref()
+                    .unwrap_or_else(|| filename_stem(&self.name))
+                    .into(),
+                model_id: self.model_id.clone(),
+                runtime_id: "vision-foundation".into(),
+                min_ram_gb: self.min_ram_gb,
+                use_cases: vec![self.use_case.clone()],
+                specializations: self.specializations.clone(),
+                artifact: Some(ManifestArtifact {
+                    role: "model".into(),
+                    url: format!("{release}/{}", self.name),
+                    filename: "model.pt".into(),
+                    sha256: self.sha256.clone(),
+                    size_bytes: self.size_bytes,
+                }),
+                ..Default::default()
+            },
+            None,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -63,7 +121,7 @@ pub(crate) struct WhisperDiscovery {
     transcription_only_suffixes: Vec<String>,
 }
 
-fn valid_hf_token(s: &str) -> bool {
+fn valid_source_component(s: &str) -> bool {
     valid_store_component(s)
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
@@ -72,7 +130,7 @@ fn valid_hf_token(s: &str) -> bool {
 fn validate_hf_repository(repository: &str) -> Result<()> {
     if !repository
         .split_once('/')
-        .is_some_and(|(owner, repo)| valid_hf_token(owner) && valid_hf_token(repo))
+        .is_some_and(|(owner, repo)| valid_source_component(owner) && valid_source_component(repo))
     {
         bail!("discovery.repository must be a Hugging Face owner/repository");
     }
@@ -97,10 +155,12 @@ impl WhisperDiscovery {
             bail!("discovery.model_prefix must include the publisher and model prefix");
         }
         validate_hf_repository(&self.repository)?;
-        if !valid_hf_token(&self.quantization) || self.bytes_per_weight <= 0.0 {
+        if !valid_source_component(&self.quantization) || self.bytes_per_weight <= 0.0 {
             bail!("invalid discovery quantization or bytes_per_weight");
         }
-        if !self.filename.contains("{variant}") || !valid_hf_token(&self.filename("variant")) {
+        if !self.filename.contains("{variant}")
+            || !valid_source_component(&self.filename("variant"))
+        {
             bail!("invalid discovery filename pattern");
         }
         for suffix in &self.transcription_only_suffixes {
@@ -654,22 +714,53 @@ pub fn manifest_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-pub fn find_model_manifest(profile_id: &str) -> Result<Option<PathBuf>> {
+pub fn find_model_manifest(profile_id: &str) -> Result<Option<ModelManifest>> {
     find_model_manifest_in_dirs(profile_id, manifest_dirs())
 }
 
-fn find_model_manifest_in_dirs(profile_id: &str, dirs: Vec<PathBuf>) -> Result<Option<PathBuf>> {
+fn find_model_manifest_in_dirs(
+    profile_id: &str,
+    dirs: Vec<PathBuf>,
+) -> Result<Option<ModelManifest>> {
     validate_profile_id(profile_id)?;
+    Ok(load_pinned_manifests(&dirs)?
+        .into_iter()
+        .find(|m| m.profile_id == profile_id))
+}
+
+pub(crate) fn load_pinned_manifests(dirs: &[PathBuf]) -> Result<Vec<ModelManifest>> {
+    pinned_manifests(dirs, &RuntimeManifestStore::load_from_dirs(dirs.to_vec())?)
+}
+
+fn pinned_manifests(
+    dirs: &[PathBuf],
+    runtimes: &RuntimeManifestStore,
+) -> Result<Vec<ModelManifest>> {
+    let mut manifests = Vec::new();
     for dir in dirs {
-        for (path, manifest) in catalog_manifests_in(&dir)? {
-            if manifest.profile_id == profile_id {
-                return Ok(Some(path));
+        manifests.extend(
+            catalog_manifests_in(dir)?
+                .into_iter()
+                .map(|(_, manifest)| manifest),
+        );
+    }
+    if let Some(Discovery::Vision { release, assets }) = runtimes
+        .runtimes
+        .get("vision-foundation")
+        .and_then(|r| r.discovery.as_ref())
+    {
+        let pinned: HashSet<_> = manifests.iter().map(|m| m.profile_id.clone()).collect();
+        for asset in assets {
+            let manifest = asset.manifest(release)?;
+            if !pinned.contains(&manifest.profile_id) {
+                manifests.push(manifest);
             }
         }
     }
-    Ok(None)
+    Ok(manifests)
 }
 
+#[cfg(test)]
 pub(crate) fn read_model_manifest_path(path: &std::path::Path) -> Result<ModelManifest> {
     read_catalog_manifest(path)?.with_context(|| {
         format!(
@@ -679,7 +770,7 @@ pub(crate) fn read_model_manifest_path(path: &std::path::Path) -> Result<ModelMa
     })
 }
 
-pub(crate) fn catalog_manifests_in(dir: &std::path::Path) -> Result<Vec<(PathBuf, ModelManifest)>> {
+fn catalog_manifests_in(dir: &std::path::Path) -> Result<Vec<(PathBuf, ModelManifest)>> {
     let models = dir.join("models");
     let mut manifests = Vec::new();
     if models.is_dir() {
@@ -742,31 +833,29 @@ pub(crate) fn list_catalog_profiles_in_dirs(
     let mut profiles = Vec::new();
     let mut seen_profile_ids = HashSet::new();
     let mut seen_llmfit_model_ids = HashSet::new();
-    for dir in dirs {
-        for (_, manifest) in catalog_manifests_in(&dir)? {
-            if !seen_profile_ids.insert(manifest.profile_id.clone()) {
-                continue;
-            }
-            let disk_size_gb = manifest_disk_size_gb(&manifest);
-            if !manifest.llmfit_model_id.is_empty() {
-                seen_llmfit_model_ids.insert(manifest.llmfit_model_id.clone());
-            }
-            profiles.push(CatalogProfileInfo {
-                gguf: GgufDownload::from_artifacts(&manifest.artifacts),
-                quantization_override: None,
-                runtime_images: manifest.runtime_images,
-                profile_id: manifest.profile_id,
-                model_id: manifest.model_id,
-                llmfit_model_id: manifest.llmfit_model_id,
-                runtime_id: manifest.runtime_id,
-                runtime_options: manifest.runtime_options,
-                tier: manifest.tier,
-                disk_size_gb,
-                min_ram_gb: manifest.min_ram_gb,
-                use_cases: manifest.use_cases,
-                specializations: manifest.specializations,
-            });
+    for manifest in pinned_manifests(&dirs, runtimes)? {
+        if !seen_profile_ids.insert(manifest.profile_id.clone()) {
+            continue;
         }
+        let disk_size_gb = manifest_disk_size_gb(&manifest);
+        if !manifest.llmfit_model_id.is_empty() {
+            seen_llmfit_model_ids.insert(manifest.llmfit_model_id.clone());
+        }
+        profiles.push(CatalogProfileInfo {
+            gguf: GgufDownload::from_artifacts(&manifest.artifacts),
+            quantization_override: None,
+            runtime_images: manifest.runtime_images,
+            profile_id: manifest.profile_id,
+            model_id: manifest.model_id,
+            llmfit_model_id: manifest.llmfit_model_id,
+            runtime_id: manifest.runtime_id,
+            runtime_options: manifest.runtime_options,
+            tier: manifest.tier,
+            disk_size_gb,
+            min_ram_gb: manifest.min_ram_gb,
+            use_cases: manifest.use_cases,
+            specializations: manifest.specializations,
+        });
     }
     for model in crate::llmfit_metadata::all() {
         let Some(mut profile) = generated_catalog_profile_from_model(model, runtimes) else {
@@ -1572,6 +1661,19 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     match (manifest.runtime_id.as_str(), &manifest.discovery) {
         (_, None) => {}
         (WHISPER_RUNTIME_ID, Some(Discovery::Whisper(rule))) => rule.validate()?,
+        ("vision-foundation", Some(Discovery::Vision { release, assets })) => {
+            let url = reqwest::Url::parse(release).context("invalid discovery.release")?;
+            if url.scheme() != "https" || url.query().is_some() || url.fragment().is_some() {
+                bail!("discovery.release must be an HTTPS URL without a query or fragment");
+            }
+            let mut ids = HashSet::new();
+            for asset in assets {
+                let id = asset.manifest(release)?.profile_id;
+                if !ids.insert(id.clone()) {
+                    bail!("duplicate vision profile: {id}");
+                }
+            }
+        }
         (LLAMA_RUNTIME_ID, Some(Discovery::Llama { task_overrides })) => {
             let mut seen = HashSet::new();
             for group in task_overrides {
@@ -1583,7 +1685,7 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
                         bail!("a GGUF source must refer to exactly one model");
                     }
                     validate_hf_repository(&source.repository)?;
-                    if !valid_hf_token(&source.quantization)
+                    if !valid_source_component(&source.quantization)
                         || !is_artifact_quant(&source.quantization)
                     {
                         bail!("invalid GGUF quantization: {}", source.quantization);
@@ -1940,7 +2042,7 @@ mod tests {
             .expect("find manifest")
             .expect("matching manifest should exist");
 
-        assert_eq!(found, expected);
+        assert_eq!(found.profile_id, "foo");
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1959,21 +2061,31 @@ mod tests {
         std::fs::write(&system, manifest).unwrap();
         std::fs::write(dirs[0].join("models/foo.json"), "{").unwrap();
         assert_eq!(
-            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
-            Some(system)
+            find_model_manifest_in_dirs("foo", dirs.clone())
+                .unwrap()
+                .unwrap()
+                .model_id,
+            "foo"
         );
-        std::fs::write(&user, manifest).unwrap();
+        let mut preferred: serde_json::Value = serde_json::from_str(manifest).unwrap();
+        preferred["model_id"] = "user-model".into();
+        std::fs::write(&user, preferred.to_string()).unwrap();
         assert_eq!(
-            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
-            Some(user)
+            find_model_manifest_in_dirs("foo", dirs.clone())
+                .unwrap()
+                .unwrap()
+                .model_id,
+            "user-model"
         );
         let canonical = dirs[0].join("models/foo.json");
-        let mut preferred: serde_json::Value = serde_json::from_str(manifest).unwrap();
         preferred["model_id"] = "preferred-model".into();
         std::fs::write(&canonical, preferred.to_string()).unwrap();
         assert_eq!(
-            find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
-            Some(canonical)
+            find_model_manifest_in_dirs("foo", dirs.clone())
+                .unwrap()
+                .unwrap()
+                .model_id,
+            "preferred-model"
         );
         let catalog =
             list_catalog_profiles_in_dirs(dirs, &HashMap::new(), &RuntimeManifestStore::default())
@@ -3152,14 +3264,64 @@ mod tests {
     }
 
     #[test]
-    fn profile_library_includes_explicit_profiles_without_llmfit_metadata() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
-        let manifest = read_model_manifest_path(&dir.join("yolo26n-depth.json"))
-            .expect("read explicit profile manifest");
+    fn vision_release_rejects_conflicting_ids_and_invalid_assets() {
+        let data: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../manifests/runtimes/vision-foundation.json"
+        ))
+        .unwrap();
+        for (field, value) in [
+            ("profile_id", "yolo26n".into()),
+            ("name", "../checkpoint.pt".into()),
+            ("use_case", "language.analyze".into()),
+            ("sha256", "invalid".into()),
+            ("size_bytes", 0.into()),
+        ] {
+            let mut bad = data.clone();
+            bad["discovery"]["assets"][1][field] = value;
+            assert!(
+                parse_runtime_manifest_json(&bad.to_string()).is_err(),
+                "{field}"
+            );
+        }
+    }
 
-        assert_eq!(manifest.profile_id, "yolo26n-depth");
-        assert_eq!(manifest.runtime_id, "vision-foundation");
-        assert!(manifest.llmfit_model_id.is_empty());
+    #[test]
+    fn vision_release_preserves_profile_ids_and_accepts_individual_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        std::fs::create_dir(&models).unwrap();
+        let dirs = vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+            dir.path().to_owned(),
+        ];
+        for (id, name, task) in [
+            ("yolo26n", "yolo26n.pt", "vision.detect"),
+            ("sam2.1-tiny-ultralytics", "sam2.1_t.pt", "vision.segment"),
+            ("yolo26n-depth", "yolo26n-depth.pt", "vision.depth"),
+        ] {
+            let manifest = find_model_manifest_in_dirs(id, dirs.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(manifest.runtime_id, "vision-foundation");
+            assert_eq!(manifest.use_cases, [task]);
+            assert_eq!(manifest.artifacts[0].filename, "model.pt");
+            assert!(manifest.artifacts[0].url.ends_with(&format!("/{name}")));
+            assert!(manifest_disk_size_gb(&manifest) > 0.0);
+        }
+        let pin = serde_json::json!({
+            "runtime_id":"vision-foundation", "use_cases":["vision.detect"],
+            "artifact":{"url":"https://example.invalid/model.pt","sha256":"a".repeat(64),"size_bytes":1073741824}
+        });
+        std::fs::write(models.join("yolo26n.json"), pin.to_string()).unwrap();
+        let manifest = find_model_manifest_in_dirs("yolo26n", dirs.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.artifacts[0].sha256, "a".repeat(64));
+        let catalog =
+            list_catalog_profiles_in_dirs(dirs, &HashMap::new(), &shipped_runtimes()).unwrap();
+        let mut matches = catalog.iter().filter(|p| p.profile_id == "yolo26n");
+        assert_eq!(matches.next().unwrap().disk_size_gb, 1.0);
+        assert!(matches.next().is_none());
     }
 
     #[test]
@@ -3192,13 +3354,7 @@ mod tests {
     fn profile_library_does_not_duplicate_same_runtime_artifacts() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
         let mut profiles_by_signature: HashMap<String, Vec<String>> = HashMap::new();
-        for entry in std::fs::read_dir(&dir).expect("read profile library model manifests") {
-            let path = entry.expect("read profile library model entry").path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let manifest = read_model_manifest_path(&path)
-                .expect("profile library model manifest should be valid");
+        for manifest in load_pinned_manifests(&[dir.parent().unwrap().to_owned()]).unwrap() {
             let mut artifacts = manifest
                 .artifacts
                 .iter()

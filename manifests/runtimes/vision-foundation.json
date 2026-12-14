@@ -1,5 +1,54 @@
 {
   "runtime_id": "vision-foundation",
+  "discovery": {
+    "release": "https://github.com/ultralytics/assets/releases/download/v8.4.0",
+    "assets": [
+      {
+        "name": "yolo26n.pt",
+        "model_id": "Ultralytics/YOLO26",
+        "use_case": "vision.detect",
+        "min_ram_gb": 2.0,
+        "specializations": [
+          "object-detection",
+          "yolo26",
+          "ultralytics",
+          "license:agpl-3.0"
+        ],
+        "sha256": "9b09cc8bf347f0fc8a5f7657480587f25db09b34bf33b0652110fb03a8ad4fef",
+        "size_bytes": 5544453
+      },
+      {
+        "name": "sam2.1_t.pt",
+        "profile_id": "sam2.1-tiny-ultralytics",
+        "model_id": "Ultralytics/SAM2.1-tiny",
+        "use_case": "vision.segment",
+        "min_ram_gb": 4.0,
+        "specializations": [
+          "promptable-segmentation",
+          "sam2.1",
+          "ultralytics",
+          "license:apache-2.0",
+          "license:agpl-3.0"
+        ],
+        "sha256": "3c1e81ca9b037dd39d70a014ddb9a813d6c4c4e12555420db7eaff31689bd4e3",
+        "size_bytes": 78105722
+      },
+      {
+        "name": "yolo26n-depth.pt",
+        "model_id": "Ultralytics/YOLO26n-depth",
+        "use_case": "vision.depth",
+        "min_ram_gb": 3.0,
+        "specializations": [
+          "metric-depth",
+          "yolo26",
+          "ultralytics",
+          "license:agpl-3.0"
+        ],
+        "sha256": "befed1b8561d8b2eaa66274b070cdfc9c44853bda6d6d62a04759f9383af74e9",
+        "size_bytes": 12998295
+      }
+    ]
+  },
   "images": {
     "cpu": "ghcr.io/razzeee/aileron-runtime-vision-foundation:cpu@sha256:0bab30e9e8fadcfba213fb43bdacc2bd12f1221422e185b494b5940381785efa"
   }
