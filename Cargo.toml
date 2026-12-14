@@ -49,4 +49,3 @@ ocirender = "0.3.0"
 hegeltest = "0.54.2"
 base64 = "0.23"
 image = { version = "0.25", default-features = false, features = ["png"] }
-isolang = "2.4"

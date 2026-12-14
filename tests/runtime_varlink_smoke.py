@@ -39,19 +39,16 @@ def main(binary):
                 {"type":"generate_structured", "prompt":"extract", "response_format":{
                     "type":"json_schema", "schema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}},
                 {"type":"transcribe", "audio":base64.b64encode(bytes(64)).decode("ascii")},
-                {"type":"synthesize","text":"Hello from CI."},
+                {"type":"transcribe", "task":"translate", "audio":base64.b64encode(bytes(64)).decode("ascii")},
             ]:
                 request["id"] = request["type"]
                 wire.call(client, request)
                 events = []
                 while True:
-                    with wire.read_frame(client) as (frame, files):
+                    with wire.read_frame(client) as (frame, _):
                         assert "error" not in frame, frame
                         event = frame["parameters"]
                         assert event["id"] == request["id"]
-                        if event.get("audio"):
-                            pcm = files.read(event["audio"])
-                            assert pcm and len(pcm) % 2 == 0
                         events.append(event)
                         assert bool(frame.get("continues")) != bool(event.get("done"))
                         if event.get("done"):
@@ -60,9 +57,9 @@ def main(binary):
                     assert "".join(e["token"] for e in events) == "hello world"
                 elif request["type"] == "generate_structured":
                     assert "name" in json.loads(events[-1]["result"])
-                elif request["type"] == "synthesize":
-                    assert len([e for e in events if e.get("audio")]) >= 2
-                    assert (events[0]["sample_rate"], events[0]["channels"], events[0]["sample_format"]) == (24000, 1, "s16le")
+                elif request["type"] == "transcribe":
+                    verb = "translation" if request.get("task") == "translate" else "transcription"
+                    assert "".join(e["token"] for e in events) == f"Stub {verb}: audio received."
             client.close()
             assert proc.wait(timeout=5) == 0
         finally:

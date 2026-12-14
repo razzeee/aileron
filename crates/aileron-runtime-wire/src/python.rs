@@ -90,19 +90,8 @@ fn next_request(py: Python<'_>, fd: i32) -> PyResult<Option<Bound<'_, PyAny>>> {
 #[pyfunction]
 fn reply(fd: i32, event: &Bound<'_, PyDict>) -> PyResult<()> {
     let socket = socket(fd)?;
-    let data = event.get_item("audio")?;
-    if let Some(pcm) = data.as_ref().and_then(|v| v.cast::<PyBytes>().ok()) {
-        let control = event.copy()?;
-        control.del_item("audio")?;
-        let value = depythonize(control.as_any())?;
-        let bytes = pcm.as_bytes();
-        event
-            .py()
-            .detach(|| wire::reply_with_audio(&socket, value, Some(bytes)))?;
-    } else {
-        let value = depythonize(event.as_any())?;
-        event.py().detach(|| wire::reply(&socket, value))?;
-    }
+    let value = depythonize(event.as_any())?;
+    event.py().detach(|| wire::reply(&socket, value))?;
     Ok(())
 }
 

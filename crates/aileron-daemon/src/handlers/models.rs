@@ -486,12 +486,7 @@ impl VarlinkInterface for ModelsHandler {
                         .use_cases
                         .iter()
                         .all(|task| task.starts_with("speech."));
-                let runtime = catalog_runtime_metadata(
-                    &profile.runtime_id,
-                    metadata,
-                    &llmfit_system,
-                    cpu_speech,
-                );
+                let runtime = catalog_runtime_metadata(metadata, &llmfit_system, cpu_speech);
                 let download = profile.gguf.as_ref().filter(|_| {
                     crate::container::runtime_supports_llama_runtime_options(&profile.runtime_id)
                 });
@@ -545,11 +540,6 @@ impl VarlinkInterface for ModelsHandler {
                     .filter(|gb| *gb > 0.0)
                     .unwrap_or(min_ram_gb);
                 let has_fit_metadata = metadata.is_some() || min_ram_gb > 0.0;
-                let speech_memory_fit = cpu_speech
-                    || profile
-                        .use_cases
-                        .iter()
-                        .any(|task| task == "speech.synthesize");
                 let memory_gb = llmfit_system.available_ram_gb;
                 let has_enough_memory = memory_gb >= min_ram_gb;
                 let has_recommended_memory = memory_gb >= recommended_ram_gb;
@@ -563,7 +553,7 @@ impl VarlinkInterface for ModelsHandler {
                     "unknown"
                 } else {
                     catalog_fit_level_for_profile(
-                        speech_memory_fit,
+                        cpu_speech,
                         fit_analysis.as_ref(),
                         has_enough_memory,
                         has_recommended_memory,
@@ -614,7 +604,7 @@ impl VarlinkInterface for ModelsHandler {
                     "GPU memory is unknown for the selected runtime.".to_string()
                 } else if missing_runtime {
                     "No compatible runtime image is available for this profile.".to_string()
-                } else if speech_memory_fit {
+                } else if cpu_speech {
                     manifest_recommendation_reason()
                 } else {
                     fit_analysis
@@ -656,15 +646,13 @@ impl VarlinkInterface for ModelsHandler {
                     } else {
                         runtime.run_mode
                     },
-                    inference_runtime: (!speech_memory_fit)
+                    inference_runtime: (!cpu_speech)
                         .then(|| fit_analysis.as_ref().map(llmfit_inference_runtime_id))
                         .flatten(),
                     memory_required_gb: fit_analysis
                         .as_ref()
                         .map(|fit| finite_or_zero(fit.memory_required_gb)),
-                    memory_available_gb: if speech_memory_fit
-                        || metadata.is_none() && has_fit_metadata
-                    {
+                    memory_available_gb: if cpu_speech || metadata.is_none() && has_fit_metadata {
                         Some(memory_gb)
                     } else {
                         fit_analysis
@@ -674,7 +662,7 @@ impl VarlinkInterface for ModelsHandler {
                     utilization_pct: fit_analysis
                         .as_ref()
                         .map(|fit| finite_or_zero(fit.utilization_pct)),
-                    estimated_tps: (!speech_memory_fit)
+                    estimated_tps: (!cpu_speech)
                         .then(|| {
                             fit_analysis
                                 .as_ref()
@@ -693,10 +681,10 @@ impl VarlinkInterface for ModelsHandler {
                     } else {
                         fit_analysis
                             .as_ref()
-                            .filter(|_| !speech_memory_fit)
+                            .filter(|_| !cpu_speech)
                             .map(|fit| i64::from(fit.usable_context))
                     },
-                    fit_notes: (!speech_memory_fit)
+                    fit_notes: (!cpu_speech)
                         .then(|| fit_analysis.as_ref().map(|fit| fit.notes.clone()))
                         .flatten(),
                     score_components: fit_analysis.as_ref().map(llmfit_score_components),
@@ -1040,23 +1028,11 @@ struct CatalogRuntimeMetadata {
 }
 
 fn catalog_runtime_metadata(
-    runtime_id: &str,
     model: Option<&llmfit_core::LlmModel>,
     system: &llmfit_core::SystemSpecs,
     cpu_speech: bool,
 ) -> CatalogRuntimeMetadata {
-    // llmfit describes the F16 Transformers checkpoint. The Phonon worker
-    // runs the English Q8 GGUF on the CPU.
-    if runtime_id == manifests::PHONON_RUNTIME_ID {
-        return CatalogRuntimeMetadata {
-            quantization: Some("Q8_0".into()),
-            languages: Some(vec!["en".into()]),
-            min_vram_gb: Some(0.0),
-            run_mode: Some("cpu_only".into()),
-            fit: None,
-        };
-    }
-    if cpu_speech || runtime_id == crate::llmfit_metadata::VITS_RUNTIME_ID {
+    if cpu_speech {
         return CatalogRuntimeMetadata {
             quantization: model.map(|m| m.quantization.clone()),
             languages: model.map(|m| m.languages.clone()),
@@ -1089,11 +1065,11 @@ fn llmfit_inference_runtime_id(fit: &llmfit_core::ModelFit) -> String {
 fn llmfit_capability_ids(model: &llmfit_core::LlmModel) -> Vec<String> {
     llmfit_core::Capability::infer(model)
         .into_iter()
-        .map(|capability| match capability {
-            llmfit_core::Capability::Vision => "vision".to_string(),
-            llmfit_core::Capability::ToolUse => "tool_use".to_string(),
-            llmfit_core::Capability::Audio => "audio".to_string(),
-            llmfit_core::Capability::Tts => "tts".to_string(),
+        .filter_map(|capability| match capability {
+            llmfit_core::Capability::Vision => Some("vision".to_string()),
+            llmfit_core::Capability::ToolUse => Some("tool_use".to_string()),
+            llmfit_core::Capability::Audio => Some("audio".to_string()),
+            llmfit_core::Capability::Tts => None,
         })
         .collect()
 }
@@ -2170,8 +2146,6 @@ struct HfModelInfo {
 struct HfSibling {
     rfilename: String,
     #[serde(default)]
-    size: Option<u64>,
-    #[serde(default)]
     lfs: Option<HfLfs>,
 }
 
@@ -2211,10 +2185,6 @@ fn discovery_repos<'a>(
 ) -> Vec<&'a str> {
     if let Some((rule, _)) = runtimes.whisper_model(model) {
         vec![&rule.repository]
-    } else if runtimes.phonon_model(model).is_some()
-        || crate::llmfit_metadata::is_supported_vits_tts(model)
-    {
-        vec![&model.name]
     } else if let Some(source) = runtimes.gguf_source(model) {
         vec![&source.repository]
     } else {
@@ -2280,8 +2250,7 @@ async fn resolve_model_update(
         &info,
         &runtimes,
         profile.installed_quant(None).as_deref(),
-    )
-    .await?;
+    )?;
     let manifest = manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes)?;
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
@@ -2321,7 +2290,7 @@ async fn resolve_llmfit_hf_artifacts(
     let mut last_error = None;
     for repo in discovery_repos(model, runtimes) {
         let result = match fetch_hf_model_info(repo).await {
-            Ok(info) => discovery_artifacts(model, repo, &info, runtimes, None).await,
+            Ok(info) => discovery_artifacts(model, repo, &info, runtimes, None),
             Err(error) => Err(error),
         };
         match result {
@@ -2332,7 +2301,7 @@ async fn resolve_llmfit_hf_artifacts(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{} has no source repositories", model.name)))
 }
 
-async fn discovery_artifacts(
+fn discovery_artifacts(
     model: &llmfit_core::LlmModel,
     repo: &str,
     info: &HfModelInfo,
@@ -2343,24 +2312,6 @@ async fn discovery_artifacts(
         !info.sha.trim().is_empty(),
         "Hugging Face model metadata is missing a repository revision"
     );
-    if let Some(rule) = runtimes.phonon_model(model) {
-        let mut artifacts = Vec::new();
-        for (filename, role) in [
-            ("model.q8.gguf", "model"),
-            ("default-voice.safetensors", "default_voice"),
-            ("config.json", "config"),
-            ("tokenizer.json", "tokenizer"),
-        ] {
-            let file = info
-                .siblings
-                .iter()
-                .find(|file| file.rfilename == filename)
-                .with_context(|| format!("Phonon snapshot is missing {filename}"))?;
-            artifacts.push(hf_snapshot_artifact(repo, &info.sha, file, role.into()).await?);
-        }
-        artifacts.extend_from_slice(&rule.voices);
-        return Ok(artifacts);
-    }
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
         let filename = rule.filename(variant);
         let lfs = info
@@ -2377,199 +2328,13 @@ async fn discovery_artifacts(
             size_bytes: lfs.size,
         }]);
     }
-    if crate::llmfit_metadata::is_supported_vits_tts(model) {
-        vits_artifacts_from_model_info(repo, info).await
-    } else {
-        let quant = installed_quant.unwrap_or_else(|| runtimes.model_quantization(model));
-        let artifacts = hf_artifacts_from_model_info(repo, quant, info)?;
-        anyhow::ensure!(
-            !runtimes.requires_projector(model) || artifacts.iter().any(|a| a.role == "mmproj"),
-            "vision tasks require a GGUF projector with an LFS checksum"
-        );
-        Ok(artifacts)
-    }
-}
-
-const MAX_HF_METADATA_FILE_BYTES: usize = 8 * 1024 * 1024;
-const VITS_REQUIRED_METADATA: &[(&str, &str)] =
-    &[("config.json", "config"), ("vocab.json", "vocab")];
-const VITS_OPTIONAL_METADATA: &[(&str, &str)] = &[
-    ("tokenizer_config.json", "tokenizer_config"),
-    ("special_tokens_map.json", "special_tokens_map"),
-    ("preprocessor_config.json", "preprocessor_config"),
-    ("generation_config.json", "generation_config"),
-];
-
-async fn vits_artifacts_from_model_info(
-    repo: &str,
-    info: &HfModelInfo,
-) -> anyhow::Result<Vec<ManifestArtifact>> {
-    let recognized_names = VITS_REQUIRED_METADATA
-        .iter()
-        .chain(VITS_OPTIONAL_METADATA)
-        .map(|(filename, _)| *filename)
-        .chain(["model.safetensors", "model.safetensors.index.json"])
-        .collect::<HashSet<_>>();
-    let mut siblings = HashMap::new();
-    for sibling in &info.siblings {
-        if sibling.rfilename.contains('/') {
-            if sibling
-                .rfilename
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| recognized_names.contains(name))
-            {
-                anyhow::bail!(
-                    "VITS snapshot files must be root-level: {}",
-                    sibling.rfilename
-                );
-            }
-            continue;
-        }
-        if sibling.rfilename == "." || sibling.rfilename == ".." || sibling.rfilename.contains('\\')
-        {
-            anyhow::bail!("unsafe Hugging Face filename: {}", sibling.rfilename);
-        }
-        if siblings
-            .insert(sibling.rfilename.as_str(), sibling)
-            .is_some()
-        {
-            anyhow::bail!("duplicate Hugging Face filename: {}", sibling.rfilename);
-        }
-    }
-
-    let mut selected = Vec::new();
-    for (filename, role) in VITS_REQUIRED_METADATA {
-        let sibling = siblings
-            .get(filename)
-            .copied()
-            .ok_or_else(|| anyhow::anyhow!("VITS snapshot is missing {filename}"))?;
-        selected.push((sibling, (*role).to_string()));
-    }
-    for (filename, role) in VITS_OPTIONAL_METADATA {
-        if let Some(sibling) = siblings.get(filename).copied() {
-            selected.push((sibling, (*role).to_string()));
-        }
-    }
-
-    if let Some(model) = siblings.get("model.safetensors").copied() {
-        selected.push((model, "model".to_string()));
-    } else {
-        let index = siblings
-            .get("model.safetensors.index.json")
-            .copied()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "VITS snapshot requires model.safetensors or model.safetensors.index.json"
-                )
-            })?;
-        let index_bytes = fetch_bounded_hf_file(repo, &info.sha, index).await?;
-        selected.push((index, "model_index".to_string()));
-        let shard_names = safetensors_shard_names(&index_bytes)?;
-        for (index, shard_name) in shard_names.into_iter().enumerate() {
-            if shard_name.contains('/')
-                || shard_name.contains('\\')
-                || !shard_name.ends_with(".safetensors")
-            {
-                anyhow::bail!("unsafe Safetensors shard filename: {shard_name}");
-            }
-            let shard = siblings
-                .get(shard_name.as_str())
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("VITS snapshot is missing shard {shard_name}"))?;
-            selected.push((shard, format!("model_shard_{:05}", index + 1)));
-        }
-    }
-
-    let mut artifacts = Vec::with_capacity(selected.len());
-    for (sibling, role) in selected {
-        artifacts.push(hf_snapshot_artifact(repo, &info.sha, sibling, role).await?);
-    }
+    let quant = installed_quant.unwrap_or_else(|| runtimes.model_quantization(model));
+    let artifacts = hf_artifacts_from_model_info(repo, quant, info)?;
+    anyhow::ensure!(
+        !runtimes.requires_projector(model) || artifacts.iter().any(|a| a.role == "mmproj"),
+        "vision tasks require a GGUF projector with an LFS checksum"
+    );
     Ok(artifacts)
-}
-
-#[derive(Deserialize)]
-struct SafetensorsIndex {
-    #[serde(default)]
-    weight_map: HashMap<String, String>,
-}
-
-fn safetensors_shard_names(index_bytes: &[u8]) -> anyhow::Result<Vec<String>> {
-    let index: SafetensorsIndex =
-        serde_json::from_slice(index_bytes).context("parse model.safetensors.index.json")?;
-    if index.weight_map.is_empty() {
-        anyhow::bail!("model.safetensors.index.json has an empty weight_map");
-    }
-    let mut shard_names = index.weight_map.into_values().collect::<Vec<_>>();
-    shard_names.sort();
-    shard_names.dedup();
-    Ok(shard_names)
-}
-
-async fn hf_snapshot_artifact(
-    repo: &str,
-    revision: &str,
-    sibling: &HfSibling,
-    role: String,
-) -> anyhow::Result<ManifestArtifact> {
-    use sha2::{Digest, Sha256};
-
-    let (sha256, size_bytes) = if let Some(lfs) = &sibling.lfs {
-        if lfs.sha256.len() != 64 || !lfs.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
-            anyhow::bail!("{} has an invalid LFS SHA-256", sibling.rfilename);
-        }
-        (lfs.sha256.clone(), lfs.size)
-    } else {
-        let bytes = fetch_bounded_hf_file(repo, revision, sibling).await?;
-        (hex_digest(&Sha256::digest(&bytes)), bytes.len() as u64)
-    };
-    Ok(ManifestArtifact {
-        role,
-        url: hf_resolve_url_at_revision(repo, revision, &sibling.rfilename),
-        filename: sibling.rfilename.clone(),
-        sha256,
-        size_bytes,
-    })
-}
-
-async fn fetch_bounded_hf_file(
-    repo: &str,
-    revision: &str,
-    sibling: &HfSibling,
-) -> anyhow::Result<Vec<u8>> {
-    if sibling
-        .size
-        .is_some_and(|size| size > MAX_HF_METADATA_FILE_BYTES as u64)
-        || sibling
-            .lfs
-            .as_ref()
-            .is_some_and(|lfs| lfs.size > MAX_HF_METADATA_FILE_BYTES as u64)
-    {
-        anyhow::bail!(
-            "{} exceeds the {} byte metadata limit",
-            sibling.rfilename,
-            MAX_HF_METADATA_FILE_BYTES
-        );
-    }
-    let mut response = reqwest::get(hf_resolve_url_at_revision(
-        repo,
-        revision,
-        &sibling.rfilename,
-    ))
-    .await?
-    .error_for_status()?;
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
-        if bytes.len().saturating_add(chunk.len()) > MAX_HF_METADATA_FILE_BYTES {
-            anyhow::bail!(
-                "{} exceeds the {} byte metadata limit",
-                sibling.rfilename,
-                MAX_HF_METADATA_FILE_BYTES
-            );
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
 }
 
 async fn fetch_hf_model_info(repo: &str) -> anyhow::Result<HfModelInfo> {
@@ -6360,80 +6125,7 @@ mod tests {
     }
 
     #[test]
-    fn phonon_catalog_describes_the_installed_cpu_checkpoint() {
-        let model = crate::llmfit_metadata::find("gradium/phonon-31m-en").unwrap();
-        let runtime = catalog_runtime_metadata(
-            manifests::PHONON_RUNTIME_ID,
-            Some(model),
-            &cpu_only_system_specs(),
-            true,
-        );
-        assert_eq!(runtime.quantization.as_deref(), Some("Q8_0"));
-        assert_eq!(runtime.languages.unwrap(), ["en"]);
-        assert_eq!(runtime.min_vram_gb, Some(0.0));
-        assert_eq!(runtime.run_mode.as_deref(), Some("cpu_only"));
-        assert!(runtime.fit.is_none());
-    }
-
-    #[tokio::test]
-    async fn phonon_discovery_requires_a_complete_q8_snapshot_and_keeps_voice_pins() {
-        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
-        ])
-        .unwrap();
-        let id = "phonon-31m-en-q8";
-        let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
-        let repo = "gradium/phonon-31m-en";
-        assert_eq!(discovery_repos(model, &runtimes), [repo]);
-        let mut info = HfModelInfo {
-            sha: "revision".into(),
-            siblings: [
-                "model.safetensors",
-                "model.q8.gguf",
-                "config.json",
-                "tokenizer.json",
-                "default-voice.safetensors",
-            ]
-            .map(|name| hf_sibling(name, &"a".repeat(64), 100))
-            .into(),
-        };
-        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
-            .await
-            .unwrap();
-        let manifest =
-            manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
-        assert_eq!(manifest.runtime_id, manifests::PHONON_RUNTIME_ID);
-        assert_eq!(manifest.use_cases, ["speech.synthesize"]);
-        assert_eq!(manifest.artifacts.len(), 6);
-        assert_eq!(manifest.artifacts[0].filename, "model.q8.gguf");
-        assert!(
-            manifest.artifacts[..4]
-                .iter()
-                .all(|a| a.url.contains("/resolve/revision/"))
-        );
-        assert!(
-            manifest.artifacts[4..]
-                .iter()
-                .all(|a| a.url.contains("/phonon-voices/resolve/"))
-        );
-        let mut profile = manifest.into_profile("/model".into());
-        profile.discovery_repo = Some(repo.into());
-        assert_eq!(
-            discovery_source(&profile, &HashSet::new(), &runtimes),
-            Some(repo)
-        );
-        info.siblings.pop();
-        assert!(
-            discovery_artifacts(model, repo, &info, &runtimes, None)
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("default-voice.safetensors")
-        );
-    }
-
-    #[tokio::test]
-    async fn gemma_fit_uses_the_download_quant_and_includes_the_projector() {
+    fn gemma_fit_uses_the_download_quant_and_includes_the_projector() {
         let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
         ])
@@ -6449,16 +6141,10 @@ mod tests {
                 hf_sibling("model-UD-Q4_K_XL.gguf", &"b".repeat(64), 4_215_693_760),
             ],
         };
-        assert!(
-            discovery_artifacts(model, repo, &info, &runtimes, None)
-                .await
-                .is_err()
-        );
+        assert!(discovery_artifacts(model, repo, &info, &runtimes, None).is_err());
         info.siblings
             .push(hf_sibling("mmproj-F16.gguf", &"c".repeat(64), 990_372_672));
-        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
-            .await
-            .unwrap();
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None).unwrap();
         assert!(
             artifacts
                 .iter()
@@ -6566,30 +6252,6 @@ mod tests {
     }
 
     #[test]
-    fn tts_catalog_fit_uses_aileron_memory_instead_of_unsupported_runtime_result() {
-        let model = crate::llmfit_metadata::all()
-            .iter()
-            .find(|model| crate::llmfit_metadata::is_supported_vits_tts(model))
-            .expect("supported VITS metadata exists");
-        let fit = llmfit_core::ModelFit::analyze(model, &cpu_only_system_specs());
-        let runtime = catalog_runtime_metadata(
-            crate::llmfit_metadata::VITS_RUNTIME_ID,
-            Some(model),
-            &cpu_only_system_specs(),
-            true,
-        );
-        assert_eq!(runtime.min_vram_gb, Some(0.0));
-        assert_eq!(runtime.run_mode.as_deref(), Some("cpu_only"));
-        assert!(runtime.fit.is_none());
-
-        assert_eq!(catalog_fit_level_from_llmfit(&fit), "too_large");
-        assert_eq!(
-            catalog_fit_level_for_profile(true, Some(&fit), true, true, true, true),
-            "recommended"
-        );
-    }
-
-    #[test]
     fn task_score_recovers_general_quality_when_chat_quality_reaches_100() {
         let mut model = crate::llmfit_metadata::find("meta-llama/Llama-3.3-70B-Instruct")
             .unwrap()
@@ -6684,10 +6346,10 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_requires_an_explicit_profile_use_case() {
+    fn retired_synthesis_profiles_cannot_be_assigned() {
         let profile = profile_with_runtime_and_use_cases("stub", &["speech.synthesize"]);
 
-        assert!(profile_supports_use_case(&profile, "speech.synthesize"));
+        assert!(!profile_supports_use_case(&profile, "speech.synthesize"));
         assert!(!profile_supports_use_case(&profile, "speech.transcribe"));
     }
 
@@ -8107,8 +7769,8 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn gguf_override_keeps_previous_discovery_installs_updatable() {
+    #[test]
+    fn gguf_override_keeps_previous_discovery_installs_updatable() {
         let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
         ])
@@ -8143,7 +7805,6 @@ mod tests {
                 &runtimes,
                 profile.installed_quant(None).as_deref(),
             )
-            .await
             .unwrap();
             assert!(artifacts[0].url.ends_with("/model-Q4_K_M.gguf"));
             let installed = HashMap::from([(id.to_owned(), profile)]);
@@ -8196,8 +7857,8 @@ mod tests {
         assert!(!same_model_files(&profile, &manifest.artifacts));
     }
 
-    #[tokio::test]
-    async fn whisper_discovery_selects_the_exact_snapshot_for_install_and_update() {
+    #[test]
+    fn whisper_discovery_selects_the_exact_snapshot_for_install_and_update() {
         let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
         ])
@@ -8214,9 +7875,7 @@ mod tests {
                 hf_sibling("ggml-medium-q5_0.bin", &"b".repeat(64), 32),
             ],
         };
-        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
-            .await
-            .unwrap();
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None).unwrap();
         let manifest =
             manifests::generated_llmfit_model_manifest("whisper-medium-q5-0", artifacts, &runtimes)
                 .unwrap();
@@ -8236,24 +7895,12 @@ mod tests {
             Some(repo)
         );
         info.sha.clear();
-        assert!(
-            discovery_artifacts(model, repo, &info, &runtimes, None)
-                .await
-                .is_err()
-        );
+        assert!(discovery_artifacts(model, repo, &info, &runtimes, None).is_err());
         info.sha = "revision".into();
         info.siblings[1].lfs = None;
-        assert!(
-            discovery_artifacts(model, repo, &info, &runtimes, None)
-                .await
-                .is_err()
-        );
+        assert!(discovery_artifacts(model, repo, &info, &runtimes, None).is_err());
         info.siblings.pop();
-        assert!(
-            discovery_artifacts(model, repo, &info, &runtimes, None)
-                .await
-                .is_err()
-        );
+        assert!(discovery_artifacts(model, repo, &info, &runtimes, None).is_err());
     }
 
     #[test]
@@ -8316,7 +7963,6 @@ mod tests {
             sha: String::new(),
             siblings: vec![HfSibling {
                 rfilename: "model-Q4_K_M.gguf".to_string(),
-                size: None,
                 lfs: None,
             }],
         };
@@ -8379,7 +8025,6 @@ mod tests {
         let placeholder = HfSibling {
             rfilename: "examples/mmproj.gguf".into(),
             lfs: None,
-            size: Some(0),
         };
         assert!(select_hf_mmproj_file(&[placeholder]).unwrap().is_none());
         let mut files = vec![hf_sibling(
@@ -8502,79 +8147,9 @@ mod tests {
         assert_eq!(artifacts[0].size_bytes, 26776320);
     }
 
-    #[tokio::test]
-    async fn vits_snapshot_resolves_root_level_single_file_layout() {
-        let info = HfModelInfo {
-            sha: "0123456789abcdef".to_string(),
-            siblings: vec![
-                hf_sibling("config.json", &"a".repeat(64), 10),
-                hf_sibling("vocab.json", &"b".repeat(64), 20),
-                hf_sibling("model.safetensors", &"c".repeat(64), 30),
-                hf_sibling("tokenizer_config.json", &"d".repeat(64), 40),
-                hf_sibling("pytorch_model.bin", &"e".repeat(64), 50),
-            ],
-        };
-
-        let artifacts = vits_artifacts_from_model_info("owner/vits", &info)
-            .await
-            .expect("valid VITS snapshot");
-
-        assert_eq!(
-            artifacts
-                .iter()
-                .map(|artifact| artifact.filename.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "config.json",
-                "vocab.json",
-                "tokenizer_config.json",
-                "model.safetensors"
-            ]
-        );
-        assert!(
-            artifacts
-                .iter()
-                .all(|artifact| artifact.url.contains("/resolve/0123456789abcdef/"))
-        );
-    }
-
-    #[test]
-    fn safetensors_index_returns_sorted_unique_shards() {
-        let shards = safetensors_shard_names(
-            br#"{"weight_map":{"b":"model-00002-of-00002.safetensors","a":"model-00001-of-00002.safetensors","c":"model-00002-of-00002.safetensors"}}"#,
-        )
-        .expect("valid index");
-
-        assert_eq!(
-            shards,
-            vec![
-                "model-00001-of-00002.safetensors",
-                "model-00002-of-00002.safetensors"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn vits_snapshot_rejects_nested_recognized_files() {
-        let info = HfModelInfo {
-            sha: "0123456789abcdef".to_string(),
-            siblings: vec![
-                hf_sibling("nested/config.json", &"a".repeat(64), 10),
-                hf_sibling("vocab.json", &"b".repeat(64), 20),
-                hf_sibling("model.safetensors", &"c".repeat(64), 30),
-            ],
-        };
-
-        let error = vits_artifacts_from_model_info("owner/vits", &info)
-            .await
-            .expect_err("nested recognized file must fail");
-        assert!(error.to_string().contains("root-level"));
-    }
-
     fn hf_sibling(filename: &str, oid: &str, size: u64) -> HfSibling {
         HfSibling {
             rfilename: filename.to_string(),
-            size: Some(size),
             lfs: Some(HfLfs {
                 sha256: oid.to_string(),
                 size,

@@ -84,14 +84,6 @@ jobs:
           cargo clippy --locked -p aileron-runtime --features llama-server --all-targets -- -D warnings
           python3 -m unittest discover -s runtimes/llm-vision-whisper/tests
 
-      - name: VITS runtime unit tests
-        run: |
-          python3 -m pip install --user numpy==2.3.1 pycountry==26.2.16
-          PYTHONPATH=target/python:runtimes/tts-vits python3 -m unittest discover -s runtimes/tts-vits/tests
-
-      - name: Phonon runtime unit tests
-        run: cargo test --locked -p aileron-runtime --features phonon --bin aileron-runtime-tts-phonon
-
       - name: Vision foundation runtime unit tests
         run: |
           python3 -m pip install --user numpy==2.3.1 pillow==11.3.0
@@ -295,7 +287,6 @@ jobs:
               .dockerignore ':(glob)**/.gitattributes' Cargo.toml Cargo.lock ':(glob)crates/**/Cargo.toml' \
               crates/aileron-runtime crates/aileron-runtime-wire \
               ':(exclude)crates/aileron-runtime/src/bin/stub.rs' \
-              ':(exclude)crates/aileron-runtime/src/bin/tts_phonon.rs' \
               ':(exclude)crates/aileron-runtime-wire/src/python.rs' \
               runtimes/llm-vision-whisper \
               ':(exclude)runtimes/llm-vision-whisper/README.md' \

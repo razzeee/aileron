@@ -16,7 +16,6 @@ pub(crate) const WHISPER_RUNTIME_ID: &str = "whisper-cpp";
 pub(crate) const COMBINED_RUNTIME_ID: &str = "llm-vision-whisper";
 pub(crate) const WHISPER_USE_CASES: [&str; 2] = ["speech.transcribe", "speech.translate"];
 pub(crate) const LLAMA_VISION_USE_CASES: [&str; 2] = ["vision.describe", "vision.ocr"];
-pub const PHONON_RUNTIME_ID: &str = "tts-phonon";
 
 pub(crate) fn decision_mode_matches_use_case(runtime_id: &str, use_case: &str) -> bool {
     (runtime_id == SYSTEMONE_RUNTIME_ID) == (use_case == "language.classify")
@@ -38,15 +37,7 @@ struct RuntimeManifest {
 #[serde(untagged)]
 enum Discovery {
     Whisper(WhisperDiscovery),
-    Phonon(PhononDiscovery),
     Llama { task_overrides: Vec<TaskOverride> },
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub(crate) struct PhononDiscovery {
-    license: String,
-    bytes_per_weight: f64,
-    pub voices: Vec<ManifestArtifact>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -379,25 +370,6 @@ fn parse_quant_label(suffix: &str) -> Option<String> {
 }
 
 impl RuntimeManifestStore {
-    pub(crate) fn phonon_model(&self, model: &LlmModel) -> Option<&PhononDiscovery> {
-        if model.architecture.as_deref() != Some("gradium_phonon_tts") {
-            return None;
-        }
-        let Discovery::Phonon(rule) = self.runtimes.get(PHONON_RUNTIME_ID)?.discovery.as_ref()?
-        else {
-            return None;
-        };
-        (model.license.as_ref() == Some(&rule.license)
-            && crate::llmfit_metadata::pipeline_tag(model) == Some("text-to-speech")
-            && model
-                .languages
-                .iter()
-                .filter(|s| s.as_str() != "on-device")
-                .map(String::as_str)
-                .eq(["en"]))
-        .then_some(rule)
-    }
-
     fn llama_override(&self, model: &LlmModel) -> Option<&TaskOverride> {
         let Discovery::Llama { task_overrides } =
             self.runtimes.get(LLAMA_RUNTIME_ID)?.discovery.as_ref()?
@@ -1052,9 +1024,6 @@ fn generated_catalog_profile_from_model(
     let quantization = runtimes.model_quantization(model);
     let estimated_gb = if let Some((rule, _)) = whisper {
         model.params_b() * rule.bytes_per_weight
-    } else if let Some(rule) = runtimes.phonon_model(model) {
-        model.params_b() * rule.bytes_per_weight
-            + artifact_size_bytes(&rule.voices).ok()? as f64 / 1e9
     } else {
         model.estimate_disk_gb(quantization)
     };
@@ -1085,10 +1054,6 @@ fn generated_profile_runtime_id(
 ) -> Option<&'static str> {
     if runtimes.whisper_model(model).is_some() {
         Some(WHISPER_RUNTIME_ID)
-    } else if runtimes.phonon_model(model).is_some() {
-        Some(PHONON_RUNTIME_ID)
-    } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
-        Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
     } else if Capability::infer(model).contains(&Capability::Tts)
         || llmfit_language_use_case(model).is_none()
     {
@@ -1111,14 +1076,6 @@ fn generated_runtime_options(
         && let Some(architecture) = &model.architecture
     {
         options.insert("VISION_HANDLER".into(), architecture.clone());
-    }
-    if crate::llmfit_metadata::is_supported_vits_tts(model)
-        && let Some(languages) = crate::llmfit_metadata::supported_languages_option(model)
-    {
-        options.insert(
-            crate::llmfit_metadata::SUPPORTED_LANGUAGES_OPTION.to_string(),
-            languages,
-        );
     }
     options
 }
@@ -1159,9 +1116,6 @@ fn generated_llmfit_profile_id(
     if let Some((rule, _)) = runtimes.whisper_model(model) {
         return short_model_id(&model.name, &rule.quantization);
     }
-    if runtimes.phonon_model(model).is_some() {
-        return short_model_id(&model.name, "q8");
-    }
     let quantization = runtimes.model_quantization(model);
     if model.name.trim().is_empty() || quantization.trim().is_empty() {
         return None;
@@ -1196,11 +1150,6 @@ fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore)
         } else {
             WHISPER_USE_CASES.map(String::from).into()
         };
-    }
-    if runtimes.phonon_model(model).is_some()
-        || crate::llmfit_metadata::is_supported_vits_tts(model)
-    {
-        return vec!["speech.synthesize".to_string()];
     }
     if let Some(group) = runtimes.llama_override(model) {
         return group.use_cases.clone();
@@ -1416,9 +1365,6 @@ fn derive_runtime_id(
     if !runtime_id.trim().is_empty() {
         return Ok(runtime_id.to_string());
     }
-    if metadata.is_some_and(crate::llmfit_metadata::is_supported_vits_tts) {
-        return Ok(crate::llmfit_metadata::VITS_RUNTIME_ID.to_string());
-    }
     if use_cases
         .iter()
         .all(|use_case| WHISPER_USE_CASES.contains(&use_case.as_str()))
@@ -1464,9 +1410,6 @@ fn derive_use_cases(
         return Ok(vec!["speech.transcribe".to_string()]);
     }
     if let Some(model) = metadata {
-        if crate::llmfit_metadata::is_supported_vits_tts(model) {
-            return Ok(vec!["speech.synthesize".to_string()]);
-        }
         let use_case = if matches!(runtime_id, LLAMA_RUNTIME_ID | COMBINED_RUNTIME_ID) {
             llmfit_language_use_case(model)
                 .with_context(|| format!("use_cases are required for {}", model.name))?
@@ -1614,31 +1557,6 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     match (manifest.runtime_id.as_str(), &manifest.discovery) {
         (_, None) => {}
         (WHISPER_RUNTIME_ID, Some(Discovery::Whisper(rule))) => rule.validate()?,
-        (PHONON_RUNTIME_ID, Some(Discovery::Phonon(rule))) => {
-            validate_non_empty("discovery.license", &rule.license)?;
-            if rule.bytes_per_weight <= 0.0 {
-                bail!("Phonon bytes_per_weight must be positive");
-            }
-            artifact_size_bytes(&rule.voices)?;
-            let mut ids = HashSet::new();
-            let mut roles = HashSet::new();
-            for voice in &rule.voices {
-                validate_artifact(voice)?;
-                let id = voice
-                    .filename
-                    .strip_prefix("voice-")
-                    .and_then(|s| s.strip_suffix(".safetensors"))
-                    .context("expected voice-<id>.safetensors")?;
-                if id.is_empty()
-                    || id == "default"
-                    || !ids.insert(id)
-                    || !voice.role.starts_with("voice_")
-                    || !roles.insert(&voice.role)
-                {
-                    bail!("invalid or duplicate Phonon voice: {}", voice.filename);
-                }
-            }
-        }
         (LLAMA_RUNTIME_ID, Some(Discovery::Llama { task_overrides })) => {
             let mut seen = HashSet::new();
             for group in task_overrides {
@@ -2381,22 +2299,6 @@ mod tests {
     }
 
     #[test]
-    fn validates_speech_synthesis_model_manifest() {
-        let data = r#"
-        {
-            "profile_id": "stub-tts",
-            "model_id": "stub-tts",
-            "runtime_id": "stub",
-            "use_cases": ["speech.synthesize"],
-            "artifacts": []
-        }
-        "#;
-
-        let manifest = parse_model_manifest_json(data).expect("synthesis manifest should parse");
-        assert_eq!(manifest.use_cases, ["speech.synthesize"]);
-    }
-
-    #[test]
     fn derives_compact_llm_manifest_fields_from_llmfit_id() {
         let data = r#"
         {
@@ -3126,64 +3028,11 @@ mod tests {
     }
 
     #[test]
-    fn phonon_discovery_matches_only_english_models_with_the_configured_license() {
-        let runtimes = shipped_runtimes();
-        let model = crate::llmfit_metadata::find("gradium/phonon-31m-en").unwrap();
-        let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
-        assert_eq!(profile.profile_id, "phonon-31m-en-q8");
-        assert_eq!(profile.runtime_id, PHONON_RUNTIME_ID);
-        assert!(
-            generated_catalog_profile_from_model(model, &RuntimeManifestStore::default()).is_none()
-        );
-        let mut other = model.clone();
-        other.languages.push("de".into());
-        assert!(generated_catalog_profile_from_model(&other, &runtimes).is_none());
-        other.languages.clone_from(&model.languages);
-        other.license = Some("cc-by-nc-4.0".into());
-        assert!(generated_catalog_profile_from_model(&other, &runtimes).is_none());
-    }
-
-    #[test]
-    fn generated_vits_profiles_only_synthesize_with_the_vits_runtime() {
-        let model = crate::llmfit_metadata::all()
+    fn tts_models_are_not_generated() {
+        for model in crate::llmfit_metadata::all()
             .iter()
-            .find(|model| crate::llmfit_metadata::is_supported_vits_tts(model))
-            .expect("supported VITS metadata exists");
-        let profile = generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
-            .expect("supported VITS profile should be generated");
-
-        assert_eq!(profile.runtime_id, crate::llmfit_metadata::VITS_RUNTIME_ID);
-        assert_eq!(profile.use_cases, vec!["speech.synthesize"]);
-        assert_eq!(profile.llmfit_model_id, model.name);
-        if !model.languages.is_empty() {
-            assert!(
-                profile
-                    .runtime_options
-                    .contains_key(crate::llmfit_metadata::SUPPORTED_LANGUAGES_OPTION)
-            );
-        }
-    }
-
-    #[test]
-    fn compact_vits_manifest_derives_runtime_and_synthesis_use_case() {
-        let model = crate::llmfit_metadata::all()
-            .iter()
-            .find(|model| crate::llmfit_metadata::is_supported_vits_tts(model))
-            .expect("supported VITS metadata exists");
-        let data = serde_json::json!({ "llmfit_model_id": model.name }).to_string();
-
-        let manifest = parse_model_manifest_json(&data).expect("compact VITS manifest");
-
-        assert_eq!(manifest.runtime_id, crate::llmfit_metadata::VITS_RUNTIME_ID);
-        assert_eq!(manifest.use_cases, vec!["speech.synthesize"]);
-    }
-
-    #[test]
-    fn unsupported_tts_architectures_are_not_generated() {
-        for model in crate::llmfit_metadata::all().iter().filter(|model| {
-            Capability::infer(model).contains(&Capability::Tts)
-                && !crate::llmfit_metadata::is_supported_vits_tts(model)
-        }) {
+            .filter(|model| Capability::infer(model).contains(&Capability::Tts))
+        {
             assert!(
                 generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
                     .is_none(),
@@ -3458,7 +3307,7 @@ mod tests {
             "profile_id": "bad",
             "model_id": "bad",
             "runtime_id": "stub",
-            "use_cases": ["speech.synthesize"],
+            "use_cases": ["speech.transcribe"],
             "artifacts": [
                 {
                     "role": "config",

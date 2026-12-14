@@ -42,7 +42,7 @@ Use cases are stable task tokens. Apps should request the narrowest token that m
 | Interface | Use cases |
 |---|---|
 | [Language1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.Language1.xml) | `language.summarize`, `language.translate`, `language.rephrase`, `language.classify`, `language.extract`, `language.analyze`, `language.embed` |
-| [SpokenLanguage1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.SpokenLanguage1.xml) | `speech.transcribe`, `speech.translate`, `speech.synthesize` |
+| [SpokenLanguage1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.SpokenLanguage1.xml) | `speech.transcribe`, `speech.translate` |
 | [Vision1](../xdg-desktop-portal/data/org.freedesktop.portal.experimental.Vision1.xml) | `vision.describe`, `vision.ocr`, `vision.detect`, `vision.segment`, `vision.depth` |
 
 ## Run a request
@@ -240,11 +240,7 @@ Your app controls when to send microphone audio. For an interim transcript, keep
 
 For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
 
-Use `speech.synthesize` with `StreamSynthesize` for speech output. Submit one stable, non-empty phrase per request and serialize requests on a speech session to preserve phrase order. For generated text, buffer token fragments until punctuation, a safe word boundary after a short timeout, a size limit, or the language stream's terminal event; never split a UTF-8 code point. `voice_id` and `language_hint` are optional strings, and the empty voice selects the profile default.
-
-`AudioReceived` carries the request handle, session handle, PCM bytes, sample rate, channel count, `s16le` format, and terminal flag. Subscribe before invoking `StreamSynthesize`, correlate both handles, and wait for both the terminal audio signal and the Request response. The final signal may have no audio bytes. Play and record the same immutable PCM chunks rather than synthesizing twice. A WAV recorder can write a placeholder 44-byte header, append PCM in order, and patch RIFF/data lengths after the last phrase drains.
-
-Keep playback and phrase queues bounded. Closing the active request cancels that phrase; closing the speech session cancels active work. On language cancellation, stop accepting tokens, close active speech requests, clear queued phrases, stop playback, and delete incomplete recordings unless the user explicitly requested partial output.
+For speech output, use libspiel with the desktop's speech provider. The [demo](development.md) uses it for read-aloud and WAV export.
 
 Pass PNG or JPEG bytes in a readable, sealable memfd. Each vision method
 accepts an `instructions` string for the image. Pass an empty string if you
@@ -291,6 +287,6 @@ When the portal or backend cancels a request, the request's `Response` signal ca
 
 ## Test with the stub runtime
 
-Use the stub runtime for end-to-end development when model quality is irrelevant. It returns deterministic fake responses for text generation, structured generation, transcription, multi-chunk `s16le` synthesis, and image description.
+Use the stub runtime for end-to-end development when model quality is irrelevant. It returns deterministic fake responses for text generation, structured generation, transcription, and image description.
 
 Run the [portal integration tests](../tests/portal/README.md) to exercise the frontend, daemon and stub together without a model download.

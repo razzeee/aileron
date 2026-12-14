@@ -26,7 +26,6 @@ const MAX_FRAME: usize = 128 << 20;
 pub const MAX_MEDIA: usize = 64 << 20;
 const MAX_FDS: usize = 253; // Linux SCM_MAX_FD
 const MAX_TOTAL: usize = 512 << 20;
-const MAX_PCM: usize = 256 << 10;
 
 pub fn endpoint() -> Result<&'static UnixStream> {
     static SOCKET: std::sync::LazyLock<std::io::Result<UnixStream>> =
@@ -322,7 +321,6 @@ const METHODS: &[Method] = &[
     method::<idl::Classify_Args>("classify", "aileron.Runtime.Classify", false),
     method::<idl::Embed_Args>("embed", "aileron.Runtime.Embed", false),
     method::<idl::Transcribe_Args>("transcribe", "aileron.Runtime.Transcribe", true),
-    method::<idl::Synthesize_Args>("synthesize", "aileron.Runtime.Synthesize", true),
     method::<idl::Describe_Args>("describe", "aileron.Runtime.Describe", true),
     method::<idl::Ocr_Args>("ocr", "aileron.Runtime.Ocr", true),
     method::<idl::Detect_Args>("detect", "aileron.Runtime.Detect", false),
@@ -528,28 +526,9 @@ pub fn next_input(socket: &UnixStream) -> Result<Option<RuntimeInput>> {
     Ok(None)
 }
 
-pub fn reply(socket: &UnixStream, event: Value) -> Result<()> {
-    if let Some(audio) = event["audio"].as_str().filter(|s| !s.is_empty()) {
-        ensure!(
-            audio.len() <= MAX_PCM.div_ceil(3) * 4,
-            "oversized PCM chunk"
-        );
-        let pcm = STANDARD.decode(audio)?;
-        return reply_with_audio(socket, event, Some(&pcm));
-    }
-    reply_with_audio(socket, event, None)
-}
-
-pub fn reply_with_audio(socket: &UnixStream, mut event: Value, pcm: Option<&[u8]>) -> Result<()> {
+pub fn reply(socket: &UnixStream, mut event: Value) -> Result<()> {
     let mut files = Attachments::default();
-    if let Some(pcm) = pcm {
-        ensure!(pcm.len() <= MAX_PCM, "oversized PCM chunk");
-        event["audio"] = if pcm.is_empty() {
-            "".into()
-        } else {
-            files.add(pcm)?
-        };
-    }
+    ensure!(event.get("audio").is_none(), "unexpected audio output");
     if let Some(masks) = event.get_mut("masks").and_then(Value::as_array_mut) {
         let mut packed = (masks.len() > MAX_FDS).then(Vec::new);
         for mask in masks {
@@ -571,9 +550,6 @@ pub fn reply_with_audio(socket: &UnixStream, mut event: Value, pcm: Option<&[u8]
         event["result_fd"] = files.add(result.as_bytes())?;
         event.as_object_mut().unwrap().remove("result");
     }
-    if event["audio"] == "" {
-        event.as_object_mut().unwrap().remove("audio");
-    }
     let failed = event.get("error").is_some();
     if failed {
         event["done"] = true.into();
@@ -589,25 +565,7 @@ pub fn reply_with_audio(socket: &UnixStream, mut event: Value, pcm: Option<&[u8]
     write_frame(socket, &frame, &files)
 }
 
-pub struct RuntimeEvent {
-    pub event: Value,
-    pub pcm: Option<Vec<u8>>,
-}
-
-impl RuntimeEvent {
-    pub fn into_json(mut self) -> Value {
-        if let Some(pcm) = self.pcm {
-            self.event["audio"] = STANDARD.encode(pcm).into();
-        }
-        self.event
-    }
-}
-
 pub fn next_event(socket: &UnixStream) -> Result<Value> {
-    Ok(read_event(socket)?.into_json())
-}
-
-pub fn read_event(socket: &UnixStream) -> Result<RuntimeEvent> {
     let (mut frame, files) = read_frame(socket)?.context("runtime closed before terminal reply")?;
     if let Some(error) = frame.get("error")
         && error != "aileron.Runtime.Failed"
@@ -627,15 +585,7 @@ pub fn read_event(socket: &UnixStream) -> Result<RuntimeEvent> {
         },
         "inconsistent Varlink error"
     );
-    let pcm = if event["audio"].is_object() {
-        Some(files.read(&event["audio"].take(), MAX_PCM)?)
-    } else {
-        ensure!(
-            event["audio"].is_null(),
-            "PCM must be sent in a sealed attachment"
-        );
-        None
-    };
+    ensure!(event.get("audio").is_none(), "unexpected audio output");
     if let Some(masks) = event.get_mut("masks").and_then(Value::as_array_mut) {
         let mut remaining = MAX_TOTAL;
         for mask in masks {
@@ -659,7 +609,7 @@ pub fn read_event(socket: &UnixStream) -> Result<RuntimeEvent> {
             && (frame.get("error").is_none() || event["done"] == true),
         "inconsistent terminal event"
     );
-    Ok(RuntimeEvent { event, pcm })
+    Ok(event)
 }
 
 #[cfg(test)]
@@ -734,7 +684,7 @@ mod tests {
     }
 
     #[test]
-    fn optional_reasoning_and_audio_accept_null() {
+    fn optional_reasoning_accepts_null() {
         let (client, server) = UnixStream::pair().unwrap();
         for value in [Value::Null, json!(false), json!(true)] {
             call(
@@ -749,13 +699,6 @@ mod tests {
                 value.as_bool().map(|_| &value)
             );
         }
-        write_frame(
-            &server,
-            &json!({"parameters":{"id":"one","audio":null,"done":true}}),
-            &Default::default(),
-        )
-        .unwrap();
-        assert!(read_event(&client).unwrap().pcm.is_none());
     }
 
     #[test]

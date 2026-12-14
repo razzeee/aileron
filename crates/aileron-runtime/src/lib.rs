@@ -49,8 +49,6 @@ pub struct Request {
     #[serde(default)]
     pub language_hint: Option<String>,
     #[serde(default)]
-    pub voice_id: Option<String>,
-    #[serde(default)]
     pub task: Option<String>,
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
@@ -242,24 +240,6 @@ pub fn send_unsupported(req: &Request) -> Result<()> {
     }))
 }
 
-/// Deterministic framed s16le PCM used by the contract stub.
-pub fn stub_synthesis_chunks(text: &str) -> Vec<Vec<u8>> {
-    const FRAMES_PER_CHUNK: usize = 480;
-    let frames = (text.chars().count().max(1) * 240).max(FRAMES_PER_CHUNK + 1);
-    let seed = text.bytes().fold(0_u16, |value, byte| {
-        value.wrapping_mul(31).wrapping_add(byte as u16)
-    });
-    let pcm = (0..frames)
-        .flat_map(|frame| {
-            let sample = seed.wrapping_add((frame as u16).wrapping_mul(257)) as i16;
-            sample.to_le_bytes()
-        })
-        .collect::<Vec<_>>();
-    pcm.chunks(FRAMES_PER_CHUNK * size_of::<i16>())
-        .map(<[u8]>::to_vec)
-        .collect()
-}
-
 pub fn stub_value_for_schema(schema: &Value) -> Value {
     if let Some(first) = schema["enum"].as_array().and_then(|values| values.first()) {
         return first.clone();
@@ -409,9 +389,9 @@ mod tests {
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
         std::io::Write::write_all(&mut &client, b"{oops\0").unwrap();
         for request in [
-            json!({"id":"phrase","type":"synthesize","text":42}),
-            json!({"type":"synthesize","text":42}),
-            json!({"id":"next","type":"synthesize","text":"hello"}),
+            json!({"id":"phrase","type":"embed","prompt":42}),
+            json!({"type":"embed","prompt":42}),
+            json!({"id":"next","type":"embed","prompt":"hello"}),
         ] {
             aileron_runtime_wire::call(&client, request, None).unwrap();
         }
@@ -428,36 +408,6 @@ mod tests {
             assert_eq!(event["error"], code);
             assert_eq!(event["done"], true);
         }
-    }
-
-    #[test]
-    fn synthesis_request_fields_deserialize() {
-        let request: Request = serde_json::from_value(json!({
-            "id": "request-1",
-            "type": "synthesize",
-            "text": "Hello",
-            "voice_id": "",
-            "language_hint": "en",
-            "execution_mode": "interactive"
-        }))
-        .unwrap();
-
-        assert_eq!(request.text.as_deref(), Some("Hello"));
-        assert_eq!(request.voice_id.as_deref(), Some(""));
-    }
-
-    #[test]
-    fn stub_synthesis_is_deterministic_multichunk_framed_pcm() {
-        let first = stub_synthesis_chunks("H");
-        let second = stub_synthesis_chunks("H");
-
-        assert_eq!(first, second);
-        assert!(first.len() > 1);
-        assert!(
-            first
-                .iter()
-                .all(|chunk| !chunk.is_empty() && chunk.len() % 2 == 0)
-        );
     }
 
     #[test]

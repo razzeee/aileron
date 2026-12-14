@@ -56,19 +56,6 @@ type SpeechOptions (
   execution_mode: string
 )
 
-type SynthesisOptions (
-  voice_id: string,
-  language_hint: string,
-  execution_mode: string
-)
-
-type AudioChunk (
-  audio_base64: string,
-  sample_rate: int,
-  channels: int,
-  sample_format: string
-)
-
 type VisionOptions (
   execution_mode: string
 )
@@ -213,10 +200,6 @@ method StreamTranscribe(session_id: string, audio_path: string, options: SpeechO
 
 # Independent 16 kHz mono f32le recordings. clip_index refers to input order.
 method StreamTranscribeClips(session_id: string, media_paths: []string, options: SpeechOptions, request_number: ?int) -> (clip_index: int, token: string, clip_done: bool)
-
-# Stream validated interleaved PCM chunks. Session must have been created with
-# use_case: speech.synthesize. The final reply has continues=false.
-method StreamSynthesize(session_id: string, text: string, options: SynthesisOptions, request_number: ?int) -> (chunk: AudioChunk)
 
 # Stream image description tokens. Session must have been created with vision.describe
 # image_path: readable path for PNG or JPEG bytes
