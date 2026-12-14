@@ -1,6 +1,5 @@
 {
   "llmfit_model_id": "mistralai/Mistral-7B-Instruct-v0.3",
-  "tier": "balanced",
   "use_cases": [
     "language.summarize",
     "language.translate",

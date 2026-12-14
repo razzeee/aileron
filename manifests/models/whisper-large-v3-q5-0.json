@@ -1,5 +1,4 @@
 {
-  "tier": "balanced",
   "llmfit_model_id": "openai/whisper-large-v3",
   "use_cases": [
     "speech.transcribe",

@@ -1,6 +1,5 @@
 {
   "llmfit_model_id": "Qwen/Qwen2.5-14B-Instruct",
-  "tier": "large",
   "use_cases": [
     "language.summarize",
     "language.translate",

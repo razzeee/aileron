@@ -1,6 +1,5 @@
 {
   "runtime_id": "systemone",
-  "tier": "balanced",
   "use_cases": ["language.classify"],
   "artifact": {
     "filename": "model.gguf",

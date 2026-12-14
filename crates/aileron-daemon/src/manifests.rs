@@ -684,7 +684,7 @@ pub(crate) fn generated_llmfit_model_manifest(
             .expect("generated model compatibility was checked")
             .to_string(),
         runtime_options,
-        tier: generated_catalog_tier(model).to_string(),
+        tier: catalog_tier(Some(model), model.min_ram_gb).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
         runtime_images: Vec::new(),
@@ -866,7 +866,7 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
         llmfit_model_id: model.name.clone(),
         runtime_id: runtime_id.to_string(),
         runtime_options: generated_runtime_options(model),
-        tier: generated_catalog_tier(model).to_string(),
+        tier: catalog_tier(Some(model), model.min_ram_gb).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
         use_cases: generated_llmfit_use_cases(model),
@@ -919,10 +919,16 @@ fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
     normalize_manifest_id(&format!("{}-{}", model.name, model.quantization)).ok()
 }
 
-fn generated_catalog_tier(model: &LlmModel) -> &'static str {
-    if model.recommended_ram_gb <= 4.0 {
+fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
+    let ram_gb = metadata
+        .map(|model| model.recommended_ram_gb)
+        .filter(|gb| *gb > 0.0)
+        .unwrap_or(min_ram_gb);
+    if ram_gb <= 0.0 {
+        "balanced"
+    } else if ram_gb <= 4.0 {
         "small"
-    } else if model.recommended_ram_gb <= 16.0 {
+    } else if ram_gb <= 16.0 {
         "balanced"
     } else {
         "large"
@@ -1064,7 +1070,11 @@ fn normalize_model_manifest(
         llmfit_model_id: raw.llmfit_model_id,
         runtime_id,
         runtime_options: raw.runtime_options,
-        tier: raw.tier,
+        tier: if raw.tier.is_empty() {
+            catalog_tier(metadata, raw.min_ram_gb).to_string()
+        } else {
+            raw.tier
+        },
         disk_size_gb: raw.disk_size_gb,
         min_ram_gb: raw.min_ram_gb,
         runtime_images: raw.runtime_images,
@@ -2558,7 +2568,6 @@ mod tests {
     fn validates_profile_library_model_manifests() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
         let mut count = 0;
-        let mut tiers = HashSet::new();
         let mut use_cases = HashSet::new();
         for entry in std::fs::read_dir(&dir).expect("read profile library model manifests") {
             let path = entry.expect("read profile library model entry").path();
@@ -2589,19 +2598,38 @@ mod tests {
                 );
             }
             assert!(manifest_disk_size_gb(&manifest) > 0.0);
-            tiers.insert(manifest.tier.clone());
             use_cases.extend(manifest.use_cases.iter().cloned());
             count += 1;
         }
 
         assert!(count >= 8, "expected at least 8 curated model manifests");
-        assert!(tiers.contains("small"));
-        assert!(tiers.contains("balanced"));
-        assert!(tiers.contains("large"));
         assert!(use_cases.contains("language.extract"));
         assert!(use_cases.contains("speech.transcribe"));
         assert!(use_cases.contains("vision.describe"));
         assert!(use_cases.contains("vision.depth"));
+    }
+
+    #[test]
+    fn manifest_tiers_follow_discovery_unless_overridden() {
+        let model = crate::llmfit_metadata::find("google/codegemma-2b").unwrap();
+        let generated = generated_catalog_profile_from_model(model).unwrap();
+        let mut data = serde_json::json!({"llmfit_model_id": model.name, "min_ram_gb": 32.0});
+        let manifest = parse_model_manifest_json(&data.to_string()).unwrap();
+        assert_eq!(manifest.tier, generated.tier);
+        assert_eq!(manifest.tier, "small");
+        data["tier"] = "large".into();
+        assert_eq!(
+            parse_model_manifest_json(&data.to_string()).unwrap().tier,
+            "large"
+        );
+    }
+
+    #[test]
+    fn tiers_without_llmfit_use_declared_memory() {
+        assert_eq!(catalog_tier(None, 0.0), "balanced");
+        assert_eq!(catalog_tier(None, 4.0), "small");
+        assert_eq!(catalog_tier(None, 16.0), "balanced");
+        assert_eq!(catalog_tier(None, 17.0), "large");
     }
 
     #[test]
