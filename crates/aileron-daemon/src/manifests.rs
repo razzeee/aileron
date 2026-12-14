@@ -31,6 +31,60 @@ pub struct RuntimeManifestStore {
 struct RuntimeManifest {
     runtime_id: String,
     images: HashMap<String, String>,
+    discovery: Option<WhisperDiscovery>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct WhisperDiscovery {
+    model_prefix: String,
+    pub repository: String,
+    filename: String,
+    quantization: String,
+    bytes_per_weight: f64,
+    transcription_only_suffixes: Vec<String>,
+}
+
+impl WhisperDiscovery {
+    pub(crate) fn filename(&self, variant: &str) -> String {
+        self.filename
+            .replace("{variant}", variant)
+            .replace("{quantization}", &self.quantization.to_ascii_lowercase())
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self
+            .model_prefix
+            .split_once('/')
+            .is_some_and(|(owner, prefix)| {
+                valid_store_component(owner) && valid_store_component(prefix)
+            })
+        {
+            bail!("discovery.model_prefix must include the publisher and model prefix");
+        }
+        let valid_token = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+                && valid_store_component(s)
+        };
+        if !self
+            .repository
+            .split_once('/')
+            .is_some_and(|(owner, repo)| valid_token(owner) && valid_token(repo))
+        {
+            bail!("discovery.repository must be a Hugging Face owner/repository");
+        }
+        if !valid_token(&self.quantization) || self.bytes_per_weight <= 0.0 {
+            bail!("invalid discovery quantization or bytes_per_weight");
+        }
+        if !self.filename.contains("{variant}") || !valid_token(&self.filename("variant")) {
+            bail!("invalid discovery filename pattern");
+        }
+        for suffix in &self.transcription_only_suffixes {
+            validate_non_empty("discovery.transcription_only_suffixes[]", suffix)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -160,7 +214,7 @@ pub struct RuntimeManifestInfo {
 pub struct CatalogProfileInfo {
     pub profile_id: String,
     pub gguf: Option<GgufDownload>,
-    pub quantization_override: Option<&'static str>,
+    pub quantization_override: Option<String>,
     pub runtime_images: Vec<RuntimeImage>,
     pub model_id: String,
     pub llmfit_model_id: String,
@@ -293,6 +347,21 @@ fn parse_quant_label(suffix: &str) -> Option<String> {
 }
 
 impl RuntimeManifestStore {
+    pub(crate) fn whisper_model<'a>(
+        &self,
+        model: &'a LlmModel,
+    ) -> Option<(&WhisperDiscovery, &'a str)> {
+        let rule = self.runtimes.get(WHISPER_RUNTIME_ID)?.discovery.as_ref()?;
+        let variant = model.name.strip_prefix(&rule.model_prefix)?;
+        (model.architecture.as_deref() == Some("whisper")
+            && crate::llmfit_metadata::pipeline_tag(model) == Some("automatic-speech-recognition")
+            && !variant.is_empty()
+            && variant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
+        .then_some((rule, variant))
+    }
+
     pub fn load() -> Result<Self> {
         Self::load_from_dirs(manifest_dirs())
     }
@@ -603,12 +672,17 @@ fn read_catalog_manifest(path: &std::path::Path) -> Result<Option<ModelManifest>
 }
 
 pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
-    list_catalog_profiles_in_dirs(manifest_dirs(), &HashMap::new())
+    list_catalog_profiles_in_dirs(
+        manifest_dirs(),
+        &HashMap::new(),
+        &RuntimeManifestStore::load()?,
+    )
 }
 
 pub(crate) fn list_catalog_profiles_in_dirs(
     dirs: Vec<PathBuf>,
     installed: &HashMap<String, crate::profiles::Profile>,
+    runtimes: &RuntimeManifestStore,
 ) -> Result<Vec<CatalogProfileInfo>> {
     let mut profiles = Vec::new();
     let mut seen_profile_ids = HashSet::new();
@@ -639,7 +713,7 @@ pub(crate) fn list_catalog_profiles_in_dirs(
             });
         }
     }
-    for mut profile in generated_llmfit_catalog_profiles() {
+    for mut profile in generated_llmfit_catalog_profiles(runtimes) {
         if seen_profile_ids.contains(&profile.profile_id)
             || seen_llmfit_model_ids.contains(&profile.llmfit_model_id)
         {
@@ -648,7 +722,7 @@ pub(crate) fn list_catalog_profiles_in_dirs(
         if !installed.is_empty()
             && !installed.contains_key(&profile.profile_id)
             && let Some(quant) = profile.gguf.as_ref().and_then(|d| d.quant.as_deref())
-            && let Some(short) = short_gguf_id(&profile.llmfit_model_id, quant)
+            && let Some(short) = short_model_id(&profile.llmfit_model_id, quant)
             && let Some(saved) = installed.get(&short)
             && saved.llmfit_model_id == profile.llmfit_model_id
             && !seen_profile_ids.contains(&short)
@@ -663,26 +737,29 @@ pub(crate) fn list_catalog_profiles_in_dirs(
     Ok(profiles)
 }
 
-pub(crate) fn generated_llmfit_catalog_profiles() -> Vec<CatalogProfileInfo> {
+fn generated_llmfit_catalog_profiles(runtimes: &RuntimeManifestStore) -> Vec<CatalogProfileInfo> {
     crate::llmfit_metadata::all()
         .iter()
-        .filter_map(generated_catalog_profile_from_model)
+        .filter_map(|model| generated_catalog_profile_from_model(model, runtimes))
         .collect()
 }
 
-pub(crate) fn find_generated_llmfit_catalog_model(profile_id: &str) -> Option<&'static LlmModel> {
+pub(crate) fn find_generated_llmfit_catalog_model(
+    profile_id: &str,
+    runtimes: &RuntimeManifestStore,
+) -> Option<&'static LlmModel> {
     let models = crate::llmfit_metadata::all()
         .iter()
-        .filter(|model| generated_profile_runtime_id(model).is_some());
+        .filter(|model| generated_profile_runtime_id(model, runtimes).is_some());
     if let Some(model) = models
         .clone()
-        .find(|model| generated_llmfit_profile_id(model).as_deref() == Some(profile_id))
+        .find(|model| generated_llmfit_profile_id(model, runtimes).as_deref() == Some(profile_id))
     {
         return Some(model);
     }
     let mut aliases = models.filter(|model| {
         model.format == ModelFormat::Gguf
-            && short_gguf_id(&model.name, &model.quantization).as_deref() == Some(profile_id)
+            && short_model_id(&model.name, &model.quantization).as_deref() == Some(profile_id)
     });
     let model = aliases.next()?;
     aliases.next().is_none().then_some(model)
@@ -691,8 +768,9 @@ pub(crate) fn find_generated_llmfit_catalog_model(profile_id: &str) -> Option<&'
 pub(crate) fn generated_llmfit_model_manifest(
     profile_id: &str,
     artifacts: Vec<ManifestArtifact>,
+    runtimes: &RuntimeManifestStore,
 ) -> Result<ModelManifest> {
-    let model = find_generated_llmfit_catalog_model(profile_id)
+    let model = find_generated_llmfit_catalog_model(profile_id, runtimes)
         .ok_or_else(|| anyhow::anyhow!("generated catalog profile not found: {profile_id}"))?;
     if artifacts.is_empty() {
         bail!("generated catalog profile requires at least one artifact");
@@ -708,7 +786,7 @@ pub(crate) fn generated_llmfit_model_manifest(
         profile_id: profile_id.to_string(),
         model_id: profile_id.to_string(),
         llmfit_model_id: model.name.clone(),
-        runtime_id: generated_profile_runtime_id(model)
+        runtime_id: generated_profile_runtime_id(model, runtimes)
             .expect("generated model compatibility was checked")
             .to_string(),
         runtime_options,
@@ -716,7 +794,7 @@ pub(crate) fn generated_llmfit_model_manifest(
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
         runtime_images: Vec::new(),
-        use_cases: generated_llmfit_use_cases(model),
+        use_cases: generated_llmfit_use_cases(model, runtimes),
         specializations: Vec::new(),
         artifacts,
     };
@@ -879,19 +957,21 @@ fn validate_artifacts(manifest: &ModelManifest) -> Result<()> {
     Ok(())
 }
 
-fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfileInfo> {
-    let runtime_id = generated_profile_runtime_id(model)?;
-    let profile_id = generated_llmfit_profile_id(model)?;
-    let whisper = runtime_id == WHISPER_RUNTIME_ID;
-    let estimated_gb = if whisper {
-        const Q5_0_BYTES_PER_WEIGHT: f64 = 22.0 / 32.0;
-        model.params_b() * Q5_0_BYTES_PER_WEIGHT
+fn generated_catalog_profile_from_model(
+    model: &LlmModel,
+    runtimes: &RuntimeManifestStore,
+) -> Option<CatalogProfileInfo> {
+    let runtime_id = generated_profile_runtime_id(model, runtimes)?;
+    let profile_id = generated_llmfit_profile_id(model, runtimes)?;
+    let whisper = runtimes.whisper_model(model);
+    let estimated_gb = if let Some((rule, _)) = whisper {
+        model.params_b() * rule.bytes_per_weight
     } else {
         model.estimate_disk_gb(&model.quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
     Some(CatalogProfileInfo {
-        quantization_override: whisper.then_some("Q5_0"),
+        quantization_override: whisper.map(|(rule, _)| rule.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(model.quantization.clone()),
             ..Default::default()
@@ -905,13 +985,16 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
         tier: catalog_tier(Some(model), model.min_ram_gb).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
-        use_cases: generated_llmfit_use_cases(model),
+        use_cases: generated_llmfit_use_cases(model, runtimes),
         specializations: Vec::new(),
     })
 }
 
-fn generated_profile_runtime_id(model: &LlmModel) -> Option<&'static str> {
-    if crate::llmfit_metadata::whisper_variant(model).is_some() {
+fn generated_profile_runtime_id(
+    model: &LlmModel,
+    runtimes: &RuntimeManifestStore,
+) -> Option<&'static str> {
+    if runtimes.whisper_model(model).is_some() {
         Some(WHISPER_RUNTIME_ID)
     } else if crate::llmfit_metadata::is_supported_vits_tts(model) {
         Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
@@ -939,16 +1022,19 @@ fn generated_runtime_options(model: &LlmModel) -> HashMap<String, String> {
     options
 }
 
-fn short_gguf_id(name: &str, quant: &str) -> Option<String> {
+fn short_model_id(name: &str, quant: &str) -> Option<String> {
     let (_, basename) = name.rsplit_once('/')?;
     normalize_manifest_id(&format!("{basename}-{quant}"))
         .ok()
         .map(|id| id.replace('_', "-"))
 }
 
-fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
-    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
-        return Some(format!("whisper-{variant}-q5-0"));
+fn generated_llmfit_profile_id(
+    model: &LlmModel,
+    runtimes: &RuntimeManifestStore,
+) -> Option<String> {
+    if let Some((rule, _)) = runtimes.whisper_model(model) {
+        return short_model_id(&model.name, &rule.quantization);
     }
     if model.name.trim().is_empty() || model.quantization.trim().is_empty() {
         return None;
@@ -972,9 +1058,13 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
     }
 }
 
-fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
-    if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
-        return if variant.ends_with("turbo") || variant.ends_with(".en") {
+fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore) -> Vec<String> {
+    if let Some((rule, variant)) = runtimes.whisper_model(model) {
+        return if rule
+            .transcription_only_suffixes
+            .iter()
+            .any(|suffix| variant.ends_with(suffix))
+        {
             vec!["speech.transcribe".into()]
         } else {
             WHISPER_USE_CASES.map(String::from).into()
@@ -1389,6 +1479,12 @@ fn parse_runtime_manifest_json(data: &str) -> Result<RuntimeManifest> {
 fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     let manifest: RuntimeManifest = serde_json::from_slice(data)?;
     validate_non_empty("runtime_id", &manifest.runtime_id)?;
+    if let Some(discovery) = &manifest.discovery {
+        if manifest.runtime_id != WHISPER_RUNTIME_ID {
+            bail!("discovery is only supported for {WHISPER_RUNTIME_ID}");
+        }
+        discovery.validate()?;
+    }
     if manifest.images.is_empty() {
         bail!("runtime manifest must define at least one image");
     }
@@ -1514,6 +1610,13 @@ pub(crate) fn validate_model_id(id: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    fn shipped_runtimes() -> RuntimeManifestStore {
+        RuntimeManifestStore::load_from_dirs(vec![
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap()
+    }
+
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
@@ -1539,6 +1642,7 @@ mod tests {
     #[test]
     fn resolves_detected_variant_with_cpu_fallback() {
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([
                 ("cpu".to_string(), "example/llm:cpu".to_string()),
@@ -1562,6 +1666,7 @@ mod tests {
     #[test]
     fn resolves_accelerator_variant_with_vulkan_fallback() {
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([
                 ("cpu".to_string(), "example/asr:cpu".to_string()),
@@ -1585,6 +1690,7 @@ mod tests {
     #[test]
     fn resolves_accelerator_variant_with_cpu_fallback() {
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([("cpu".to_string(), "example/asr:cpu".to_string())]),
         };
@@ -1606,6 +1712,7 @@ mod tests {
     fn runtime_candidates_keep_same_ref_for_distinct_variants() {
         let shared_ref = "example/runtime@sha256:abcdef";
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: "runtime".to_string(),
             images: HashMap::from([
                 ("cpu".to_string(), shared_ref.to_string()),
@@ -1729,7 +1836,9 @@ mod tests {
             find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
             Some(canonical)
         );
-        let catalog = list_catalog_profiles_in_dirs(dirs, &HashMap::new()).unwrap();
+        let catalog =
+            list_catalog_profiles_in_dirs(dirs, &HashMap::new(), &RuntimeManifestStore::default())
+                .unwrap();
         assert_eq!(
             catalog
                 .iter()
@@ -1868,6 +1977,7 @@ mod tests {
             .max_size(4),
         );
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: "runtime".to_string(),
             images: available
                 .iter()
@@ -1905,6 +2015,7 @@ mod tests {
     #[test]
     fn does_not_fallback_from_cpu() {
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: LLAMA_RUNTIME_ID.to_string(),
             images: HashMap::from([("cuda".to_string(), "example/llm:cuda".to_string())]),
         };
@@ -1951,6 +2062,7 @@ mod tests {
         let error = generated_llmfit_model_manifest(
             "qwen_qwen2.5-7b-instruct-q4_k_m",
             vec![artifact, projector],
+            &RuntimeManifestStore::default(),
         )
         .unwrap_err();
         assert!(error.to_string().contains("combined artifact size"));
@@ -2254,6 +2366,7 @@ mod tests {
                     (
                         id.to_string(),
                         RuntimeManifest {
+                            discovery: None,
                             runtime_id: id.to_string(),
                             images: ["cpu", "cuda"]
                                 .map(|tag| (tag.to_string(), format!("local/{id}:{tag}")))
@@ -2352,6 +2465,7 @@ mod tests {
         .unwrap()
         .into_profile(PathBuf::from("/model"));
         let runtime = RuntimeManifest {
+            discovery: None,
             runtime_id: LLAMA_RUNTIME_ID.into(),
             images: HashMap::from([("vulkan".into(), "catalog/runtime:vulkan".into())]),
         };
@@ -2442,7 +2556,7 @@ mod tests {
         let model =
             crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").expect("metadata exists");
 
-        let profile = generated_catalog_profile_from_model(model)
+        let profile = generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
             .expect("model should have generated catalog profile");
 
         assert_eq!(profile.profile_id, "qwen_qwen2.5-7b-instruct-q4_k_m");
@@ -2465,7 +2579,9 @@ mod tests {
             "mixedbread-ai/mxbai-embed-xsmall-v1",
         ] {
             let model = crate::llmfit_metadata::find(name).expect(name);
-            let profile = generated_catalog_profile_from_model(model).expect(name);
+            let profile =
+                generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
+                    .expect(name);
             assert_eq!(profile.runtime_id, LLAMA_RUNTIME_ID, "{name}");
             assert_eq!(profile.use_cases, ["language.embed"], "{name}");
 
@@ -2486,7 +2602,8 @@ mod tests {
         ] {
             let model = crate::llmfit_metadata::find(name).expect(name);
             assert!(
-                generated_catalog_profile_from_model(model).is_none(),
+                generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
+                    .is_none(),
                 "{name}"
             );
 
@@ -2523,6 +2640,7 @@ mod tests {
                     .to_string(),
                 size_bytes: 1024 * 1024 * 1024,
             }],
+            &RuntimeManifestStore::default(),
         )
         .expect("generated manifest should be valid");
 
@@ -2536,15 +2654,17 @@ mod tests {
 
     #[test]
     fn discovered_coding_profiles_preserve_ids_and_use_cases() {
+        let runtimes = RuntimeManifestStore::default();
         for id in [
             "codegemma-2b-q4-k-m",
             "qwen2.5-coder-7b-instruct-q4-k-m",
             "qwen2.5-coder-14b-instruct-q4-k-m",
         ] {
-            let model = find_generated_llmfit_catalog_model(id).expect("installable model");
-            let profile = generated_catalog_profile_from_model(model).unwrap();
+            let model =
+                find_generated_llmfit_catalog_model(id, &runtimes).expect("installable model");
+            let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
             assert_eq!(
-                find_generated_llmfit_catalog_model(&profile.profile_id)
+                find_generated_llmfit_catalog_model(&profile.profile_id, &runtimes)
                     .unwrap()
                     .name,
                 model.name
@@ -2557,9 +2677,12 @@ mod tests {
             )
             .unwrap()
             .into_profile("/model".into());
-            let catalog =
-                list_catalog_profiles_in_dirs(vec![], &HashMap::from([(id.to_string(), saved)]))
-                    .unwrap();
+            let catalog = list_catalog_profiles_in_dirs(
+                vec![],
+                &HashMap::from([(id.to_string(), saved)]),
+                &runtimes,
+            )
+            .unwrap();
             assert!(
                 catalog
                     .iter()
@@ -2576,13 +2699,14 @@ mod tests {
 
     #[test]
     fn discovered_whisper_profiles_keep_their_speech_tasks_and_quantization() {
-        let profiles = list_catalog_profiles_in_dirs(vec![], &HashMap::new()).unwrap();
+        let profiles =
+            list_catalog_profiles_in_dirs(vec![], &HashMap::new(), &shipped_runtimes()).unwrap();
         for variant in ["medium", "large-v3", "large-v3-turbo"] {
             let id = format!("whisper-{variant}-q5-0");
             let profile = profiles.iter().find(|p| p.profile_id == id).expect(&id);
             assert_eq!(profile.llmfit_model_id, format!("openai/whisper-{variant}"));
             assert_eq!(profile.runtime_id, WHISPER_RUNTIME_ID);
-            assert_eq!(profile.quantization_override, Some("Q5_0"));
+            assert_eq!(profile.quantization_override.as_deref(), Some("Q5_0"));
             assert!(profile.disk_size_gb > 0.0);
             if variant == "large-v3-turbo" {
                 assert_eq!(profile.use_cases, ["speech.transcribe"]);
@@ -2593,14 +2717,63 @@ mod tests {
     }
 
     #[test]
+    fn whisper_runtime_controls_discovery_without_model_manifests() {
+        let model = crate::llmfit_metadata::find("openai/whisper-medium").unwrap();
+        assert!(
+            generated_catalog_profile_from_model(model, &RuntimeManifestStore::default()).is_none()
+        );
+        let mut data = serde_json::json!({
+            "runtime_id": "whisper-cpp",
+            "images": {"cpu": "example/whisper:cpu"},
+            "discovery": {
+                "model_prefix": "openai/whisper-",
+                "repository": "example/speech",
+                "filename": "{variant}-{quantization}.bin",
+                "quantization": "Q8_0",
+                "bytes_per_weight": 1.0625,
+                "transcription_only_suffixes": ["medium"]
+            }
+        });
+        let runtime = parse_runtime_manifest_json(&data.to_string()).unwrap();
+        let runtimes = RuntimeManifestStore {
+            runtimes: HashMap::from([(runtime.runtime_id.clone(), runtime)]),
+        };
+        let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        assert_eq!(profile.profile_id, "whisper-medium-q8-0");
+        assert_eq!(profile.use_cases, ["speech.transcribe"]);
+        assert_eq!(profile.quantization_override.as_deref(), Some("Q8_0"));
+        let (rule, variant) = runtimes.whisper_model(model).unwrap();
+        assert_eq!(rule.repository, "example/speech");
+        assert_eq!(rule.filename(variant), "medium-q8_0.bin");
+        assert!(find_generated_llmfit_catalog_model("whisper-medium-q5-0", &runtimes).is_none());
+        for (field, invalid) in [
+            ("filename", serde_json::json!("../{variant}.bin")),
+            ("filename", serde_json::json!("same.bin")),
+            ("repository", serde_json::json!("example/../speech")),
+            ("bytes_per_weight", serde_json::json!(0)),
+        ] {
+            let mut bad = data.clone();
+            bad["discovery"][field] = invalid;
+            assert!(parse_runtime_manifest_json(&bad.to_string()).is_err());
+        }
+        data["discovery"]["model_prefix"] = "other/whisper-".into();
+        let other = parse_runtime_manifest_json(&data.to_string()).unwrap();
+        let other = RuntimeManifestStore {
+            runtimes: HashMap::from([(other.runtime_id.clone(), other)]),
+        };
+        assert!(generated_catalog_profile_from_model(model, &other).is_none());
+    }
+
+    #[test]
     fn whisper_disk_estimate_tracks_llmfit_parameter_corrections() {
         let mut model = crate::llmfit_metadata::find("openai/whisper-medium")
             .unwrap()
             .clone();
         model.parameters_raw = Some(307_000_000);
-        let previous = generated_catalog_profile_from_model(&model).unwrap();
+        let runtimes = shipped_runtimes();
+        let previous = generated_catalog_profile_from_model(&model, &runtimes).unwrap();
         model.parameters_raw = Some(769_000_000);
-        let profile = generated_catalog_profile_from_model(&model).unwrap();
+        let profile = generated_catalog_profile_from_model(&model, &runtimes).unwrap();
         assert!(profile.disk_size_gb > previous.disk_size_gb * 2.0);
         assert!((0.48..0.51).contains(&profile.disk_size_gb));
     }
@@ -2621,8 +2794,12 @@ mod tests {
             }
         });
         std::fs::write(models.join("whisper-medium-q5-0.json"), pin.to_string()).unwrap();
-        let catalog =
-            list_catalog_profiles_in_dirs(vec![dir.path().to_owned()], &HashMap::new()).unwrap();
+        let catalog = list_catalog_profiles_in_dirs(
+            vec![dir.path().to_owned()],
+            &HashMap::new(),
+            &shipped_runtimes(),
+        )
+        .unwrap();
         let mut matches = catalog
             .iter()
             .filter(|p| p.llmfit_model_id == "openai/whisper-medium");
@@ -2635,7 +2812,7 @@ mod tests {
 
     #[test]
     fn generated_llmfit_catalog_profiles_include_models_without_manifests() {
-        let profiles = generated_llmfit_catalog_profiles();
+        let profiles = generated_llmfit_catalog_profiles(&RuntimeManifestStore::default());
 
         assert!(profiles.iter().any(|profile| {
             profile.profile_id == "qwen_qwen2.5-7b-instruct-q4_k_m"
@@ -2649,7 +2826,7 @@ mod tests {
             .iter()
             .find(|model| crate::llmfit_metadata::is_supported_vits_tts(model))
             .expect("supported VITS metadata exists");
-        let profile = generated_catalog_profile_from_model(model)
+        let profile = generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
             .expect("supported VITS profile should be generated");
 
         assert_eq!(profile.runtime_id, crate::llmfit_metadata::VITS_RUNTIME_ID);
@@ -2685,7 +2862,8 @@ mod tests {
                 && !crate::llmfit_metadata::is_supported_vits_tts(model)
         }) {
             assert!(
-                generated_catalog_profile_from_model(model).is_none(),
+                generated_catalog_profile_from_model(model, &RuntimeManifestStore::default())
+                    .is_none(),
                 "unsupported TTS architecture was generated: {} {:?}",
                 model.name,
                 model.architecture
@@ -2737,7 +2915,8 @@ mod tests {
     #[test]
     fn manifest_tiers_follow_discovery_unless_overridden() {
         let model = crate::llmfit_metadata::find("google/codegemma-2b").unwrap();
-        let generated = generated_catalog_profile_from_model(model).unwrap();
+        let generated =
+            generated_catalog_profile_from_model(model, &RuntimeManifestStore::default()).unwrap();
         let mut data = serde_json::json!({"llmfit_model_id": model.name, "min_ram_gb": 32.0});
         let manifest = parse_model_manifest_json(&data.to_string()).unwrap();
         assert_eq!(manifest.tier, generated.tier);
@@ -2782,8 +2961,12 @@ mod tests {
             r#"{"llmfit_model_id":"retired/model"}"#,
         )
         .unwrap();
-        let catalog =
-            list_catalog_profiles_in_dirs(vec![dir.path().to_owned()], &HashMap::new()).unwrap();
+        let catalog = list_catalog_profiles_in_dirs(
+            vec![dir.path().to_owned()],
+            &HashMap::new(),
+            &RuntimeManifestStore::default(),
+        )
+        .unwrap();
         assert!(!catalog.iter().any(|p| p.profile_id == "empty"));
         let profile = catalog.iter().find(|p| p.profile_id == "retained").unwrap();
         assert_eq!(profile.min_ram_gb, 4.0);

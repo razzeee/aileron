@@ -1,5 +1,16 @@
 {
   "runtime_id": "whisper-cpp",
+  "discovery": {
+    "model_prefix": "openai/whisper-",
+    "repository": "ggerganov/whisper.cpp",
+    "filename": "ggml-{variant}-{quantization}.bin",
+    "quantization": "Q5_0",
+    "bytes_per_weight": 0.6875,
+    "transcription_only_suffixes": [
+      "turbo",
+      ".en"
+    ]
+  },
   "images": {
     "cpu": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cpu@sha256:6235269cb6a5aca3fadc0161f8956af1159ea47489abb000bb3a8915ffdca106",
     "cuda": "ghcr.io/razzeee/aileron-runtime-whisper-cpp:cuda@sha256:5e3caf6c4875da83fb824525999769eadb42ca8ff1cf89faa6bc92875b3be185",
