@@ -2,7 +2,6 @@ mod chat_compaction;
 mod conversation;
 mod frontends;
 pub(crate) mod tool_demo;
-mod tts;
 
 use aileron_portal_client::{
     Client, GuidedInput, GuidedOutput, ModelPortal, Options as PortalOptions, Session, TextEvent,
@@ -18,9 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tts::phrase_buffer::{PhraseBuffer, PhraseBufferConfig};
-use tts::{CancellationToken, PcmFanout, PwPlayback, WavSink, run_ordered_synthesis};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zbus::block_on;
 use zbus::{OwnedVariant, Variant};
 
@@ -394,35 +391,6 @@ enum DemoEvent {
     Text(String),
     Error(String),
     Done,
-}
-
-#[derive(Clone)]
-struct SpeechOutput {
-    wav_path: Option<PathBuf>,
-    keep_partial: bool,
-}
-
-struct CancelOnDrop {
-    token: CancellationToken,
-    armed: bool,
-}
-
-impl CancelOnDrop {
-    fn new(token: CancellationToken) -> Self {
-        Self { token, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.token.cancel();
-        }
-    }
 }
 
 enum ChatEvent {
@@ -876,10 +844,8 @@ fn concise_error(message: &str) -> String {
 fn summarize_streaming(
     text: &str,
     tx: std::sync::mpsc::Sender<DemoEvent>,
-    speech_output: Option<SpeechOutput>,
-    cancel: CancellationToken,
+    cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
-    let mut cancel_on_drop = CancelOnDrop::new(cancel.clone());
     tx.send(DemoEvent::Phase(DemoPhase::CreatingSession))?;
     let session = create_session(
         ModelPortal::Language,
@@ -889,95 +855,25 @@ fn summarize_streaming(
     tx.send(DemoEvent::Phase(DemoPhase::WaitingForModel))?;
     let input_json = text_shorthand_json(&DemoMode::Summarize.prompt(text));
 
-    let speech_worker = speech_output.map(|output| {
-        let speech_cancel = cancel.clone();
-        let speech_status = tx.clone();
-        tts::SpeechWorker::start(move |phrase_rx| {
-            let synthesizer = tts::SpielSpeaker::new()?;
-            let mut sinks: Vec<Box<dyn tts::PcmSink>> = vec![Box::new(PwPlayback::new())];
-            if let Some(path) = output.wav_path {
-                sinks.push(Box::new(WavSink::new(path)));
-            }
-            speech_status.send(DemoEvent::Status(
-                "Waiting for the first phrase to read aloud...".into(),
-            ))?;
-            run_ordered_synthesis(
-                phrase_rx,
-                synthesizer,
-                PcmFanout::new(sinks, 8),
-                speech_cancel,
-                output.keep_partial,
-            )
-        })
-    });
-
     let options = generation_options(512, "", "");
     tx.send(DemoEvent::Phase(DemoPhase::RequestingStream))?;
-    let phrase_buffer = std::cell::RefCell::new(
-        speech_worker
-            .as_ref()
-            .map(|_| PhraseBuffer::new(PhraseBufferConfig::default())),
-    );
     block_on(async {
         let response = session.respond(&input_json, &[], options, |event| {
             match event {
                 TextEvent::Loading(message) => tx.send(DemoEvent::Status(message))?,
-                TextEvent::Token { text, done } => {
-                    tx.send(DemoEvent::Token(text.clone()))?;
-                    if let (Some(buffer), Some(worker)) =
-                        (phrase_buffer.borrow_mut().as_mut(), &speech_worker)
-                    {
-                        let now = Instant::now();
-                        let mut phrases = buffer.push(&text, now);
-                        if done {
-                            phrases.extend(buffer.finish(now));
-                        }
-                        for phrase in phrases {
-                            worker.queue(phrase.text);
-                        }
-                    }
-                }
+                TextEvent::Token { text, .. } => tx.send(DemoEvent::Token(text))?,
                 TextEvent::Reasoning(_) => {}
             }
             Ok(())
         });
-        tokio::pin!(response);
-        loop {
-            if cancel.is_cancelled() {
-                anyhow::bail!("language and speech request cancelled");
-            }
-            if speech_worker
-                .as_ref()
-                .is_some_and(tts::SpeechWorker::is_finished)
-            {
-                break;
-            }
-            let wait = phrase_buffer
-                .borrow()
-                .as_ref()
-                .and_then(PhraseBuffer::deadline)
-                .map(|deadline| deadline.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_millis(50))
-                .min(Duration::from_millis(50));
-            tokio::select! {
-                result = &mut response => { result?; break; }
-                _ = tokio::time::sleep(wait) => {
-                    if let (Some(buffer), Some(worker)) = (phrase_buffer.borrow_mut().as_mut(), &speech_worker) {
-                        for phrase in buffer.flush_due(Instant::now()) {
-                            worker.queue(phrase.text);
-                        }
-                    }
-                }
-            }
+        tokio::select! {
+            result = response => { result?; }
+            _ = cancel => anyhow::bail!("Summary cancelled"),
         }
         anyhow::Ok(())
     })?;
 
-    if let Some(worker) = speech_worker {
-        worker.finish()?;
-    }
     block_on(session.close())?;
-    cancel_on_drop.disarm();
     tx.send(DemoEvent::Done)?;
     Ok(())
 }

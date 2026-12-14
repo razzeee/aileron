@@ -1,13 +1,11 @@
-use super::super::tts::CancellationToken;
 use super::super::{
-    DemoEvent, DemoMode, SpeechOutput, classify_text, extract_guided, fetch_article_text,
-    friendly_error, respond_text_task, summarize_streaming,
+    DemoEvent, DemoMode, classify_text, extract_guided, fetch_article_text, friendly_error,
+    respond_text_task, summarize_streaming,
 };
-use gtk4::{Align, Box, Button, Entry, FileDialog, Label, Orientation, Spinner, TextBuffer};
+use gtk4::{Align, Box, Button, Entry, Label, Orientation, Spinner, TextBuffer};
 use libadwaita::prelude::*;
-use libadwaita::{ActionRow, ComboRow, PreferencesGroup, SwitchRow};
+use libadwaita::{ComboRow, PreferencesGroup};
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 pub(crate) fn build_page() -> gtk4::Widget {
@@ -94,30 +92,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         .build();
     options.add(&target_language);
 
-    let speak_response = SwitchRow::builder().title("Read Summary Aloud").build();
-    options.add(&speak_response);
-    let keep_partial = SwitchRow::builder()
-        .title("Keep Recording if Cancelled")
-        .build();
-    let choose_wav_button = Button::builder()
-        .label("Choose…")
-        .valign(Align::Center)
-        .tooltip_text("Choose WAV File")
-        .build();
-    let destination = ActionRow::builder()
-        .title("Recording")
-        .subtitle("Playback only")
-        .use_markup(false)
-        .build();
-    let playback_only = Button::builder()
-        .icon_name("edit-clear-symbolic")
-        .tooltip_text("Use Playback Only")
-        .valign(Align::Center)
-        .visible(false)
-        .build();
-    destination.add_suffix(&choose_wav_button);
-    destination.add_suffix(&playback_only);
-    destination.set_activatable_widget(Some(&choose_wav_button));
     text_box.append(&options);
     let language_error = Label::builder()
         .label("Enter the language to translate the passage into.")
@@ -132,10 +106,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         language_error,
         move |_| language_error.set_visible(false)
     ));
-    let recording_options = PreferencesGroup::new();
-    recording_options.add(&destination);
-    recording_options.add(&keep_partial);
-    text_box.append(&recording_options);
 
     let action_row = Box::new(Orientation::Horizontal, 8);
     let summarize_button = Button::builder()
@@ -151,90 +121,17 @@ pub(crate) fn build_page() -> gtk4::Widget {
     action_row.append(&summarize_button);
     action_row.append(&cancel_button);
     text_box.append(&action_row);
-    for settings in [
-        options.upcast_ref::<gtk4::Widget>(),
-        recording_options.upcast_ref(),
-        import.upcast_ref(),
-    ] {
+    for settings in [options.upcast_ref::<gtk4::Widget>(), import.upcast_ref()] {
         summarize_button
             .bind_property("sensitive", settings, "sensitive")
             .sync_create()
             .build();
     }
 
-    let wav_path = Rc::new(RefCell::new(None::<PathBuf>));
-    let active_cancel = Rc::new(RefCell::new(None::<CancellationToken>));
-
-    speak_response
-        .bind_property("active", &recording_options, "visible")
-        .sync_create()
-        .build();
-    playback_only
-        .bind_property("visible", &keep_partial, "visible")
-        .sync_create()
-        .build();
-    {
-        let wav_path = Rc::clone(&wav_path);
-        let destination = destination.downgrade();
-        let chooser = choose_wav_button.downgrade();
-        playback_only.connect_clicked(move |button| {
-            wav_path.replace(None);
-            if let Some(destination) = destination.upgrade() {
-                destination.set_subtitle("Playback only");
-                destination.set_tooltip_text(None);
-            }
-            button.set_visible(false);
-            if let Some(chooser) = chooser.upgrade() {
-                chooser.grab_focus();
-            }
-        });
-    }
-    {
-        let wav_path = Rc::clone(&wav_path);
-        let destination = destination.downgrade();
-        choose_wav_button.connect_clicked(move |button| {
-            let Some(destination) = destination.upgrade() else {
-                return;
-            };
-            let dialog = FileDialog::builder()
-                .title("Save Spoken Summary")
-                .initial_name("Summary.wav")
-                .build();
-            let wav_path = Rc::clone(&wav_path);
-            let playback_only = playback_only.clone();
-            dialog.save(
-                button.root().and_downcast::<gtk4::Window>().as_ref(),
-                None::<&gio::Cancellable>,
-                move |result| {
-                    let Ok(file) = result else {
-                        return;
-                    };
-                    let Some(path) = file.path() else {
-                        let error = libadwaita::AlertDialog::builder()
-                            .heading("Choose a Local File")
-                            .body("Recordings can only be saved on this computer.")
-                            .build();
-                        error.add_response("ok", "OK");
-                        error.present(Some(&destination));
-                        return;
-                    };
-                    destination.set_subtitle(
-                        &path
-                            .file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy(),
-                    );
-                    destination.set_tooltip_text(Some(&path.display().to_string()));
-                    playback_only.set_visible(true);
-                    *wav_path.borrow_mut() = Some(path);
-                },
-            );
-        });
-    }
+    let active_cancel = Rc::new(RefCell::new(None::<tokio::sync::oneshot::Sender<()>>));
 
     {
         let summarize_button = summarize_button.clone();
-        let speak_response = speak_response.clone();
         let target_language = target_language.clone();
         let language_error = language_error.clone();
         mode_dropdown.connect_selected_notify(move |dropdown| {
@@ -243,9 +140,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
             summarize_button.set_label(mode.ready_label());
             target_language.set_visible(matches!(mode, DemoMode::Translate(_)));
             language_error.set_visible(false);
-            let can_speak = matches!(mode, DemoMode::Summarize);
-            speak_response.set_visible(can_speak);
-            recording_options.set_visible(can_speak && speak_response.is_active());
         });
     }
 
@@ -288,11 +182,10 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
         cancel_button.connect_clicked(move |button| {
-            if let Some(cancel) = active_cancel.borrow().as_ref() {
-                cancel.cancel();
+            if let Some(cancel) = active_cancel.borrow_mut().take() {
+                let _ = cancel.send(());
                 status_title.set_text("Cancelling");
-                status_detail
-                    .set_text("Stopping language generation, speech, playback, and recording…");
+                status_detail.set_text("Stopping summary generation…");
                 button.set_sensitive(false);
             }
         });
@@ -365,9 +258,6 @@ pub(crate) fn build_page() -> gtk4::Widget {
         let status_title = status_title.clone();
         let status_detail = status_detail.clone();
         let mode_dropdown = mode_dropdown.clone();
-        let speak_response = speak_response.clone();
-        let keep_partial = keep_partial.clone();
-        let wav_path = Rc::clone(&wav_path);
         let active_cancel = Rc::clone(&active_cancel);
         let cancel_button_for_click = cancel_button.clone();
         summarize_button.connect_clicked(move |_| {
@@ -394,14 +284,9 @@ pub(crate) fn build_page() -> gtk4::Widget {
             status_spinner.start();
             status_title.set_text(mode.initial_title());
             status_detail.set_text(mode.initial_detail());
-            let cancel = CancellationToken::default();
-            *active_cancel.borrow_mut() = Some(cancel.clone());
+            let (cancel_tx, cancel) = tokio::sync::oneshot::channel();
+            *active_cancel.borrow_mut() = Some(cancel_tx);
             cancel_button_for_click.set_sensitive(matches!(mode, DemoMode::Summarize));
-            let speech_output = (matches!(mode, DemoMode::Summarize) && speak_response.is_active())
-                .then(|| SpeechOutput {
-                    wav_path: wav_path.borrow().clone(),
-                    keep_partial: keep_partial.is_active(),
-                });
 
             let (tx, rx) = std::sync::mpsc::channel::<DemoEvent>();
 
@@ -504,7 +389,7 @@ pub(crate) fn build_page() -> gtk4::Widget {
             let error_tx = tx.clone();
             std::thread::spawn(move || {
                 let result = match request {
-                    DemoMode::Summarize => summarize_streaming(&text, tx, speech_output, cancel),
+                    DemoMode::Summarize => summarize_streaming(&text, tx, cancel),
                     DemoMode::Extract => extract_guided(&text, tx),
                     DemoMode::Classify => classify_text(&text, tx),
                     DemoMode::Translate(_) | DemoMode::Rephrase | DemoMode::Analyze => {

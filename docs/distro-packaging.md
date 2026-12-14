@@ -37,9 +37,6 @@ Rust dependencies are managed by Cargo. Distro packagers should vendor or packag
 
 ## Runtime dependencies
 
-For optional read-aloud support in `aileron-demo`, see the
-[desktop speech dependencies](development.md#read-summaries-aloud).
-
 Declare these as runtime dependencies for `aileron-daemon`:
 
 - `skopeo`
