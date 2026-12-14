@@ -24,7 +24,7 @@ aileron-ipc     = { path = "crates/aileron-ipc" }
 tokio    = { version = "1", features = ["full"] }
 serde    = { version = "1", features = ["derive"] }
 serde_json = "1"
-llmfit-core = "1.1.11"
+llmfit-core = "1.1.24"
 uuid     = { version = "1", features = ["v4"] }
 anyhow   = "1"
 thiserror = "2"

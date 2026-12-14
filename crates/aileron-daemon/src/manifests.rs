@@ -877,7 +877,9 @@ fn generated_catalog_profile_from_model(model: &LlmModel) -> Option<CatalogProfi
 fn generated_profile_runtime_id(model: &LlmModel) -> Option<&'static str> {
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         Some(crate::llmfit_metadata::VITS_RUNTIME_ID)
-    } else if Capability::infer(model).contains(&Capability::Tts) {
+    } else if Capability::infer(model).contains(&Capability::Tts)
+        || llmfit_language_use_case(model).is_none()
+    {
         None
     } else if model.format == ModelFormat::Gguf && !model.gguf_sources.is_empty() {
         Some(LLAMA_RUNTIME_ID)
@@ -920,7 +922,27 @@ fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         return vec!["speech.synthesize".to_string()];
     }
-    dedup_use_cases(language_use_cases(UseCase::from_model(model)))
+    let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
+    dedup_use_cases(language_use_cases(task))
+}
+
+fn llmfit_language_use_case(model: &LlmModel) -> Option<UseCase> {
+    let inferred = UseCase::from_model(model);
+    match crate::llmfit_metadata::pipeline_tag(model) {
+        // These tags can also describe sparse or token-level outputs.
+        Some("feature-extraction" | "sentence-similarity") => {
+            (inferred == UseCase::Embedding).then_some(inferred)
+        }
+        Some(
+            "translation"
+            | "image-to-text"
+            | "automatic-speech-recognition"
+            | "audio-to-audio"
+            | "text-to-speech"
+            | "text-classification",
+        ) => None,
+        _ => Some(inferred),
+    }
 }
 
 fn language_use_cases(use_case: UseCase) -> Vec<&'static str> {
@@ -1155,7 +1177,12 @@ fn derive_use_cases(
         if crate::llmfit_metadata::is_supported_vits_tts(model) {
             return Ok(vec!["speech.synthesize".to_string()]);
         }
-        let use_case = UseCase::from_model(model);
+        let use_case = if matches!(runtime_id, LLAMA_RUNTIME_ID | COMBINED_RUNTIME_ID) {
+            llmfit_language_use_case(model)
+                .with_context(|| format!("use_cases are required for {}", model.name))?
+        } else {
+            UseCase::from_model(model)
+        };
         let mut use_cases = language_use_cases(use_case);
         if use_case == UseCase::Multimodal
             || artifacts.iter().any(|artifact| artifact.role == "mmproj")
@@ -2361,6 +2388,58 @@ mod tests {
         );
         assert!(!profile.use_cases.contains(&"vision.describe".to_string()));
         assert!(profile.disk_size_gb > 0.0);
+    }
+
+    #[test]
+    fn llmfit_embedding_pipelines_only_offer_embeddings() {
+        for name in [
+            "nomic-ai/nomic-embed-text-v1.5",
+            "mixedbread-ai/mxbai-embed-xsmall-v1",
+        ] {
+            let model = crate::llmfit_metadata::find(name).expect(name);
+            let profile = generated_catalog_profile_from_model(model).expect(name);
+            assert_eq!(profile.runtime_id, LLAMA_RUNTIME_ID, "{name}");
+            assert_eq!(profile.use_cases, ["language.embed"], "{name}");
+
+            let data = serde_json::json!({ "llmfit_model_id": name }).to_string();
+            let manifest = parse_model_manifest_json(&data).expect(name);
+            assert_eq!(manifest.use_cases, ["language.embed"], "{name}");
+        }
+    }
+
+    #[test]
+    fn llmfit_specialist_pipelines_are_not_advertised_as_general_text_models() {
+        for name in [
+            "LiquidAI/LFM2-350M-ENJP-MT",
+            "LiquidAI/LFM2-Audio-1.5B",
+            "LiquidAI/LFM2-ColBERT-350M",
+            "rasyosef/splade-tiny",
+            "zai-org/GLM-OCR",
+        ] {
+            let model = crate::llmfit_metadata::find(name).expect(name);
+            assert!(
+                generated_catalog_profile_from_model(model).is_none(),
+                "{name}"
+            );
+
+            let data = serde_json::json!({ "llmfit_model_id": name }).to_string();
+            let error = parse_model_manifest_json(&data).expect_err(name);
+            assert!(
+                error.to_string().contains("use_cases are required"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_manifest_use_cases_take_precedence_over_pipeline_tags() {
+        let data = serde_json::json!({
+            "llmfit_model_id": "LiquidAI/LFM2-350M-ENJP-MT",
+            "use_cases": ["language.translate"],
+        })
+        .to_string();
+        let manifest = parse_model_manifest_json(&data).expect("explicit translation profile");
+        assert_eq!(manifest.use_cases, ["language.translate"]);
     }
 
     #[test]
