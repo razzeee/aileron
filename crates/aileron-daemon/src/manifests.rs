@@ -769,7 +769,10 @@ pub(crate) fn list_catalog_profiles_in_dirs(
             });
         }
     }
-    for mut profile in generated_llmfit_catalog_profiles(runtimes) {
+    for model in crate::llmfit_metadata::all() {
+        let Some(mut profile) = generated_catalog_profile_from_model(model, runtimes) else {
+            continue;
+        };
         if seen_profile_ids.contains(&profile.profile_id)
             || seen_llmfit_model_ids.contains(&profile.llmfit_model_id)
         {
@@ -777,8 +780,8 @@ pub(crate) fn list_catalog_profiles_in_dirs(
         }
         if !installed.is_empty()
             && !installed.contains_key(&profile.profile_id)
-            && let Some(quant) = profile.gguf.as_ref().and_then(|d| d.quant.as_deref())
-            && let Some(saved) = short_gguf_ids(&profile.llmfit_model_id, quant)
+            && let Some(download) = &mut profile.gguf
+            && let Some(saved) = gguf_aliases(model, runtimes)
                 .filter_map(|id| installed.get(&id))
                 .find(|saved| {
                     saved.llmfit_model_id == profile.llmfit_model_id
@@ -787,19 +790,16 @@ pub(crate) fn list_catalog_profiles_in_dirs(
         {
             profile.profile_id.clone_from(&saved.profile_id);
             profile.model_id.clone_from(&saved.model_id);
+            if let Some(quant) = saved.installed_quant(None) {
+                profile.disk_size_gb = model.estimate_disk_gb(&quant) * 1e9 / 1_073_741_824.0;
+                download.quant = Some(quant);
+            }
         }
         profiles.push(profile);
     }
     profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
     profiles.dedup_by(|a, b| a.profile_id == b.profile_id);
     Ok(profiles)
-}
-
-fn generated_llmfit_catalog_profiles(runtimes: &RuntimeManifestStore) -> Vec<CatalogProfileInfo> {
-    crate::llmfit_metadata::all()
-        .iter()
-        .filter_map(|model| generated_catalog_profile_from_model(model, runtimes))
-        .collect()
 }
 
 pub(crate) fn find_generated_llmfit_catalog_model(
@@ -817,8 +817,7 @@ pub(crate) fn find_generated_llmfit_catalog_model(
     }
     let mut aliases = models.filter(|model| {
         model.format == ModelFormat::Gguf
-            && short_gguf_ids(&model.name, runtimes.model_quantization(model))
-                .any(|id| id == profile_id)
+            && gguf_aliases(model, runtimes).any(|id| id == profile_id)
     });
     let model = aliases.next()?;
     aliases.next().is_none().then_some(model)
@@ -1099,12 +1098,17 @@ fn short_model_id(name: &str, quant: &str) -> Option<String> {
         .map(|id| id.replace('_', "-"))
 }
 
-fn short_gguf_ids(name: &str, quant: &str) -> impl Iterator<Item = String> + use<> {
-    let unprefixed = quant
-        .strip_prefix("UD-")
-        .and_then(|quant| short_model_id(name, quant));
-    short_model_id(name, quant)
-        .into_iter()
+fn gguf_aliases<'a>(
+    model: &'a LlmModel,
+    runtimes: &'a RuntimeManifestStore,
+) -> impl Iterator<Item = String> + 'a {
+    let quant = runtimes.model_quantization(model);
+    let previous = (quant != model.quantization).then_some(model.quantization.as_str());
+    let full = previous.and_then(|q| normalize_manifest_id(&format!("{}-{q}", model.name)).ok());
+    let short = std::iter::once(quant)
+        .chain(previous)
+        .flat_map(|q| std::iter::once(q).chain(q.strip_prefix("UD-")))
+        .filter_map(|q| short_model_id(&model.name, q))
         .flat_map(|id| {
             let compact = id.split_once('-').and_then(|(family, rest)| {
                 let (major, _) = rest.split_once('.')?;
@@ -1112,8 +1116,8 @@ fn short_gguf_ids(name: &str, quant: &str) -> impl Iterator<Item = String> + use
                 Some(format!("{family}{rest}"))
             });
             std::iter::once(id).chain(compact)
-        })
-        .chain(unprefixed)
+        });
+    full.into_iter().chain(short)
 }
 
 fn generated_llmfit_profile_id(
@@ -3046,7 +3050,12 @@ mod tests {
 
     #[test]
     fn generated_llmfit_catalog_profiles_include_models_without_manifests() {
-        let profiles = generated_llmfit_catalog_profiles(&RuntimeManifestStore::default());
+        let profiles = list_catalog_profiles_in_dirs(
+            vec![],
+            &HashMap::new(),
+            &RuntimeManifestStore::default(),
+        )
+        .unwrap();
 
         assert!(profiles.iter().any(|profile| {
             profile.profile_id == "qwen_qwen2.5-7b-instruct-q4_k_m"

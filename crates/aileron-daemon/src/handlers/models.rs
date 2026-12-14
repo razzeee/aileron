@@ -2237,9 +2237,10 @@ fn discovery_source<'a>(
         return None;
     }
     let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
-    discovery_repos(model, runtimes)
-        .contains(&repo)
-        .then_some(repo)
+    (discovery_repos(model, runtimes).contains(&repo)
+        || (runtimes.gguf_source(model).is_some()
+            && model.gguf_sources.iter().any(|source| source.repo == repo)))
+    .then_some(repo)
 }
 
 fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
@@ -2271,7 +2272,14 @@ async fn resolve_model_update(
         .filter(|model| model.name == profile.llmfit_model_id)
         .context("The installed model is no longer in the catalog.")?;
     let info = fetch_hf_model_info(repo).await?;
-    let artifacts = discovery_artifacts(model, repo, &info, &runtimes).await?;
+    let artifacts = discovery_artifacts(
+        model,
+        repo,
+        &info,
+        &runtimes,
+        profile.installed_quant(None).as_deref(),
+    )
+    .await?;
     let manifest = manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes)?;
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
@@ -2311,7 +2319,7 @@ async fn resolve_llmfit_hf_artifacts(
     let mut last_error = None;
     for repo in discovery_repos(model, runtimes) {
         let result = match fetch_hf_model_info(repo).await {
-            Ok(info) => discovery_artifacts(model, repo, &info, runtimes).await,
+            Ok(info) => discovery_artifacts(model, repo, &info, runtimes, None).await,
             Err(error) => Err(error),
         };
         match result {
@@ -2327,6 +2335,7 @@ async fn discovery_artifacts(
     repo: &str,
     info: &HfModelInfo,
     runtimes: &manifests::RuntimeManifestStore,
+    installed_quant: Option<&str>,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
         anyhow::ensure!(
@@ -2351,8 +2360,8 @@ async fn discovery_artifacts(
     if crate::llmfit_metadata::is_supported_vits_tts(model) {
         vits_artifacts_from_model_info(repo, info).await
     } else {
-        let artifacts =
-            hf_artifacts_from_model_info(repo, runtimes.model_quantization(model), info)?;
+        let quant = installed_quant.unwrap_or_else(|| runtimes.model_quantization(model));
+        let artifacts = hf_artifacts_from_model_info(repo, quant, info)?;
         anyhow::ensure!(
             !runtimes.requires_projector(model) || artifacts.iter().any(|a| a.role == "mmproj"),
             "vision tasks require a GGUF projector with an LFS checksum"
@@ -6368,13 +6377,13 @@ mod tests {
             ],
         };
         assert!(
-            discovery_artifacts(model, repo, &info, &runtimes)
+            discovery_artifacts(model, repo, &info, &runtimes, None)
                 .await
                 .is_err()
         );
         info.siblings
             .push(hf_sibling("mmproj-F16.gguf", &"c".repeat(64), 990_372_672));
-        let artifacts = discovery_artifacts(model, repo, &info, &runtimes)
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
             .await
             .unwrap();
         assert!(
@@ -8025,6 +8034,60 @@ mod tests {
         .unwrap()
     }
 
+    #[tokio::test]
+    async fn gguf_override_keeps_previous_discovery_installs_updatable() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let repo = "unsloth/gemma-4-E4B-it-GGUF";
+        for id in ["google_gemma-4-e4b-it-q4_k_m", "gemma-4-e4b-it-q4-k-m"] {
+            let mut profile = manifests::generated_llmfit_model_manifest(
+                id,
+                manifests::test_gguf_manifest().artifacts,
+                &manifests::RuntimeManifestStore::default(),
+            )
+            .unwrap()
+            .into_profile("/model".into());
+            profile.discovery_repo = Some(repo.into());
+            assert_eq!(
+                discovery_source(&profile, &HashSet::new(), &runtimes),
+                Some(repo)
+            );
+            let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
+            let info = HfModelInfo {
+                sha: "revision".into(),
+                siblings: vec![
+                    hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 100),
+                    hf_sibling("model-UD-Q4_K_XL.gguf", &"b".repeat(64), 200),
+                    hf_sibling("mmproj-F16.gguf", &"c".repeat(64), 30),
+                ],
+            };
+            let artifacts = discovery_artifacts(
+                model,
+                repo,
+                &info,
+                &runtimes,
+                profile.installed_quant(None).as_deref(),
+            )
+            .await
+            .unwrap();
+            assert!(artifacts[0].url.ends_with("/model-Q4_K_M.gguf"));
+            let installed = HashMap::from([(id.to_owned(), profile)]);
+            let catalog =
+                manifests::list_catalog_profiles_in_dirs(vec![], &installed, &runtimes).unwrap();
+            let entry = catalog
+                .iter()
+                .find(|p| p.llmfit_model_id == model.name)
+                .unwrap();
+            assert_eq!(entry.profile_id, id);
+            assert_eq!(
+                entry.gguf.as_ref().unwrap().quant.as_deref(),
+                Some("Q4_K_M")
+            );
+        }
+    }
+
     #[test]
     fn model_updates_require_a_recorded_discovery_source_without_a_pin() {
         let runtimes = manifests::RuntimeManifestStore::default();
@@ -8078,7 +8141,7 @@ mod tests {
                 hf_sibling("ggml-medium-q5_0.bin", &"b".repeat(64), 32),
             ],
         };
-        let artifacts = discovery_artifacts(model, repo, &info, &runtimes)
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, None)
             .await
             .unwrap();
         let manifest =
@@ -8101,20 +8164,20 @@ mod tests {
         );
         info.sha.clear();
         assert!(
-            discovery_artifacts(model, repo, &info, &runtimes)
+            discovery_artifacts(model, repo, &info, &runtimes, None)
                 .await
                 .is_err()
         );
         info.sha = "revision".into();
         info.siblings[1].lfs = None;
         assert!(
-            discovery_artifacts(model, repo, &info, &runtimes)
+            discovery_artifacts(model, repo, &info, &runtimes, None)
                 .await
                 .is_err()
         );
         info.siblings.pop();
         assert!(
-            discovery_artifacts(model, repo, &info, &runtimes)
+            discovery_artifacts(model, repo, &info, &runtimes, None)
                 .await
                 .is_err()
         );
