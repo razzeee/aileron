@@ -18,6 +18,7 @@ type ProfileInfo (
     assigned_use_cases: []string,
     size_bytes: int,
     installed_at: string,
+    can_check_updates: ?bool,
     source: string
 )
 
@@ -106,6 +107,10 @@ method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 method RemoveRuntimeImage(image_id: string, confirm_fallback: ?bool) -> ()
 
 method UpdateRuntimeImage(image_ref: string) -> ()
+
+method CheckModelUpdate(profile_id: string) -> (revision: ?string, size_bytes: int)
+
+method UpdateModel(profile_id: string, revision: string) -> ()
 
 method PruneUnusedRuntimeImages() -> (
     removed: []string,

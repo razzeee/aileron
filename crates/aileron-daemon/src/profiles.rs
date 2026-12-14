@@ -56,6 +56,8 @@ pub struct ArtifactHash {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gguf_quantization: Option<String>,
     pub profile_id: String,
     pub model_id: String,
@@ -500,6 +502,7 @@ mod tests {
             artifact_path: PathBuf::from("/tmp/model"),
             runtime_images,
             runtime_image_source: RuntimeImageSource::LegacyHints,
+            discovery_repo: None,
             use_cases: vec!["speech.transcribe".to_string()],
             specializations: Vec::new(),
             artifact_hashes: Vec::new(),

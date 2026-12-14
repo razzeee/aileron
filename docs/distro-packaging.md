@@ -145,6 +145,12 @@ Aileron uses llmfit metadata to choose tasks for models it discovers.
 To pin the weights, ship a manifest with the file's SHA-256 checksum.
 Set `use_cases` in that manifest to override the default tasks.
 
+For models installed through discovery, **Installed Profiles** offers
+**Check for Updates**. Aileron checks the original Hugging Face repository
+and offers an update when the model files change. A manifest with the same
+profile ID disables this action. To update a pinned model, ship a revised
+manifest with the new file URLs, checksums and sizes.
+
 Aileron derives the tier from llmfit's recommended RAM or, if unavailable,
 the manifest's `min_ram_gb`. Up to 4 GB is `small`, over 16 GB is `large`,
 and the rest is `balanced`. Models without a memory estimate default to

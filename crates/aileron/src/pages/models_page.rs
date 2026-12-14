@@ -1189,7 +1189,7 @@ fn install_url_profile(
     lists: ModelLists,
     window: Option<gtk4::Window>,
 ) {
-    run_profile_install(None, lists, window, move || {
+    run_profile_install(None, lists, window, "Profile installed", move || {
         use aileron_varlink::aileron_Models::VarlinkClientInterface;
 
         let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
@@ -1212,22 +1212,112 @@ fn install_url_profile(
 }
 
 fn install_catalog_profile(profile_id: String, lists: ModelLists, window: Option<gtk4::Window>) {
-    run_profile_install(Some(profile_id.clone()), lists, window, move || {
-        use aileron_varlink::aileron_Models::VarlinkClientInterface;
+    run_profile_install(
+        Some(profile_id.clone()),
+        lists,
+        window,
+        "Profile installed",
+        move || {
+            use aileron_varlink::aileron_Models::VarlinkClientInterface;
 
-        let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
-        let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-        let mut install_call = client.install_manifest(profile_id);
-        let call = install_call.more().map_err(|e| e.to_string())?;
-        completed_install(call.map(|reply| {
-            reply
-                .map(|r| (r.progress.done, r.auto_assigned, r.conflicts))
-                .map_err(|e| e.to_string())
-        }))
-    });
+            let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+            let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+            let mut install_call = client.install_manifest(profile_id);
+            let call = install_call.more().map_err(|e| e.to_string())?;
+            completed_install(call.map(|reply| {
+                reply
+                    .map(|r| (r.progress.done, r.auto_assigned, r.conflicts))
+                    .map_err(|e| e.to_string())
+            }))
+        },
+    );
 }
 
 type InstallResult = Result<(Vec<String>, Vec<UseCaseConflict>), String>;
+
+fn model_update_row(profile_id: String, lists: ModelLists) -> libadwaita::ButtonRow {
+    let row = libadwaita::ButtonRow::builder()
+        .title("Check for Updates")
+        .build();
+    row.connect_activated(move |button| {
+        use aileron_varlink::aileron_Models::VarlinkClientInterface;
+        let Some(window) = button
+            .root()
+            .and_then(|r| r.downcast::<gtk4::Window>().ok())
+        else {
+            return;
+        };
+        let button = button.clone();
+        let lists = lists.clone();
+        let id = profile_id.clone();
+        let check_id = id.clone();
+        button.set_sensitive(false);
+        button.set_title("Checking for Updates…");
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+                let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                client
+                    .check_model_update(check_id)
+                    .call()
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|_| Err("The update check stopped.".into()));
+            button.set_sensitive(true);
+            button.set_title("Check for Updates");
+            let reply = match result {
+                Ok(reply) => reply,
+                Err(reason) => {
+                    return show_message(
+                        Some(&window),
+                        "Could Not Check for Updates",
+                        &install_error_message(&reason),
+                    );
+                }
+            };
+            let Some(revision) = reply.revision else {
+                if let Some(overlay) = lists.toast_overlay() {
+                    overlay.add_toast(libadwaita::Toast::new("Model is up to date"));
+                }
+                return;
+            };
+            let dialog = AlertDialog::builder()
+                .heading("Update Model?")
+                .body(format!(
+                    "Download the new version of {id} from Hugging Face? The model files total {}.",
+                    super::installed_size(reply.size_bytes)
+                ))
+                .build();
+            dialog.add_response("cancel", "Cancel");
+            dialog.add_response("update", "Update");
+            dialog.set_response_appearance("update", libadwaita::ResponseAppearance::Suggested);
+            dialog.set_close_response("cancel");
+            let parent = window.clone();
+            dialog.connect_response(Some("update"), move |_, _| {
+                let id = id.clone();
+                let revision = revision.clone();
+                run_profile_install(
+                    Some(id.clone()),
+                    lists.clone(),
+                    Some(parent.clone()),
+                    "Model updated",
+                    move || {
+                        let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+                        let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                        client
+                            .update_model(id, revision)
+                            .call()
+                            .map_err(|e| e.to_string())?;
+                        Ok((Vec::new(), Vec::new()))
+                    },
+                );
+            });
+            dialog.present(Some(&window));
+        });
+    });
+    row
+}
 
 fn completed_install(
     replies: impl Iterator<Item = Result<(bool, Vec<String>, Vec<UseCaseConflict>), String>>,
@@ -1245,6 +1335,7 @@ fn run_profile_install(
     profile: Option<String>,
     lists: ModelLists,
     window: Option<gtk4::Window>,
+    success: &'static str,
     install: impl FnOnce() -> InstallResult + Send + 'static,
 ) {
     lists
@@ -1262,7 +1353,7 @@ fn run_profile_install(
                 } else if let Some(overlay) = lists.toast_overlay() {
                     overlay.add_toast(
                         libadwaita::Toast::builder()
-                            .title("Profile installed")
+                            .title(success)
                             .button_label("View Profiles")
                             .action_name("win.visit")
                             .action_target(&"installed".to_variant())
@@ -2309,6 +2400,9 @@ fn refresh_model_list(lists: &ModelLists) {
                     show_profile_details(window.as_ref(), &details);
                 });
                 row.add_row(&details_btn);
+                if model.can_check_updates == Some(true) {
+                    row.add_row(&model_update_row(model.profile_id.clone(), lists.clone()));
+                }
 
                 let assign_btn = libadwaita::ButtonRow::builder()
                     .title("Assign Tasks…")
@@ -3169,6 +3263,7 @@ mod tests {
 
     fn installed_profile(profile_id: &str) -> aileron_varlink::aileron_Models::ProfileInfo {
         aileron_varlink::aileron_Models::ProfileInfo {
+            can_check_updates: None,
             profile_id: profile_id.to_string(),
             model_id: profile_id.to_string(),
             runtime_id: "llm-vision-whisper".to_string(),
