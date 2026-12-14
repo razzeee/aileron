@@ -603,10 +603,13 @@ fn read_catalog_manifest(path: &std::path::Path) -> Result<Option<ModelManifest>
 }
 
 pub fn list_catalog_profiles() -> Result<Vec<CatalogProfileInfo>> {
-    list_catalog_profiles_in_dirs(manifest_dirs())
+    list_catalog_profiles_in_dirs(manifest_dirs(), &HashMap::new())
 }
 
-fn list_catalog_profiles_in_dirs(dirs: Vec<PathBuf>) -> Result<Vec<CatalogProfileInfo>> {
+pub(crate) fn list_catalog_profiles_in_dirs(
+    dirs: Vec<PathBuf>,
+    installed: &HashMap<String, crate::profiles::Profile>,
+) -> Result<Vec<CatalogProfileInfo>> {
     let mut profiles = Vec::new();
     let mut seen_profile_ids = HashSet::new();
     let mut seen_llmfit_model_ids = HashSet::new();
@@ -636,14 +639,25 @@ fn list_catalog_profiles_in_dirs(dirs: Vec<PathBuf>) -> Result<Vec<CatalogProfil
             });
         }
     }
-    profiles.extend(
-        generated_llmfit_catalog_profiles()
-            .into_iter()
-            .filter(|profile| {
-                !seen_profile_ids.contains(&profile.profile_id)
-                    && !seen_llmfit_model_ids.contains(&profile.llmfit_model_id)
-            }),
-    );
+    for mut profile in generated_llmfit_catalog_profiles() {
+        if seen_profile_ids.contains(&profile.profile_id)
+            || seen_llmfit_model_ids.contains(&profile.llmfit_model_id)
+        {
+            continue;
+        }
+        if !installed.is_empty()
+            && !installed.contains_key(&profile.profile_id)
+            && let Some(quant) = profile.gguf.as_ref().and_then(|d| d.quant.as_deref())
+            && let Some(short) = short_gguf_id(&profile.llmfit_model_id, quant)
+            && let Some(saved) = installed.get(&short)
+            && saved.llmfit_model_id == profile.llmfit_model_id
+            && !seen_profile_ids.contains(&short)
+        {
+            profile.profile_id = short;
+            profile.model_id.clone_from(&saved.model_id);
+        }
+        profiles.push(profile);
+    }
     profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
     profiles.dedup_by(|a, b| a.profile_id == b.profile_id);
     Ok(profiles)
@@ -657,10 +671,21 @@ pub(crate) fn generated_llmfit_catalog_profiles() -> Vec<CatalogProfileInfo> {
 }
 
 pub(crate) fn find_generated_llmfit_catalog_model(profile_id: &str) -> Option<&'static LlmModel> {
-    crate::llmfit_metadata::all()
+    let models = crate::llmfit_metadata::all()
         .iter()
-        .filter(|model| generated_profile_runtime_id(model).is_some())
+        .filter(|model| generated_profile_runtime_id(model).is_some());
+    if let Some(model) = models
+        .clone()
         .find(|model| generated_llmfit_profile_id(model).as_deref() == Some(profile_id))
+    {
+        return Some(model);
+    }
+    let mut aliases = models.filter(|model| {
+        model.format == ModelFormat::Gguf
+            && short_gguf_id(&model.name, &model.quantization).as_deref() == Some(profile_id)
+    });
+    let model = aliases.next()?;
+    aliases.next().is_none().then_some(model)
 }
 
 pub(crate) fn generated_llmfit_model_manifest(
@@ -914,21 +939,16 @@ fn generated_runtime_options(model: &LlmModel) -> HashMap<String, String> {
     options
 }
 
-fn legacy_manifest_profile_id(model: &LlmModel) -> Option<&'static str> {
-    match (model.name.as_str(), model.quantization.as_str()) {
-        ("google/codegemma-2b", "Q4_K_M") => Some("codegemma-2b-q4-k-m"),
-        ("Qwen/Qwen2.5-Coder-7B-Instruct", "Q4_K_M") => Some("qwen2.5-coder-7b-instruct-q4-k-m"),
-        ("Qwen/Qwen2.5-Coder-14B-Instruct", "Q4_K_M") => Some("qwen2.5-coder-14b-instruct-q4-k-m"),
-        _ => None,
-    }
+fn short_gguf_id(name: &str, quant: &str) -> Option<String> {
+    let (_, basename) = name.rsplit_once('/')?;
+    normalize_manifest_id(&format!("{basename}-{quant}"))
+        .ok()
+        .map(|id| id.replace('_', "-"))
 }
 
 fn generated_llmfit_profile_id(model: &LlmModel) -> Option<String> {
     if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
         return Some(format!("whisper-{variant}-q5-0"));
-    }
-    if let Some(id) = legacy_manifest_profile_id(model) {
-        return Some(id.to_owned());
     }
     if model.name.trim().is_empty() || model.quantization.trim().is_empty() {
         return None;
@@ -954,7 +974,7 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
 
 fn generated_llmfit_use_cases(model: &LlmModel) -> Vec<String> {
     if let Some(variant) = crate::llmfit_metadata::whisper_variant(model) {
-        return if variant == "large-v3-turbo" {
+        return if variant.ends_with("turbo") || variant.ends_with(".en") {
             vec!["speech.transcribe".into()]
         } else {
             WHISPER_USE_CASES.map(String::from).into()
@@ -1709,7 +1729,7 @@ mod tests {
             find_model_manifest_in_dirs("foo", dirs.clone()).unwrap(),
             Some(canonical)
         );
-        let catalog = list_catalog_profiles_in_dirs(dirs).unwrap();
+        let catalog = list_catalog_profiles_in_dirs(dirs, &HashMap::new()).unwrap();
         assert_eq!(
             catalog
                 .iter()
@@ -2523,7 +2543,29 @@ mod tests {
         ] {
             let model = find_generated_llmfit_catalog_model(id).expect("installable model");
             let profile = generated_catalog_profile_from_model(model).unwrap();
-            assert_eq!(profile.profile_id, id);
+            assert_eq!(
+                find_generated_llmfit_catalog_model(&profile.profile_id)
+                    .unwrap()
+                    .name,
+                model.name
+            );
+            let saved = parse_model_manifest_json(
+                &serde_json::json!({
+                    "profile_id": id, "llmfit_model_id": model.name,
+                })
+                .to_string(),
+            )
+            .unwrap()
+            .into_profile("/model".into());
+            let catalog =
+                list_catalog_profiles_in_dirs(vec![], &HashMap::from([(id.to_string(), saved)]))
+                    .unwrap();
+            assert!(
+                catalog
+                    .iter()
+                    .any(|p| p.profile_id == id && p.llmfit_model_id == model.name)
+            );
+            assert!(!catalog.iter().any(|p| p.profile_id == profile.profile_id));
             assert_eq!(profile.use_cases, ["language.extract", "language.analyze"]);
             assert_eq!(
                 derive_use_cases(LLAMA_RUNTIME_ID, &[], Some(model)).unwrap(),
@@ -2534,7 +2576,7 @@ mod tests {
 
     #[test]
     fn discovered_whisper_profiles_keep_their_speech_tasks_and_quantization() {
-        let profiles = list_catalog_profiles_in_dirs(vec![]).unwrap();
+        let profiles = list_catalog_profiles_in_dirs(vec![], &HashMap::new()).unwrap();
         for variant in ["medium", "large-v3", "large-v3-turbo"] {
             let id = format!("whisper-{variant}-q5-0");
             let profile = profiles.iter().find(|p| p.profile_id == id).expect(&id);
@@ -2579,7 +2621,8 @@ mod tests {
             }
         });
         std::fs::write(models.join("whisper-medium-q5-0.json"), pin.to_string()).unwrap();
-        let catalog = list_catalog_profiles_in_dirs(vec![dir.path().to_owned()]).unwrap();
+        let catalog =
+            list_catalog_profiles_in_dirs(vec![dir.path().to_owned()], &HashMap::new()).unwrap();
         let mut matches = catalog
             .iter()
             .filter(|p| p.llmfit_model_id == "openai/whisper-medium");
@@ -2739,7 +2782,8 @@ mod tests {
             r#"{"llmfit_model_id":"retired/model"}"#,
         )
         .unwrap();
-        let catalog = list_catalog_profiles_in_dirs(vec![dir.path().to_owned()]).unwrap();
+        let catalog =
+            list_catalog_profiles_in_dirs(vec![dir.path().to_owned()], &HashMap::new()).unwrap();
         assert!(!catalog.iter().any(|p| p.profile_id == "empty"));
         let profile = catalog.iter().find(|p| p.profile_id == "retained").unwrap();
         assert_eq!(profile.min_ram_gb, 4.0);
