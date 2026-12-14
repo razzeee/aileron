@@ -1,5 +1,33 @@
 {
   "runtime_id": "llama-cpp",
+  "discovery": {
+    "task_overrides": [
+      {
+        "models": [
+          "meta-llama/Llama-3.2-3B-Instruct",
+          "mistralai/Mistral-7B-Instruct-v0.3",
+          "Qwen/Qwen2.5-14B-Instruct"
+        ],
+        "use_cases": [
+          "language.summarize",
+          "language.translate",
+          "language.rephrase",
+          "language.extract",
+          "language.analyze"
+        ]
+      },
+      {
+        "models": [
+          "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B"
+        ],
+        "use_cases": [
+          "language.summarize",
+          "language.extract",
+          "language.analyze"
+        ]
+      }
+    ]
+  },
   "images": {
     "cpu": "ghcr.io/razzeee/aileron-runtime-llama-cpp:cpu@sha256:4e6113a01015d6ea9ae770d2632dc8a0860ad8c8ff3e8a5c644a2bb250a5168f",
     "cuda": "ghcr.io/razzeee/aileron-runtime-llama-cpp:cuda@sha256:e309469261a76452b863f0d1b7a2c708a0153339f662ace89c6abf89277ea74c",

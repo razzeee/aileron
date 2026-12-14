@@ -145,6 +145,13 @@ Aileron uses llmfit metadata to choose tasks for models it discovers.
 To pin the weights, ship a manifest with the file's SHA-256 checksum.
 Set `use_cases` in that manifest to override the default tasks.
 
+To change tasks without pinning weights, use `discovery.task_overrides`
+in the [llama.cpp runtime manifest](../manifests/runtimes/llama-cpp.json).
+Each group lists exact llmfit model IDs in `models` and the complete set of
+language tasks in `use_cases`. A model can belong to only one group. Other
+discovered models use llmfit defaults. Explicit model manifests take
+precedence over discovery.
+
 For models installed through discovery, **Installed Profiles** offers
 **Check for Updates**. Aileron checks the original Hugging Face repository
 and offers an update when the model files change. A manifest with the same
@@ -174,7 +181,6 @@ the manifest's `min_ram_gb`. Up to 4 GB is `small`, over 16 GB is `large`,
 and the rest is `balanced`. Models without a memory estimate default to
 `balanced`. Set `tier` only to override this choice.
 
-For a single text GGUF file, follow the [Llama 3.2 catalog entry](../manifests/models/llama3.2-3b-instruct-q4-k-m.json).
 Use `artifact` for one file or `artifacts` for an explicit list. Give every
 file in a multi-file profile a unique `role`. A llama.cpp vision profile
 typically needs both `model` and `mmproj`.

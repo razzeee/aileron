@@ -729,11 +729,7 @@ mod tests {
 
     #[test]
     fn legacy_fit_uses_catalog_quant_only_for_matching_weights() {
-        let manifest = crate::manifests::read_model_manifest_path(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../manifests/models/llama3.2-3b-instruct-q4-k-m.json"),
-        )
-        .unwrap();
+        let manifest = crate::manifests::test_gguf_manifest();
         let download = crate::manifests::GgufDownload::from_artifacts(&manifest.artifacts).unwrap();
         let mut profile = manifest.into_profile("/model".into());
         profile.gguf_quantization = None;
