@@ -732,7 +732,7 @@ pub(crate) fn load_pinned_manifests(dirs: &[PathBuf]) -> Result<Vec<ModelManifes
     pinned_manifests(dirs, &RuntimeManifestStore::load_from_dirs(dirs.to_vec())?)
 }
 
-fn pinned_manifests(
+pub(crate) fn pinned_manifests(
     dirs: &[PathBuf],
     runtimes: &RuntimeManifestStore,
 ) -> Result<Vec<ModelManifest>> {
