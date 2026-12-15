@@ -2350,9 +2350,15 @@ fn discovery_artifacts(
         }]);
     }
     let quant = installed_quant.unwrap_or_else(|| runtimes.model_quantization(model));
-    let artifacts = hf_artifacts_from_model_info(repo, quant, info)?;
+    let required = runtimes.requires_projector(model);
+    let artifacts = hf_artifacts_from_model_info(
+        repo,
+        quant,
+        info,
+        required || runtimes.prefers_projector(model),
+    )?;
     anyhow::ensure!(
-        !runtimes.requires_projector(model) || artifacts.iter().any(|a| a.role == "mmproj"),
+        !required || artifacts.iter().any(|a| a.role == "mmproj"),
         "vision tasks require a GGUF projector with an LFS checksum"
     );
     Ok(artifacts)
@@ -2371,6 +2377,7 @@ fn hf_artifacts_from_model_info(
     repo: &str,
     quantization: &str,
     info: &HfModelInfo,
+    include_projector: bool,
 ) -> anyhow::Result<Vec<ManifestArtifact>> {
     let files = select_hf_model_files(quantization, &info.siblings)?;
     if info.sha.trim().is_empty() {
@@ -2379,7 +2386,7 @@ fn hf_artifacts_from_model_info(
     let revision = &info.sha;
     let count = files.len();
     let mut artifacts = Vec::new();
-    for (index, file) in files.into_iter().enumerate() {
+    for (index, file) in files.iter().enumerate() {
         let part = index + 1;
         let lfs = file.lfs.as_ref().context("missing model LFS checksum")?;
         artifacts.push(ManifestArtifact {
@@ -2399,7 +2406,9 @@ fn hf_artifacts_from_model_info(
         });
     }
 
-    if let Some(mmproj_file) = select_hf_mmproj_file(&info.siblings)? {
+    if include_projector
+        && let Some(mmproj_file) = select_hf_mmproj_file(&files[0].rfilename, &info.siblings)?
+    {
         let mmproj_lfs = mmproj_file
             .lfs
             .as_ref()
@@ -2483,7 +2492,34 @@ fn select_hf_model_files<'a>(
     )
 }
 
-fn select_hf_mmproj_file(siblings: &[HfSibling]) -> anyhow::Result<Option<&HfSibling>> {
+fn gguf_model_key(path: &str) -> String {
+    let filename = path.rsplit('/').next().unwrap_or(path);
+    let stem = aileron_runtime::gguf::ShardName::model_stem(filename).unwrap_or_default();
+    let stem = stem.to_ascii_lowercase();
+    let key = stem
+        .split(['-', '_', '.'])
+        .filter(|part| !part.is_empty() && *part != "mmproj")
+        .collect::<Vec<_>>()
+        .join("-");
+    let Some(quant) = manifests::gguf_quantization(filename) else {
+        return key;
+    };
+    let quant = quant.to_ascii_lowercase().replace('_', "-");
+    if key == quant {
+        return String::new();
+    }
+    key.strip_suffix(&format!("-{quant}"))
+        .or_else(|| key.strip_prefix(&format!("{quant}-")))
+        .unwrap_or(&key)
+        .to_owned()
+}
+
+fn select_hf_mmproj_file<'a>(
+    weights: &str,
+    siblings: &'a [HfSibling],
+) -> anyhow::Result<Option<&'a HfSibling>> {
+    let model = gguf_model_key(weights);
+    let directory = Path::new(weights).parent().unwrap_or(Path::new(""));
     let mut candidates = siblings
         .iter()
         .filter(|sibling| sibling.has_checksum())
@@ -2491,15 +2527,33 @@ fn select_hf_mmproj_file(siblings: &[HfSibling]) -> anyhow::Result<Option<&HfSib
             let filename = sibling.rfilename.to_ascii_lowercase();
             filename.ends_with(".gguf") && filename.contains("mmproj")
         })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|sibling| hf_file_score(&sibling.rfilename));
-    if candidates.is_empty() {
+        .filter_map(|sibling| {
+            let path = Path::new(&sibling.rfilename);
+            let parent = path.parent()?;
+            let base = if parent.ends_with("mmproj") {
+                parent.parent()?
+            } else {
+                parent
+            };
+            let key = gguf_model_key(&sibling.rfilename);
+            if !directory.starts_with(base) || (!key.is_empty() && key != model) {
+                return None;
+            }
+            let rank = (
+                key.is_empty(),
+                std::cmp::Reverse(base.components().count()),
+                hf_file_score(&sibling.rfilename),
+            );
+            Some((rank, sibling))
+        })
+        .peekable();
+    if candidates.peek().is_none() {
         return Ok(None);
     }
     candidates
-        .into_iter()
-        .find(|s| !aileron_runtime::gguf::ShardName::requires_siblings(&s.rfilename))
-        .map(Some)
+        .filter(|(_, s)| !aileron_runtime::gguf::ShardName::requires_siblings(&s.rfilename))
+        .min_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, sibling)| Some(sibling))
         .context("no complete single-file GGUF projector with an LFS checksum")
 }
 
@@ -6197,6 +6251,81 @@ mod tests {
     }
 
     #[test]
+    fn text_discovery_skips_projectors_even_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtimes");
+        std::fs::create_dir(&root).unwrap();
+        let vision = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let runtime = serde_json::json!({
+            "runtime_id": "llama-cpp",
+            "images": {"cpu": "example/llama:cpu"},
+            "discovery": {"task_overrides": [{
+                "models": [vision.name], "use_cases": ["language.summarize"]
+            }]}
+        });
+        std::fs::write(root.join("llama-cpp.json"), runtime.to_string()).unwrap();
+        let runtimes =
+            manifests::RuntimeManifestStore::load_from_dirs(vec![dir.path().to_owned()]).unwrap();
+        let model = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 100)],
+        };
+        for name in ["mmproj-F16.gguf", "mmproj-F16-00001-of-00002.gguf"] {
+            info.siblings.truncate(1);
+            info.siblings.push(hf_sibling(name, &"b".repeat(64), 50));
+            for candidate in [model, vision] {
+                let files =
+                    discovery_artifacts(candidate, "org/repo", &info, &runtimes, None).unwrap();
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].role, "model");
+            }
+        }
+    }
+
+    #[test]
+    fn vision_discovery_matches_projectors_to_selected_shards() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let mut info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![
+                hf_sibling(
+                    "v2/Example-1.2B-Q4_K_M-00001-of-00002.gguf",
+                    &"a".repeat(64),
+                    100,
+                ),
+                hf_sibling(
+                    "v2/Example-1.2B-Q4_K_M-00002-of-00002.gguf",
+                    &"b".repeat(64),
+                    100,
+                ),
+                hf_sibling("v2/mmproj-Example-12B-F16.gguf", &"c".repeat(64), 60),
+                hf_sibling("v1/mmproj.gguf", &"d".repeat(64), 40),
+            ],
+        };
+        let resolve = |info: &HfModelInfo| {
+            discovery_artifacts(model, "org/repo", info, &runtimes, None).unwrap()
+        };
+        assert_eq!(resolve(&info).len(), 2);
+        for name in [
+            "mmproj-F16.gguf",
+            "v2/mmproj-F16.gguf",
+            "v2/example-1.2b.mmproj-Q8_0.gguf",
+        ] {
+            info.siblings
+                .insert(0, hf_sibling(name, &"e".repeat(64), 50));
+            let files = resolve(&info);
+            assert_eq!(files[2].role, "mmproj");
+            assert!(
+                files[2].url.ends_with(&format!("/revision/{name}")),
+                "{}",
+                files[2].url
+            );
+        }
+    }
+
+    #[test]
     fn gemma_fit_uses_the_download_quant_and_includes_the_projector() {
         let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
@@ -8295,7 +8424,7 @@ mod tests {
             ],
         };
 
-        let artifacts = hf_artifacts_from_model_info("owner/repo name", "Q4_K_M", &info)
+        let artifacts = hf_artifacts_from_model_info("owner/repo name", "Q4_K_M", &info, true)
             .expect("artifacts should resolve");
 
         assert_eq!(artifacts.len(), 2);
@@ -8326,7 +8455,7 @@ mod tests {
             }],
         };
 
-        let error = hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info)
+        let error = hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info, false)
             .expect_err("non-LFS files cannot be installed safely");
 
         assert!(error.to_string().contains("no GGUF file matches"));
@@ -8385,18 +8514,26 @@ mod tests {
             rfilename: "examples/mmproj.gguf".into(),
             lfs: None,
         };
-        assert!(select_hf_mmproj_file(&[placeholder]).unwrap().is_none());
+        let weights = "model-Q4_K_M.gguf";
+        assert!(
+            select_hf_mmproj_file(weights, &[placeholder])
+                .unwrap()
+                .is_none()
+        );
         let mut files = vec![hf_sibling(
             "mmproj-F16-00001-of-00002.gguf",
             &"a".repeat(64),
             5,
         )];
-        assert!(select_hf_mmproj_file(&files).is_err());
+        assert!(select_hf_mmproj_file(weights, &files).is_err());
         let single = hf_sibling("mmproj-F16-00001-of-00001.gguf", &"c".repeat(64), 8);
-        assert!(select_hf_mmproj_file(&[single]).unwrap().is_some());
+        assert!(select_hf_mmproj_file(weights, &[single]).unwrap().is_some());
         files.push(hf_sibling("mmproj-F16.gguf", &"b".repeat(64), 10));
         assert_eq!(
-            select_hf_mmproj_file(&files).unwrap().unwrap().rfilename,
+            select_hf_mmproj_file(weights, &files)
+                .unwrap()
+                .unwrap()
+                .rfilename,
             "mmproj-F16.gguf"
         );
     }
@@ -8414,13 +8551,13 @@ mod tests {
                 ),
             ],
         };
-        assert!(hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info).is_err());
+        assert!(hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info, false).is_err());
         info.siblings.push(hf_sibling(
             "Q4_K_M/MyModel-00001-OF-00002.GGUF",
             &"a".repeat(64),
             3,
         ));
-        let artifacts = hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info).unwrap();
+        let artifacts = hf_artifacts_from_model_info("owner/repo", "Q4_K_M", &info, false).unwrap();
         assert_eq!(artifacts.len(), 2);
         assert_eq!(artifacts[0].role, "model");
         assert_eq!(artifacts[1].role, "model_shard_00002");
@@ -8495,6 +8632,7 @@ mod tests {
             "mradermacher/mxbai-embed-xsmall-v1-GGUF",
             "Q4_K_M",
             &info,
+            false,
         )
         .expect("Q4_K_M artifact should resolve");
 
