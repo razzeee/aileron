@@ -1021,7 +1021,7 @@ fn installed_gguf_alias<'a>(
             && saved.source == "user"
             && !pinned.contains(&saved.profile_id)
             && if saved.discovery_repo.is_some() {
-                discovery_source(saved, pinned, runtimes).is_some()
+                discovery_source(saved, pinned, runtimes).is_ok()
             } else {
                 gguf_aliases(model, runtimes).any(|id| id == saved.profile_id)
             }
@@ -1047,7 +1047,7 @@ pub(crate) fn discovery_repos<'a>(
     }
 }
 
-pub(crate) fn discovery_source<'a>(
+fn approved_discovery_source<'a>(
     profile: &'a Profile,
     pinned: &HashSet<String>,
     runtimes: &RuntimeManifestStore,
@@ -1060,11 +1060,19 @@ pub(crate) fn discovery_source<'a>(
         return None;
     }
     let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
-    if model.name != profile.llmfit_model_id
-        || generated_profile_runtime_id(model, runtimes) != Some(profile.runtime_id.as_str())
-    {
-        return None;
-    }
+    (discovery_repos(model, runtimes).contains(&repo)
+        || (runtimes.gguf_source(model).is_some()
+            && model.gguf_sources.iter().any(|source| source.repo == repo)))
+    .then_some((repo, model))
+}
+
+pub(crate) fn discovery_source<'a>(
+    profile: &'a Profile,
+    pinned: &HashSet<String>,
+    runtimes: &RuntimeManifestStore,
+) -> Result<(&'a str, &'static LlmModel)> {
+    let (repo, model) = approved_discovery_source(profile, pinned, runtimes)
+        .context("Only models installed through discovery can be updated.")?;
     // A previous llmfit default is an identity only for the recorded install.
     // Never expose arbitrary quantizations as new installation targets.
     let matches_id = if profile.runtime_id == LLAMA_RUNTIME_ID {
@@ -1075,13 +1083,13 @@ pub(crate) fn discovery_source<'a>(
     } else {
         generated_llmfit_profile_id(model, runtimes).as_deref() == Some(&profile.profile_id)
     };
-    if !matches_id {
-        return None;
+    if !matches_id
+        || model.name != profile.llmfit_model_id
+        || generated_profile_runtime_id(model, runtimes) != Some(profile.runtime_id.as_str())
+    {
+        bail!("The installed model is no longer in the catalog.");
     }
-    (discovery_repos(model, runtimes).contains(&repo)
-        || (runtimes.gguf_source(model).is_some()
-            && model.gguf_sources.iter().any(|source| source.repo == repo)))
-    .then_some((repo, model))
+    Ok((repo, model))
 }
 
 pub(crate) fn refresh_discovered_tasks(
@@ -1089,7 +1097,7 @@ pub(crate) fn refresh_discovered_tasks(
     pinned: &HashSet<String>,
     runtimes: &RuntimeManifestStore,
 ) {
-    let Some((_, model)) = discovery_source(profile, pinned, runtimes) else {
+    let Ok((_, model)) = discovery_source(profile, pinned, runtimes) else {
         return;
     };
 

@@ -99,7 +99,7 @@ impl VarlinkInterface for ModelsHandler {
                     };
                     ProfileInfo {
                         can_check_updates: Some(updates.as_ref().is_some_and(|(runtimes, ids)| {
-                            discovery_source(profile, ids, runtimes).is_some()
+                            discovery_source(profile, ids, runtimes).is_ok()
                         })),
                         profile_id: profile.profile_id.clone(),
                         model_id: profile.model_id.clone(),
@@ -2220,8 +2220,7 @@ async fn resolve_model_update(
         (profile.clone(), state.current_profile_epoch(id))
     };
     let (runtimes, pinned) = model_update_catalog()?;
-    let (repo, model) = discovery_source(&profile, &pinned, &runtimes)
-        .context("Only models installed through discovery can be updated.")?;
+    let (repo, model) = discovery_source(&profile, &pinned, &runtimes)?;
     let info = fetch_hf_model_info(repo).await?;
     let manifest = model_update_manifest(&profile, model, repo, &info, &runtimes)?;
     if same_model_files(&profile, &manifest.artifacts) {
@@ -8050,7 +8049,7 @@ mod tests {
             profile.model_id = id.into();
             profile.discovery_repo = Some("bartowski/codegemma-2b-GGUF".into());
             profile.gguf_quantization = Some(quant.into());
-            assert!(discovery_source(&profile, &HashSet::new(), &runtimes).is_some());
+            assert!(discovery_source(&profile, &HashSet::new(), &runtimes).is_ok());
             installed.insert(id.to_owned(), profile);
         }
         let catalog =
@@ -8073,9 +8072,9 @@ mod tests {
         saved.gguf_quantization = Some("Q8_0".into());
         saved.discovery_repo = Some("bartowski/codegemma-2b-GGUF".into());
         let pins = HashSet::from([saved.profile_id.clone()]);
-        assert!(discovery_source(&saved, &pins, &runtimes).is_none());
+        assert!(discovery_source(&saved, &pins, &runtimes).is_err());
         let eligible =
-            |saved: &Profile| discovery_source(saved, &HashSet::new(), &runtimes).is_some();
+            |saved: &Profile| discovery_source(saved, &HashSet::new(), &runtimes).is_ok();
         assert!(eligible(&saved));
         saved.source = "system".into();
         assert!(!eligible(&saved));
@@ -8112,8 +8111,10 @@ mod tests {
             .into_profile("/model".into());
             profile.discovery_repo = Some(repo.into());
             assert_eq!(
-                discovery_source(&profile, &HashSet::new(), &runtimes).map(|s| s.0),
-                Some(repo)
+                discovery_source(&profile, &HashSet::new(), &runtimes)
+                    .unwrap()
+                    .0,
+                repo
             );
             let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
             let info = HfModelInfo {
@@ -8153,20 +8154,20 @@ mod tests {
         let runtimes = manifests::RuntimeManifestStore::default();
         let mut profile = discovered_test_manifest().into_profile("/model".into());
         let pins = HashSet::new();
-        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
+        assert!(discovery_source(&profile, &pins, &runtimes).is_err());
         let repo = "bartowski/codegemma-2b-GGUF";
         profile.discovery_repo = Some(repo.into());
         assert_eq!(
-            discovery_source(&profile, &pins, &runtimes).map(|s| s.0),
-            Some(repo)
+            discovery_source(&profile, &pins, &runtimes).unwrap().0,
+            repo
         );
         let pinned = HashSet::from([profile.profile_id.clone()]);
-        assert!(discovery_source(&profile, &pinned, &runtimes).is_none());
+        assert!(discovery_source(&profile, &pinned, &runtimes).is_err());
         profile.discovery_repo = Some("other/repo".into());
-        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
+        assert!(discovery_source(&profile, &pins, &runtimes).is_err());
         profile.discovery_repo = Some(repo.into());
         profile.source = "system".into();
-        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
+        assert!(discovery_source(&profile, &pins, &runtimes).is_err());
     }
 
     #[test]
@@ -8247,8 +8248,10 @@ mod tests {
         let mut profile = manifest.into_profile("/model".into());
         profile.discovery_repo = Some(repo.into());
         assert_eq!(
-            discovery_source(&profile, &HashSet::new(), &runtimes).map(|s| s.0),
-            Some(repo)
+            discovery_source(&profile, &HashSet::new(), &runtimes)
+                .unwrap()
+                .0,
+            repo
         );
         info.sha.clear();
         assert!(discovery_artifacts(model, repo, &info, &runtimes, None).is_err());
