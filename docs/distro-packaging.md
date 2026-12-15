@@ -146,8 +146,10 @@ for every language pair.
 For discovered GGUFs, the offline catalog cannot tell whether a repository
 includes a vision projector. On install or update, Aileron adds `vision.describe`
 and `vision.ocr` if llmfit lists the `vision` capability and the selected
-revision supplies a projector with a checksum. An explicit task list still
-takes precedence.
+revision supplies a matching projector with a checksum. Aileron prefers a
+projector named for the selected weights, then a shared `mmproj` file in
+the weights directory or a parent directory. Text-only profiles skip the
+projector, including when a task override disables vision.
 
 To pin a profile from llmfit discovery, run `aileronctl` against a running
 daemon with your distribution's runtime manifests:
