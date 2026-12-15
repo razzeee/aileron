@@ -576,8 +576,11 @@ impl RuntimeManifestStore {
     }
 
     pub(crate) fn requires_projector(&self, model: &LlmModel) -> bool {
-        self.llama_override(model)
-            .is_some_and(|group| has_vision_tasks(group.explicit_tasks()))
+        self.llama_override(model).is_some_and(|group| {
+            has_vision_tasks(group.explicit_tasks())
+                || (self.prefers_projector(model)
+                    && generated_llmfit_use_cases(model, self, false).is_empty())
+        })
     }
 
     pub(crate) fn whisper_model<'a>(
@@ -1336,7 +1339,10 @@ fn generated_catalog_profile_from_model(
         model.estimate_disk_gb(quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
-    let use_cases = generated_llmfit_use_cases(model, runtimes, false);
+    let mut use_cases = generated_llmfit_use_cases(model, runtimes, false);
+    if use_cases.is_empty() && runtimes.prefers_projector(model) {
+        use_cases = generated_llmfit_use_cases(model, runtimes, true);
+    }
     if use_cases.is_empty() {
         return None;
     }
@@ -3467,6 +3473,38 @@ mod tests {
         );
         expected.push("vision.describe".into());
         assert_eq!(generated_llmfit_use_cases(model, &runtimes, true), expected);
+    }
+
+    #[test]
+    fn vision_only_deltas_need_a_projector_and_at_least_one_remaining_task() {
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let mut runtimes = shipped_runtimes();
+        let mut removed = generated_llmfit_use_cases(model, &runtimes, false);
+        removed.push("vision.ocr".into());
+        let set_removals = |store: &mut RuntimeManifestStore, tasks: Vec<String>| {
+            store.runtimes.get_mut(LLAMA_RUNTIME_ID).unwrap().discovery = Some(Discovery::Llama {
+                task_overrides: vec![TaskOverride {
+                    models: vec![model.name.clone()],
+                    use_cases: None,
+                    add_use_cases: vec![],
+                    remove_use_cases: tasks,
+                    gguf: None,
+                }],
+            });
+        };
+        set_removals(&mut runtimes, removed.clone());
+        let catalog = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        assert_eq!(catalog.use_cases, ["vision.describe"]);
+        assert!(runtimes.requires_projector(model));
+        let mut artifacts = test_gguf_manifest().artifacts;
+        artifacts.push(test_projector());
+        let installed =
+            generated_llmfit_model_manifest(&catalog.profile_id, artifacts, &runtimes).unwrap();
+        assert_eq!(installed.use_cases, catalog.use_cases);
+
+        removed.push("vision.describe".into());
+        set_removals(&mut runtimes, removed);
+        assert!(generated_catalog_profile_from_model(model, &runtimes).is_none());
     }
 
     #[test]
