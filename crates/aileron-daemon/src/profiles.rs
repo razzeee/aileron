@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::assignments::Published;
 use crate::hardware::Variant;
+use crate::manifests::{self, RuntimeManifestStore};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeImage {
@@ -89,11 +90,17 @@ pub struct ProfileStore {
 
 impl ProfileStore {
     pub fn load() -> Result<Self> {
-        let dir = profiles_dir();
-        let system_profiles = load_system_profiles(
-            &crate::manifests::manifest_dirs(),
+        Self::load_from_dirs(
+            &profiles_dir(),
+            &manifests::manifest_dirs(),
             &system_data_dir().join("models"),
-        )?;
+        )
+    }
+
+    pub(crate) fn load_from_dirs(dir: &Path, dirs: &[PathBuf], models: &Path) -> Result<Self> {
+        let runtimes = RuntimeManifestStore::load_from_dirs(dirs.to_vec())?;
+        let pins = manifests::pinned_manifests(dirs, &runtimes)?;
+        let system_profiles = load_system_profiles(&pins, models)?;
         if !dir.exists() {
             return Ok(Self {
                 profiles: HashMap::new(),
@@ -101,8 +108,9 @@ impl ProfileStore {
             });
         }
 
+        let pinned = pins.iter().map(|m| m.profile_id.clone()).collect();
         let mut profiles = HashMap::new();
-        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
             let entry = entry?;
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -112,12 +120,13 @@ impl ProfileStore {
                 .with_context(|| format!("read profile {}", path.display()))?;
             let mut profile: Profile = serde_json::from_str(&data)
                 .with_context(|| format!("parse profile {}", path.display()))?;
+            manifests::refresh_discovered_tasks(&mut profile, &pinned, &runtimes);
             profile.retain_compatible_use_cases();
             if profile.supports_use_case("speech.translate")
                 && crate::manifests::validate_profile_id(&profile.profile_id).is_ok()
-                && let Some(manifest) = crate::manifests::find_model_manifest(&profile.profile_id)?
+                && let Some(manifest) = pins.iter().find(|m| m.profile_id == profile.profile_id)
             {
-                profile.apply_catalog_speech_capability(&manifest);
+                profile.apply_catalog_speech_capability(manifest);
             }
             profiles.insert(profile.profile_id.clone(), profile);
         }
@@ -423,17 +432,17 @@ fn default_source() -> String {
 }
 
 fn load_system_profiles(
-    manifest_dirs: &[PathBuf],
+    pins: &[manifests::ModelManifest],
     model_dir: &Path,
 ) -> Result<HashMap<String, Profile>> {
     let mut profiles = HashMap::new();
-    for manifest in crate::manifests::load_pinned_manifests(manifest_dirs)? {
+    for manifest in pins {
         let artifact_dir = model_dir.join(&manifest.model_id);
         if !artifact_dir.is_dir() || !system_artifacts_match(&artifact_dir, &manifest.artifacts)? {
             continue;
         }
 
-        let mut profile = manifest.into_profile(artifact_dir);
+        let mut profile = manifest.clone().into_profile(artifact_dir);
         profile.retain_compatible_use_cases();
         profile.installed_at = "system".to_string();
         profile.source = "system".to_string();
@@ -758,7 +767,8 @@ mod tests {
             )
             .unwrap();
         }
-        let profiles = load_system_profiles(&[catalog], &models).unwrap();
+        let pins = manifests::load_pinned_manifests(&[catalog]).unwrap();
+        let profiles = load_system_profiles(&pins, &models).unwrap();
         assert_eq!(profiles["llama-cpp"].use_cases, ["language.summarize"]);
         assert_eq!(profiles["systemone"].use_cases, ["language.classify"]);
     }
@@ -799,7 +809,10 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let load = || load_system_profiles(std::slice::from_ref(&catalog), &store).unwrap();
+        let load = || {
+            let pins = manifests::load_pinned_manifests(std::slice::from_ref(&catalog)).unwrap();
+            load_system_profiles(&pins, &store).unwrap()
+        };
         let profiles = load();
         assert_eq!(
             profiles["split"].runtime_options["MODEL_PATH"],
