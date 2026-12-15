@@ -464,12 +464,8 @@ impl RuntimeManifestStore {
     }
 
     pub(crate) fn requires_projector(&self, model: &LlmModel) -> bool {
-        self.llama_override(model).is_some_and(|group| {
-            group
-                .use_cases
-                .iter()
-                .any(|task| LLAMA_VISION_USE_CASES.contains(&task.as_str()))
-        })
+        self.llama_override(model)
+            .is_some_and(|group| has_vision_tasks(&group.use_cases))
     }
 
     pub(crate) fn whisper_model<'a>(
@@ -938,7 +934,8 @@ pub(crate) fn generated_llmfit_model_manifest(
         bail!("generated catalog profile requires at least one artifact");
     }
     let disk_size_gb = artifact_size_bytes(&artifacts)? as f64 / 1_073_741_824.0;
-    let mut runtime_options = generated_runtime_options(model, runtimes);
+    let use_cases = generated_llmfit_use_cases(model, runtimes, &artifacts);
+    let mut runtime_options = generated_runtime_options(model, &use_cases);
     if let Some(first) = artifacts.iter().find(|a| {
         a.role == "model" && a.filename != "model.gguf" && model.format == ModelFormat::Gguf
     }) {
@@ -956,7 +953,7 @@ pub(crate) fn generated_llmfit_model_manifest(
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
         runtime_images: Vec::new(),
-        use_cases: generated_llmfit_use_cases(model, runtimes),
+        use_cases,
         specializations: Vec::new(),
         artifacts,
     };
@@ -1133,6 +1130,7 @@ fn generated_catalog_profile_from_model(
         model.estimate_disk_gb(quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
+    let use_cases = generated_llmfit_use_cases(model, runtimes, &[]);
     Some(CatalogProfileInfo {
         quantization_override: whisper.map(|(rule, _)| rule.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
@@ -1144,11 +1142,11 @@ fn generated_catalog_profile_from_model(
         model_id: profile_id,
         llmfit_model_id: model.name.clone(),
         runtime_id: runtime_id.to_string(),
-        runtime_options: generated_runtime_options(model, runtimes),
+        runtime_options: generated_runtime_options(model, &use_cases),
         tier: catalog_tier(Some(model), model.min_ram_gb).to_string(),
         disk_size_gb,
         min_ram_gb: model.min_ram_gb,
-        use_cases: generated_llmfit_use_cases(model, runtimes),
+        use_cases,
         specializations: Vec::new(),
     })
 }
@@ -1172,12 +1170,15 @@ fn generated_profile_runtime_id(
     }
 }
 
-fn generated_runtime_options(
-    model: &LlmModel,
-    runtimes: &RuntimeManifestStore,
-) -> HashMap<String, String> {
+fn has_vision_tasks(use_cases: &[String]) -> bool {
+    use_cases
+        .iter()
+        .any(|task| LLAMA_VISION_USE_CASES.contains(&task.as_str()))
+}
+
+fn generated_runtime_options(model: &LlmModel, use_cases: &[String]) -> HashMap<String, String> {
     let mut options = HashMap::new();
-    if runtimes.requires_projector(model)
+    if has_vision_tasks(use_cases)
         && let Some(architecture) = &model.architecture
     {
         options.insert("VISION_HANDLER".into(), architecture.clone());
@@ -1244,7 +1245,11 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
     }
 }
 
-fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore) -> Vec<String> {
+fn generated_llmfit_use_cases(
+    model: &LlmModel,
+    runtimes: &RuntimeManifestStore,
+    artifacts: &[ManifestArtifact],
+) -> Vec<String> {
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
         return if rule
             .transcription_only_suffixes
@@ -1260,7 +1265,13 @@ fn generated_llmfit_use_cases(model: &LlmModel, runtimes: &RuntimeManifestStore)
         return group.use_cases.clone();
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
-    dedup_use_cases(language_use_cases(model, task))
+    let mut tasks = language_use_cases(model, task);
+    if model.capabilities.contains(&Capability::Vision)
+        && artifacts.iter().any(|a| a.role == "mmproj")
+    {
+        tasks.extend(LLAMA_VISION_USE_CASES);
+    }
+    dedup_use_cases(tasks)
 }
 
 fn llmfit_language_use_case(model: &LlmModel) -> Option<UseCase> {
@@ -2827,6 +2838,55 @@ mod tests {
     }
 
     #[test]
+    fn discovered_vision_tasks_need_both_vision_metadata_and_a_projector() {
+        let mut runtimes = shipped_runtimes();
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let catalog = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        let id = &catalog.profile_id;
+        let mut artifacts = test_gguf_manifest().artifacts;
+        let text = generated_llmfit_model_manifest(id, artifacts.clone(), &runtimes).unwrap();
+        assert_eq!(text.use_cases, catalog.use_cases);
+        assert!(
+            text.use_cases
+                .iter()
+                .all(|task| task.starts_with("language."))
+        );
+
+        artifacts.push(ManifestArtifact {
+            role: "mmproj".into(),
+            filename: "mmproj.gguf".into(),
+            url: "https://example.invalid/mmproj-F16.gguf".into(),
+            sha256: "b".repeat(64),
+            size_bytes: 819_395_232,
+        });
+        let vision = generated_llmfit_model_manifest(id, artifacts.clone(), &runtimes).unwrap();
+        assert_eq!(&vision.use_cases[..text.use_cases.len()], text.use_cases);
+        assert_eq!(
+            &vision.use_cases[text.use_cases.len()..],
+            ["vision.describe", "vision.ocr"]
+        );
+        assert_eq!(vision.runtime_options["VISION_HANDLER"], "qwen3_vl");
+
+        let chat = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
+        assert_eq!(
+            generated_llmfit_use_cases(chat, &runtimes, &artifacts),
+            generated_llmfit_use_cases(chat, &runtimes, &[])
+        );
+
+        let runtime = runtimes.runtimes.get_mut(LLAMA_RUNTIME_ID).unwrap();
+        runtime.discovery = Some(Discovery::Llama {
+            task_overrides: vec![TaskOverride {
+                models: vec![model.name.clone()],
+                use_cases: vec!["language.extract".into()],
+                gguf: None,
+            }],
+        });
+        let restricted = generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
+        assert_eq!(restricted.use_cases, ["language.extract"]);
+        assert!(!restricted.runtime_options.contains_key("VISION_HANDLER"));
+    }
+
+    #[test]
     fn translation_requires_distinct_languages_on_chat_models() {
         let mut model = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct")
             .unwrap()
@@ -2834,15 +2894,17 @@ mod tests {
         let runtimes = RuntimeManifestStore::default();
         model.languages = vec!["en".into(), "EN".into(), "on-device".into()];
         assert!(
-            !generated_llmfit_use_cases(&model, &runtimes).contains(&"language.translate".into())
+            !generated_llmfit_use_cases(&model, &runtimes, &[])
+                .contains(&"language.translate".into())
         );
         model.languages.push("fr".into());
         assert!(
-            generated_llmfit_use_cases(&model, &runtimes).contains(&"language.translate".into())
+            generated_llmfit_use_cases(&model, &runtimes, &[])
+                .contains(&"language.translate".into())
         );
         model.use_case = "Code generation".into();
         assert_eq!(
-            generated_llmfit_use_cases(&model, &runtimes),
+            generated_llmfit_use_cases(&model, &runtimes, &[]),
             ["language.extract", "language.analyze"]
         );
     }
@@ -3012,7 +3074,8 @@ mod tests {
         }
         let other = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
         assert!(
-            !generated_llmfit_use_cases(other, &runtimes).contains(&"language.translate".into())
+            !generated_llmfit_use_cases(other, &runtimes, &[])
+                .contains(&"language.translate".into())
         );
     }
 
