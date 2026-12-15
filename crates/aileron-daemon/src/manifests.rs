@@ -7,7 +7,7 @@ use llmfit_core::{Capability, LlmModel, ModelFormat, UseCase};
 use serde::Deserialize;
 
 use crate::hardware::Variant;
-use crate::profiles::{RuntimeCandidate, RuntimeImage, RuntimeImageSource};
+use crate::profiles::{Profile, RuntimeCandidate, RuntimeImage, RuntimeImageSource};
 
 pub(crate) const LLAMA_RUNTIME_ID: &str = "llama-cpp";
 pub(crate) const SYSTEMONE_RUNTIME_ID: &str = "systemone";
@@ -906,6 +906,97 @@ pub(crate) fn list_catalog_profiles_in_dirs(
     Ok(profiles)
 }
 
+pub(crate) fn discovery_repos<'a>(
+    model: &'a LlmModel,
+    runtimes: &'a RuntimeManifestStore,
+) -> Vec<&'a str> {
+    if let Some((rule, _)) = runtimes.whisper_model(model) {
+        vec![&rule.repository]
+    } else if let Some(source) = runtimes.gguf_source(model) {
+        vec![&source.repository]
+    } else {
+        model
+            .gguf_sources
+            .iter()
+            .map(|source| source.repo.as_str())
+            .collect()
+    }
+}
+
+pub(crate) fn discovery_source<'a>(
+    profile: &'a Profile,
+    pinned: &HashSet<String>,
+    runtimes: &RuntimeManifestStore,
+) -> Option<&'a str> {
+    let repo = profile.discovery_repo.as_deref()?;
+    if profile.source != "user"
+        || pinned.contains(&profile.profile_id)
+        || profile.artifact_hashes.is_empty()
+    {
+        return None;
+    }
+    let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
+    (discovery_repos(model, runtimes).contains(&repo)
+        || (runtimes.gguf_source(model).is_some()
+            && model.gguf_sources.iter().any(|source| source.repo == repo)))
+    .then_some(repo)
+}
+
+pub(crate) fn refresh_discovered_tasks(
+    profile: &mut Profile,
+    pinned: &HashSet<String>,
+    runtimes: &RuntimeManifestStore,
+) {
+    if discovery_source(profile, pinned, runtimes).is_none() {
+        return;
+    }
+    let Some(model) = find_generated_llmfit_catalog_model(&profile.profile_id, runtimes) else {
+        return;
+    };
+    if model.name != profile.llmfit_model_id
+        || generated_profile_runtime_id(model, runtimes) != Some(profile.runtime_id.as_str())
+    {
+        return;
+    }
+
+    // Discovery records hashes only after verifying the download. Do not infer
+    // capabilities from untracked files that happen to be in the model directory.
+    let installed = |artifact: &crate::profiles::ArtifactHash| {
+        validate_sha256(&artifact.sha256).is_ok()
+            && validate_filename_component("artifact filename", &artifact.filename).is_ok()
+            && profile
+                .artifact_path
+                .join(&artifact.filename)
+                .metadata()
+                .is_ok_and(|file| file.is_file() && file.len() > 0)
+    };
+    if !profile
+        .artifact_hashes
+        .iter()
+        .any(|a| a.role == "model" && installed(a))
+        || profile
+            .artifact_hashes
+            .iter()
+            .any(|a| a.role.starts_with("model_shard_") && !installed(a))
+    {
+        return;
+    }
+    let projector = profile
+        .artifact_hashes
+        .iter()
+        .any(|a| a.role == "mmproj" && a.filename == "mmproj.gguf" && installed(a));
+    profile.use_cases = generated_llmfit_use_cases(model, runtimes, projector);
+    if !projector {
+        profile
+            .use_cases
+            .retain(|task| !LLAMA_VISION_USE_CASES.contains(&task.as_str()));
+    }
+    profile.runtime_options.remove("VISION_HANDLER");
+    profile
+        .runtime_options
+        .extend(generated_runtime_options(model, &profile.use_cases));
+}
+
 pub(crate) fn find_generated_llmfit_catalog_model(
     profile_id: &str,
     runtimes: &RuntimeManifestStore,
@@ -938,7 +1029,11 @@ pub(crate) fn generated_llmfit_model_manifest(
         bail!("generated catalog profile requires at least one artifact");
     }
     let disk_size_gb = artifact_size_bytes(&artifacts)? as f64 / 1_073_741_824.0;
-    let use_cases = generated_llmfit_use_cases(model, runtimes, &artifacts);
+    let use_cases = generated_llmfit_use_cases(
+        model,
+        runtimes,
+        artifacts.iter().any(|a| a.role == "mmproj"),
+    );
     let mut runtime_options = generated_runtime_options(model, &use_cases);
     if let Some(first) = artifacts.iter().find(|a| {
         a.role == "model" && a.filename != "model.gguf" && model.format == ModelFormat::Gguf
@@ -1134,7 +1229,7 @@ fn generated_catalog_profile_from_model(
         model.estimate_disk_gb(quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
-    let use_cases = generated_llmfit_use_cases(model, runtimes, &[]);
+    let use_cases = generated_llmfit_use_cases(model, runtimes, false);
     Some(CatalogProfileInfo {
         quantization_override: whisper.map(|(rule, _)| rule.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
@@ -1252,7 +1347,7 @@ fn catalog_tier(metadata: Option<&LlmModel>, min_ram_gb: f64) -> &'static str {
 fn generated_llmfit_use_cases(
     model: &LlmModel,
     runtimes: &RuntimeManifestStore,
-    artifacts: &[ManifestArtifact],
+    has_projector: bool,
 ) -> Vec<String> {
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
         return if rule
@@ -1270,9 +1365,7 @@ fn generated_llmfit_use_cases(
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
     let mut tasks = language_use_cases(model, task);
-    if model.capabilities.contains(&Capability::Vision)
-        && artifacts.iter().any(|a| a.role == "mmproj")
-    {
+    if model.capabilities.contains(&Capability::Vision) && has_projector {
         tasks.extend(LLAMA_VISION_USE_CASES);
     }
     dedup_use_cases(tasks)
@@ -2842,6 +2935,85 @@ mod tests {
     }
 
     #[test]
+    fn saved_discovery_tasks_follow_installed_files_on_every_load() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let runtimes = RuntimeManifestStore::default();
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let id = generated_llmfit_profile_id(model, &runtimes).unwrap();
+        let artifacts = ["model", "mmproj"].map(|role| {
+            let filename = format!("{role}.gguf");
+            std::fs::write(dir.join(&filename), role).unwrap();
+            ManifestArtifact {
+                role: role.into(),
+                url: format!("https://example.invalid/{role}-Q4_K_M.gguf"),
+                filename,
+                sha256: {
+                    use sha2::{Digest, Sha256};
+                    Sha256::digest(role)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                },
+                size_bytes: role.len() as u64,
+            }
+        });
+        let manifest = generated_llmfit_model_manifest(&id, artifacts.into(), &runtimes).unwrap();
+        let mut saved = manifest.clone().into_profile(dir.into());
+        saved.discovery_repo = Some(model.gguf_sources[0].repo.clone());
+        saved.use_cases = vec!["language.embed".into()];
+        saved.runtime_options.clear();
+        let path = dir.join(format!("{id}.json"));
+        let data = serde_json::to_vec(&saved).unwrap();
+        std::fs::write(&path, &data).unwrap();
+        let catalog = dir.join("catalog");
+        let load = || {
+            crate::profiles::ProfileStore::load_from_dirs(
+                dir,
+                std::slice::from_ref(&catalog),
+                &dir.join("system"),
+            )
+            .unwrap()
+            .get(&id)
+            .unwrap()
+            .clone()
+        };
+        for _ in 0..2 {
+            let loaded = load();
+            assert_eq!(loaded.use_cases, manifest.use_cases);
+            assert_eq!(loaded.runtime_options["VISION_HANDLER"], "qwen3_vl");
+            assert_eq!(loaded.discovery_repo, saved.discovery_repo);
+            assert_eq!(loaded.gguf_quantization, saved.gguf_quantization);
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+        }
+        let current = load();
+        let mut untracked = current.clone();
+        untracked.artifact_hashes.retain(|a| a.role != "mmproj");
+        std::fs::write(&path, serde_json::to_vec(&untracked).unwrap()).unwrap();
+        assert!(!load().supports_use_case("vision.ocr"));
+
+        std::fs::write(&path, serde_json::to_vec(&current).unwrap()).unwrap();
+        std::fs::remove_file(dir.join("mmproj.gguf")).unwrap();
+        let text = load();
+        assert!(text.supports_use_case("language.summarize"));
+        assert!(!text.supports_use_case("vision.describe"));
+        assert!(!text.runtime_options.contains_key("VISION_HANDLER"));
+
+        std::fs::write(&path, &data).unwrap();
+        std::fs::create_dir_all(catalog.join("models")).unwrap();
+        std::fs::write(
+            catalog.join("models").join(format!("{id}.json")),
+            serde_json::json!({
+                "runtime_id":"llama-cpp", "use_cases":["language.extract"],
+                "artifact":{"url":"https://example.invalid/model.gguf", "sha256":"a".repeat(64)}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(load().use_cases, saved.use_cases);
+    }
+
+    #[test]
     fn discovered_vision_tasks_need_both_vision_metadata_and_a_projector() {
         let mut runtimes = shipped_runtimes();
         let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
@@ -2873,8 +3045,8 @@ mod tests {
 
         let chat = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
         assert_eq!(
-            generated_llmfit_use_cases(chat, &runtimes, &artifacts),
-            generated_llmfit_use_cases(chat, &runtimes, &[])
+            generated_llmfit_use_cases(chat, &runtimes, true),
+            generated_llmfit_use_cases(chat, &runtimes, false)
         );
 
         let runtime = runtimes.runtimes.get_mut(LLAMA_RUNTIME_ID).unwrap();
@@ -2898,17 +3070,17 @@ mod tests {
         let runtimes = RuntimeManifestStore::default();
         model.languages = vec!["en".into(), "EN".into(), "on-device".into()];
         assert!(
-            !generated_llmfit_use_cases(&model, &runtimes, &[])
+            !generated_llmfit_use_cases(&model, &runtimes, false)
                 .contains(&"language.translate".into())
         );
         model.languages.push("fr".into());
         assert!(
-            generated_llmfit_use_cases(&model, &runtimes, &[])
+            generated_llmfit_use_cases(&model, &runtimes, false)
                 .contains(&"language.translate".into())
         );
         model.use_case = "Code generation".into();
         assert_eq!(
-            generated_llmfit_use_cases(&model, &runtimes, &[]),
+            generated_llmfit_use_cases(&model, &runtimes, false),
             ["language.extract", "language.analyze"]
         );
     }
@@ -3078,7 +3250,7 @@ mod tests {
         }
         let other = crate::llmfit_metadata::find("Qwen/Qwen2.5-7B-Instruct").unwrap();
         assert!(
-            !generated_llmfit_use_cases(other, &runtimes, &[])
+            !generated_llmfit_use_cases(other, &runtimes, false)
                 .contains(&"language.translate".into())
         );
     }

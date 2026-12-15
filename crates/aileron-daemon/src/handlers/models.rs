@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::manifests::{
     self, COMBINED_RUNTIME_ID, LLAMA_RUNTIME_ID, ManifestArtifact, ModelManifest,
-    WHISPER_RUNTIME_ID,
+    WHISPER_RUNTIME_ID, discovery_repos, discovery_source,
 };
 use crate::observability;
 use crate::profiles::{Profile, RuntimeImageSource};
@@ -2182,42 +2182,6 @@ fn model_update_catalog() -> anyhow::Result<(manifests::RuntimeManifestStore, Ha
         .map(|m| m.profile_id)
         .collect();
     Ok((runtimes, pinned))
-}
-
-fn discovery_repos<'a>(
-    model: &'a llmfit_core::LlmModel,
-    runtimes: &'a manifests::RuntimeManifestStore,
-) -> Vec<&'a str> {
-    if let Some((rule, _)) = runtimes.whisper_model(model) {
-        vec![&rule.repository]
-    } else if let Some(source) = runtimes.gguf_source(model) {
-        vec![&source.repository]
-    } else {
-        model
-            .gguf_sources
-            .iter()
-            .map(|source| source.repo.as_str())
-            .collect()
-    }
-}
-
-fn discovery_source<'a>(
-    profile: &'a Profile,
-    pinned: &HashSet<String>,
-    runtimes: &manifests::RuntimeManifestStore,
-) -> Option<&'a str> {
-    let repo = profile.discovery_repo.as_deref()?;
-    if profile.source != "user"
-        || pinned.contains(&profile.profile_id)
-        || profile.artifact_hashes.is_empty()
-    {
-        return None;
-    }
-    let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
-    (discovery_repos(model, runtimes).contains(&repo)
-        || (runtimes.gguf_source(model).is_some()
-            && model.gguf_sources.iter().any(|source| source.repo == repo)))
-    .then_some(repo)
 }
 
 fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
@@ -7900,6 +7864,33 @@ mod tests {
         profile.discovery_repo = Some(repo.into());
         profile.source = "system".into();
         assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
+    }
+
+    #[test]
+    fn installed_alias_gains_translation_without_a_weight_update() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let id = "qwen2.5-14b-instruct-q4-k-m";
+        let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut artifacts = manifests::test_gguf_manifest().artifacts;
+        artifacts[0].filename = "model.gguf".into();
+        artifacts[0].sha256 =
+            "9372c470eeadd5ecd9c3c74c2b3cb633f8e2f2fad799250a0f70d652b6b825e4".into();
+        std::fs::write(dir.path().join("model.gguf"), b"model").unwrap();
+        let manifest =
+            manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
+        let mut profile = manifest.clone().into_profile(dir.path().into());
+        profile.discovery_repo = Some(discovery_repos(model, &runtimes)[0].into());
+        profile.use_cases = vec!["language.summarize".into(), "language.embed".into()];
+        assert!(same_model_files(&profile, &manifest.artifacts));
+        manifests::refresh_discovered_tasks(&mut profile, &HashSet::new(), &runtimes);
+        assert!(profile.supports_use_case("language.translate"));
+        assert!(!profile.supports_use_case("language.embed"));
+        assert_eq!(profile.profile_id, id);
+        assert!(same_model_files(&profile, &manifest.artifacts));
     }
 
     #[test]
