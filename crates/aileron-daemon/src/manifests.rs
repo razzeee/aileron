@@ -114,8 +114,50 @@ impl ReleaseAsset {
 #[derive(Debug, Clone, Deserialize)]
 struct TaskOverride {
     models: Vec<String>,
-    use_cases: Vec<String>,
+    use_cases: Option<Vec<String>>,
+    #[serde(default)]
+    add_use_cases: Vec<String>,
+    #[serde(default)]
+    remove_use_cases: Vec<String>,
     gguf: Option<GgufSource>,
+}
+
+impl TaskOverride {
+    fn explicit_tasks(&self) -> &[String] {
+        self.use_cases.as_deref().unwrap_or(&self.add_use_cases)
+    }
+
+    fn removes(&self, task: &str) -> bool {
+        self.remove_use_cases.iter().any(|removed| removed == task)
+    }
+
+    fn validate_tasks(&self) -> Result<()> {
+        let has_deltas = !self.add_use_cases.is_empty() || !self.remove_use_cases.is_empty();
+        if let Some(tasks) = &self.use_cases {
+            if has_deltas {
+                bail!("use_cases cannot be combined with add_use_cases or remove_use_cases");
+            }
+            if tasks.is_empty() {
+                bail!("at least one use-case is required");
+            }
+        } else if !has_deltas && self.gguf.is_none() {
+            bail!("task overrides require tasks or a GGUF source");
+        }
+        let mut seen = HashSet::new();
+        for task in self.explicit_tasks().iter().chain(&self.remove_use_cases) {
+            if !seen.insert(task) {
+                bail!("duplicate or conflicting llama.cpp discovery task: {task}");
+            }
+            if !SUPPORTED_USE_CASES.contains(&task.as_str())
+                || (!task.starts_with("language.")
+                    && !LLAMA_VISION_USE_CASES.contains(&task.as_str()))
+                || !decision_mode_matches_use_case(LLAMA_RUNTIME_ID, task)
+            {
+                bail!("unsupported llama.cpp discovery task: {task}");
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -518,7 +560,14 @@ impl RuntimeManifestStore {
     }
 
     pub(crate) fn prefers_projector(&self, model: &LlmModel) -> bool {
-        model.capabilities.contains(&Capability::Vision) && self.llama_override(model).is_none()
+        model.capabilities.contains(&Capability::Vision)
+            && self.llama_override(model).is_none_or(|group| {
+                group.use_cases.is_none()
+                    && !has_vision_tasks(&group.add_use_cases)
+                    && LLAMA_VISION_USE_CASES
+                        .iter()
+                        .any(|task| !group.removes(task))
+            })
     }
 
     pub(crate) fn model_quantization<'a>(&'a self, model: &'a LlmModel) -> &'a str {
@@ -528,7 +577,7 @@ impl RuntimeManifestStore {
 
     pub(crate) fn requires_projector(&self, model: &LlmModel) -> bool {
         self.llama_override(model)
-            .is_some_and(|group| has_vision_tasks(&group.use_cases))
+            .is_some_and(|group| has_vision_tasks(group.explicit_tasks()))
     }
 
     pub(crate) fn whisper_model<'a>(
@@ -1288,6 +1337,9 @@ fn generated_catalog_profile_from_model(
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
     let use_cases = generated_llmfit_use_cases(model, runtimes, false);
+    if use_cases.is_empty() {
+        return None;
+    }
     Some(CatalogProfileInfo {
         quantization_override: whisper.map(|encoding| encoding.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
@@ -1410,13 +1462,25 @@ fn generated_llmfit_use_cases(
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
         return rule.use_cases(variant);
     }
-    if let Some(group) = runtimes.llama_override(model) {
-        return group.use_cases.clone();
+    let group = runtimes.llama_override(model);
+    if let Some(tasks) = group.and_then(|group| group.use_cases.as_ref()) {
+        return tasks.clone();
     }
     let task = llmfit_language_use_case(model).expect("generated model compatibility was checked");
     let mut tasks = language_use_cases(model, task);
     if model.capabilities.contains(&Capability::Vision) && has_projector {
         tasks.extend(LLAMA_VISION_USE_CASES);
+    }
+    if let Some(group) = group {
+        return SUPPORTED_USE_CASES
+            .iter()
+            .copied()
+            .filter(|task| {
+                (tasks.contains(task) && !group.removes(task))
+                    || group.add_use_cases.iter().any(|added| added == task)
+            })
+            .map(String::from)
+            .collect();
     }
     dedup_use_cases(tasks)
 }
@@ -1874,15 +1938,7 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
                         bail!("duplicate task override for {model}");
                     }
                 }
-                validate_use_cases(&group.use_cases)?;
-                for task in &group.use_cases {
-                    if (!task.starts_with("language.")
-                        && !LLAMA_VISION_USE_CASES.contains(&task.as_str()))
-                        || !decision_mode_matches_use_case(LLAMA_RUNTIME_ID, task)
-                    {
-                        bail!("unsupported llama.cpp discovery task: {task}");
-                    }
-                }
+                group.validate_tasks()?;
             }
         }
         (runtime, _) => bail!("invalid discovery settings for {runtime}"),
@@ -3107,10 +3163,13 @@ mod tests {
         runtime.discovery = Some(Discovery::Llama {
             task_overrides: vec![TaskOverride {
                 models: vec![model.name.clone()],
-                use_cases: vec!["language.extract".into()],
+                use_cases: Some(vec!["language.extract".into()]),
+                add_use_cases: vec![],
+                remove_use_cases: vec![],
                 gguf: None,
             }],
         });
+        assert!(!runtimes.prefers_projector(model));
         let restricted = generated_llmfit_model_manifest(id, artifacts, &runtimes).unwrap();
         assert_eq!(restricted.use_cases, ["language.extract"]);
         assert!(!restricted.runtime_options.contains_key("VISION_HANDLER"));
@@ -3266,17 +3325,16 @@ mod tests {
 
     fn redundant_llama_override(model: &LlmModel, runtimes: &RuntimeManifestStore) -> bool {
         let defaults = RuntimeManifestStore::default();
-        let tasks = |store: &RuntimeManifestStore, artifacts: &[ManifestArtifact]| {
-            generated_llmfit_use_cases(model, store, artifacts)
+        let tasks = |store: &RuntimeManifestStore, has_projector| {
+            generated_llmfit_use_cases(model, store, has_projector)
                 .into_iter()
                 .collect::<HashSet<_>>()
         };
         let pins_source = runtimes.gguf_source(model).is_some_and(|pin| {
             !matches!(model.gguf_sources.as_slice(), [source] if source.repo == pin.repository)
         });
-        let projector = [test_projector()];
-        tasks(runtimes, &[]) == tasks(&defaults, &[])
-            && tasks(runtimes, &projector) == tasks(&defaults, &projector)
+        tasks(runtimes, false) == tasks(&defaults, false)
+            && tasks(runtimes, true) == tasks(&defaults, true)
             && !pins_source
             && runtimes.model_quantization(model) == defaults.model_quantization(model)
             && runtimes.requires_projector(model) == defaults.requires_projector(model)
@@ -3358,6 +3416,60 @@ mod tests {
     }
 
     #[test]
+    fn gemma_catalog_and_install_offer_the_same_tasks() {
+        let runtimes = shipped_runtimes();
+        let model = crate::llmfit_metadata::find("google/gemma-4-E4B-it").unwrap();
+        let catalog = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        assert_eq!(
+            catalog.use_cases,
+            [
+                "language.summarize",
+                "language.translate",
+                "language.rephrase",
+                "language.extract",
+                "language.analyze",
+                "language.embed",
+                "vision.describe",
+                "vision.ocr",
+            ]
+        );
+        let mut artifacts = test_gguf_manifest().artifacts;
+        artifacts.push(test_projector());
+        let installed =
+            generated_llmfit_model_manifest(&catalog.profile_id, artifacts, &runtimes).unwrap();
+        assert_eq!(installed.use_cases, catalog.use_cases);
+        assert_eq!(installed.runtime_options, catalog.runtime_options);
+    }
+
+    #[test]
+    fn task_deltas_preserve_optional_vision_and_filter_projector_tasks() {
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let mut runtimes = shipped_runtimes();
+        let runtime = runtimes.runtimes.get_mut(LLAMA_RUNTIME_ID).unwrap();
+        runtime.discovery = Some(
+            serde_json::from_value(serde_json::json!({
+                "task_overrides": [{
+                    "models": [model.name],
+                    "add_use_cases": ["language.embed"],
+                    "remove_use_cases": ["vision.ocr"]
+                }]
+            }))
+            .unwrap(),
+        );
+        assert!(runtimes.prefers_projector(model));
+        assert!(!runtimes.requires_projector(model));
+        let mut expected =
+            generated_llmfit_use_cases(model, &RuntimeManifestStore::default(), false);
+        expected.push("language.embed".into());
+        assert_eq!(
+            generated_llmfit_use_cases(model, &runtimes, false),
+            expected
+        );
+        expected.push("vision.describe".into());
+        assert_eq!(generated_llmfit_use_cases(model, &runtimes, true), expected);
+    }
+
+    #[test]
     fn packaged_gguf_pin_replaces_runtime_task_overrides() {
         let dir = tempfile::tempdir().unwrap();
         let models = dir.path().join("models");
@@ -3404,6 +3516,21 @@ mod tests {
         for task in ["speech.transcribe", "language.classify", "language.unknown"] {
             data["discovery"]["task_overrides"][1]["use_cases"][0] = task.into();
             assert!(parse_runtime_manifest_json(&data.to_string()).is_err());
+        }
+        for mut invalid in [
+            serde_json::json!({"use_cases": [], "add_use_cases": ["language.embed"]}),
+            serde_json::json!({"use_cases": ["language.extract"], "remove_use_cases": ["vision.ocr"]}),
+            serde_json::json!({"add_use_cases": ["language.embed"], "remove_use_cases": ["language.embed"]}),
+            serde_json::json!({"add_use_cases": ["language.embed", "language.embed"]}),
+            serde_json::json!({"add_use_cases": ["language.classify"]}),
+            serde_json::json!({"remove_use_cases": ["vision.detect"]}),
+        ] {
+            invalid["models"] = serde_json::json!(["org/another"]);
+            data["discovery"]["task_overrides"][1] = invalid;
+            assert!(
+                parse_runtime_manifest_json(&data.to_string()).is_err(),
+                "{data}"
+            );
         }
     }
 

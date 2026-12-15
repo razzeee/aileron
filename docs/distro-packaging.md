@@ -154,14 +154,17 @@ Set `use_cases` in that manifest to override the default tasks.
 
 To change tasks without pinning weights, use `discovery.task_overrides`
 in the [llama.cpp runtime manifest](../manifests/runtimes/llama-cpp.json).
-Each group lists exact llmfit model IDs in `models` and the complete set of
-language and vision tasks in `use_cases`. A model can belong to only one group. Other
-discovered models use llmfit defaults. Explicit model manifests take
-precedence over discovery.
+Each group lists exact llmfit model IDs in `models`. Use `add_use_cases`
+and `remove_use_cases` to adjust the inferred tasks. For example,
+`"remove_use_cases": ["language.rephrase"]` keeps all other defaults,
+including tasks inferred when a projector is available. To replace the
+defaults entirely, use `use_cases` instead. A task cannot appear in both
+lists, and a model can belong to only one group. Explicit model manifests
+take precedence over discovery.
 
 For a single-model group, set `gguf.repository` and `gguf.quantization`
 to select a build outside llmfit's defaults. For example, Gemma uses
-Unsloth's QAT build. If the group includes `vision.describe` or `vision.ocr`,
+Unsloth's QAT build. If `use_cases` or `add_use_cases` lists `vision.describe` or `vision.ocr`,
 installs and updates require a projector from the same repository revision
 as the weights. Offline size estimates exclude the projector.
 

@@ -6127,11 +6127,11 @@ mod tests {
         );
 
         projector.lfs.as_mut().unwrap().sha256.clear();
-        let mut overridden = model.clone();
-        overridden.name = "Qwen/Qwen2.5-14B-Instruct".into();
+        let mut with_translation = model.clone();
+        with_translation.name = "Qwen/Qwen2.5-14B-Instruct".into();
         let mut text = model.clone();
         text.capabilities.clear();
-        for (candidate, expected_requests) in [(&model, 4), (&overridden, 1), (&text, 1)] {
+        for (candidate, expected_requests) in [(&model, 4), (&with_translation, 4), (&text, 1)] {
             let mut requests = 0;
             let (repo, artifacts) =
                 resolve_llmfit_hf_artifacts(candidate, &runtimes, async |repo| {
