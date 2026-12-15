@@ -164,9 +164,11 @@ take precedence over discovery.
 
 For a single-model group, set `gguf.repository` and `gguf.quantization`
 to select a build outside llmfit's defaults. For example, Gemma uses
-Unsloth's QAT build. If `use_cases` or `add_use_cases` lists `vision.describe` or `vision.ocr`,
-installs and updates require a projector from the same repository revision
-as the weights. Offline size estimates exclude the projector.
+Unsloth's QAT build. If `use_cases` or `add_use_cases` lists `vision.describe`
+or `vision.ocr`, installs and updates require a projector from the same
+repository revision as the weights. The same requirement applies when
+removing tasks leaves only inferred vision tasks. The catalog lists those
+tasks even before installation. Offline size estimates exclude the projector.
 
 For models installed through llmfit discovery, **Installed Profiles** offers
 **Check for Updates**. Aileron checks the original Hugging Face repository
