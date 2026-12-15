@@ -2102,6 +2102,33 @@ mod tests {
     use hegel::generators as gs;
 
     #[test]
+    #[ignore = "run via tests/compare_discovery.py"]
+    fn export_discovery() -> Result<()> {
+        let runtimes = shipped_runtimes();
+        let pins = pinned_manifests(&[], &runtimes)?;
+        let mut rows = Vec::new();
+        for profile in list_catalog_profiles_in_dirs(vec![], &HashMap::new(), &runtimes)? {
+            if pins.iter().any(|pin| pin.profile_id == profile.profile_id) {
+                continue;
+            }
+            let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)
+                .with_context(|| format!("missing model for {}", profile.profile_id))?;
+            rows.push(serde_json::json!({
+                "id": profile.profile_id,
+                "model": profile.llmfit_model_id,
+                "runtime": profile.runtime_id,
+                "tasks": profile.use_cases,
+                "sources": discovery_repos(model, &runtimes),
+                "gib": profile.disk_size_gb,
+            }));
+        }
+        assert!(!rows.is_empty());
+        let output = std::fs::File::create(std::env::var("AILERON_DISCOVERY_OUTPUT")?)?;
+        serde_json::to_writer(output, &rows)?;
+        Ok(())
+    }
+
+    #[test]
     fn quantization_preserves_complete_labels_in_file_and_directory_names() {
         for (path, quant) in [
             ("Q4_K_M/model.gguf", "Q4_K_M"),
