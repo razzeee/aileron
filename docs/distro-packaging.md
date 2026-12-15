@@ -142,6 +142,13 @@ Aileron uses llmfit metadata to choose tasks for models it discovers.
 Chat models with at least two distinct two-letter language codes in llmfit
 also offer `language.translate`. This does not guarantee translation quality
 for every language pair.
+
+For discovered GGUFs, the offline catalog cannot tell whether a repository
+includes a vision projector. On install or update, Aileron adds `vision.describe`
+and `vision.ocr` if llmfit lists the `vision` capability and the selected
+revision supplies a projector with a checksum. An explicit task list still
+takes precedence.
+
 To pin the weights, ship a manifest with the file's SHA-256 checksum.
 Set `use_cases` in that manifest to override the default tasks.
 
