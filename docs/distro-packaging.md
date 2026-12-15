@@ -113,7 +113,7 @@ registers with the host portal.
 
 ## Package manifests, runtimes and models
 
-Distributions should normally ship runtime manifests and the curated model manifest catalog. Distributions may also ship read-only runtime rootfs trees and model weights for offline systems.
+The default catalog needs only the runtime manifests. Distributions may also ship model manifests to pin individual profiles, and read-only runtime rootfs trees and model weights for offline systems.
 
 Recommended package split:
 
@@ -122,7 +122,7 @@ Recommended package split:
 | `aileron-daemon` | daemon binary, user service, Varlink support files | Depends on `skopeo` and `crun` |
 | `aileron` | management UI, launcher, icon and AppStream metainfo | Uses `aileron-daemon`; optional on minimal/headless systems |
 | `aileron-demo` | demo, launcher, icons and AppStream metainfo | Uses the model portals; optional |
-| `aileron-manifests` | curated model and runtime manifests under `/usr/share/aileron/manifests/` | Recommended default catalog package |
+| `aileron-manifests` | runtime manifests under `/usr/share/aileron/manifests/runtimes/` | Recommended default catalog package |
 | `aileron-runtimes-*` | optional runtime manifests or pre-rendered rootfs trees | Use this when the distro wants offline runtime availability or curated image refs |
 | `aileron-models-*` | optional model manifests and model weights when license/size policy allows | Keep large or restricted models opt-in |
 
@@ -163,6 +163,14 @@ For models installed through llmfit discovery, **Installed Profiles** offers
 and offers an update when the model files change. A manifest with the same
 profile ID disables this action. To update a pinned model, ship a revised
 manifest with the new file URLs, checksums and sizes.
+
+The [System One runtime manifest](../manifests/runtimes/systemone.json)
+pins the classification GGUF to a Hugging Face commit. Run
+`python3 runtimes/update-catalog.py --systemone-revision main` to refresh
+the commit, checksum and size for the selected file. Review the diff before
+shipping it. The daemon installs the file as `model.gguf` and derives the
+profile ID from the lowercase filename stem with underscores replaced by
+hyphens.
 
 The [vision runtime manifest](../manifests/runtimes/vision-foundation.json)
 pins several checkpoints from one Ultralytics release. Each asset installs
@@ -216,9 +224,9 @@ A single text GGUF defaults to the `llama-cpp` runtime, the
 requirements on the user's machine. See the [runtime manifests](../manifests/runtimes)
 for the image references that each runtime ID selects.
 
-When upgrading the catalog, replace the manifests in `/usr/share/aileron/manifests/models/` with the packaged set. Remove JSON files that upstream no longer ships. Leave downloaded models in each user's store.
+When upgrading the catalog, remove retired upstream files from `/usr/share/aileron/manifests/models/`. A remaining file such as `elephant-1-q4-k-m.json` overrides the runtime's pin. Keep deliberate distribution overrides and leave downloaded models in each user's store.
 
-If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each packaged filename must match the corresponding model manifest artifact `filename` field, and the manifest should be installed under `/usr/share/aileron/manifests/models/` or provided by a dependency.
+If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each file must match the installed filename and checksum in a runtime release or an explicit model manifest under `/usr/share/aileron/manifests/models/`.
 
 Do not pre-populate `$XDG_DATA_HOME/aileron/oci/` or `$XDG_DATA_HOME/aileron/models/` from a system package. Those directories are per-user daemon state and may contain user-selected profiles, rendered root filesystems, runtime metadata, permissions, and assignments.
 

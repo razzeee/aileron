@@ -40,54 +40,67 @@ enum Discovery {
     Llama {
         task_overrides: Vec<TaskOverride>,
     },
-    Vision {
+    Release {
         release: String,
-        assets: Vec<VisionAsset>,
+        assets: Vec<ReleaseAsset>,
     },
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct VisionAsset {
+struct ReleaseAsset {
     name: String,
     profile_id: Option<String>,
+    #[serde(default)]
     model_id: String,
     use_case: String,
+    #[serde(default)]
     min_ram_gb: f64,
+    #[serde(default)]
     specializations: Vec<String>,
     sha256: String,
     size_bytes: u64,
 }
 
-impl VisionAsset {
-    fn manifest(&self, release: &str) -> Result<ModelManifest> {
-        if !valid_source_component(&self.name)
-            || !self.name.ends_with(".pt")
-            || self.size_bytes == 0
-        {
-            bail!("invalid vision checkpoint: {}", self.name);
+impl ReleaseAsset {
+    fn manifest(&self, runtime: &str, release: &str) -> Result<ModelManifest> {
+        let filename = match (runtime, self.use_case.as_str()) {
+            ("vision-foundation", "vision.detect" | "vision.segment" | "vision.depth")
+                if self.name.ends_with(".pt") =>
+            {
+                "model.pt"
+            }
+            (SYSTEMONE_RUNTIME_ID, "language.classify") if self.name.ends_with(".gguf") => {
+                "model.gguf"
+            }
+            _ => bail!(
+                "unsupported checkpoint {} for {runtime} task {}",
+                self.name,
+                self.use_case
+            ),
+        };
+        if !valid_source_component(&self.name) || self.size_bytes == 0 {
+            bail!("invalid checkpoint: {}", self.name);
         }
-        if !matches!(
-            self.use_case.as_str(),
-            "vision.detect" | "vision.segment" | "vision.depth"
-        ) {
-            bail!("unsupported vision checkpoint task: {}", self.use_case);
-        }
+        let stem = filename_stem(&self.name);
+        let profile_id = self.profile_id.clone().unwrap_or_else(|| {
+            if runtime == SYSTEMONE_RUNTIME_ID {
+                stem.to_ascii_lowercase().replace('_', "-")
+            } else {
+                stem.to_owned()
+            }
+        });
         validated_model_manifest(
             RawModelManifest {
-                profile_id: self
-                    .profile_id
-                    .as_deref()
-                    .unwrap_or_else(|| filename_stem(&self.name))
-                    .into(),
+                profile_id,
                 model_id: self.model_id.clone(),
-                runtime_id: "vision-foundation".into(),
+                runtime_id: runtime.into(),
                 min_ram_gb: self.min_ram_gb,
                 use_cases: vec![self.use_case.clone()],
                 specializations: self.specializations.clone(),
                 artifact: Some(ManifestArtifact {
                     role: "model".into(),
                     url: format!("{release}/{}", self.name),
-                    filename: "model.pt".into(),
+                    filename: filename.into(),
                     sha256: self.sha256.clone(),
                     size_bytes: self.size_bytes,
                 }),
@@ -744,15 +757,18 @@ pub(crate) fn pinned_manifests(
                 .map(|(_, manifest)| manifest),
         );
     }
-    if let Some(Discovery::Vision { release, assets }) = runtimes
-        .runtimes
-        .get("vision-foundation")
-        .and_then(|r| r.discovery.as_ref())
-    {
-        let pinned: HashSet<_> = manifests.iter().map(|m| m.profile_id.clone()).collect();
+    let pinned: HashSet<_> = manifests.iter().map(|m| m.profile_id.clone()).collect();
+    let mut release_ids = HashSet::new();
+    for runtime in runtimes.runtimes.values() {
+        let Some(Discovery::Release { release, assets }) = &runtime.discovery else {
+            continue;
+        };
         for asset in assets {
-            let manifest = asset.manifest(release)?;
+            let manifest = asset.manifest(&runtime.runtime_id, release)?;
             if !pinned.contains(&manifest.profile_id) {
+                if !release_ids.insert(manifest.profile_id.clone()) {
+                    bail!("conflicting release profile: {}", manifest.profile_id);
+                }
                 manifests.push(manifest);
             }
         }
@@ -1661,16 +1677,19 @@ fn parse_runtime_manifest_json_bytes(data: &[u8]) -> Result<RuntimeManifest> {
     match (manifest.runtime_id.as_str(), &manifest.discovery) {
         (_, None) => {}
         (WHISPER_RUNTIME_ID, Some(Discovery::Whisper(rule))) => rule.validate()?,
-        ("vision-foundation", Some(Discovery::Vision { release, assets })) => {
+        (
+            runtime @ ("vision-foundation" | SYSTEMONE_RUNTIME_ID),
+            Some(Discovery::Release { release, assets }),
+        ) => {
             let url = reqwest::Url::parse(release).context("invalid discovery.release")?;
             if url.scheme() != "https" || url.query().is_some() || url.fragment().is_some() {
                 bail!("discovery.release must be an HTTPS URL without a query or fragment");
             }
             let mut ids = HashSet::new();
             for asset in assets {
-                let id = asset.manifest(release)?.profile_id;
+                let id = asset.manifest(runtime, release)?.profile_id;
                 if !ids.insert(id.clone()) {
-                    bail!("duplicate vision profile: {id}");
+                    bail!("duplicate {runtime} profile: {id}");
                 }
             }
         }
@@ -3193,14 +3212,8 @@ mod tests {
 
     #[test]
     fn validates_profile_library_model_manifests() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
-        for entry in std::fs::read_dir(&dir).expect("read profile library model manifests") {
-            let path = entry.expect("read profile library model entry").path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                continue;
-            }
-            let manifest = read_model_manifest_path(&path)
-                .expect("profile library model manifest should be valid");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests");
+        for manifest in load_pinned_manifests(std::slice::from_ref(&dir)).unwrap() {
             if manifest.runtime_id == SYSTEMONE_RUNTIME_ID {
                 assert_eq!(manifest.use_cases, ["language.classify"]);
             } else {
@@ -3225,16 +3238,14 @@ mod tests {
             assert!(manifest_disk_size_gb(&manifest) > 0.0);
         }
 
-        let use_cases: HashSet<_> = list_catalog_profiles_in_dirs(
-            vec![dir.parent().unwrap().to_owned()],
-            &HashMap::new(),
-            &shipped_runtimes(),
-        )
-        .unwrap()
-        .into_iter()
-        .flat_map(|profile| profile.use_cases)
-        .collect();
+        let use_cases: HashSet<_> =
+            list_catalog_profiles_in_dirs(vec![dir], &HashMap::new(), &shipped_runtimes())
+                .unwrap()
+                .into_iter()
+                .flat_map(|profile| profile.use_cases)
+                .collect();
         assert!(use_cases.contains("language.extract"));
+        assert!(use_cases.contains("language.classify"));
         assert!(use_cases.contains("vision.describe"));
         assert!(use_cases.contains("vision.depth"));
     }
@@ -3286,7 +3297,7 @@ mod tests {
     }
 
     #[test]
-    fn vision_release_preserves_profile_ids_and_accepts_individual_pins() {
+    fn release_assets_preserve_profile_ids_and_accept_individual_pins() {
         let dir = tempfile::tempdir().unwrap();
         let models = dir.path().join("models");
         std::fs::create_dir(&models).unwrap();
@@ -3294,17 +3305,43 @@ mod tests {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
             dir.path().to_owned(),
         ];
-        for (id, name, task) in [
-            ("yolo26n", "yolo26n.pt", "vision.detect"),
-            ("sam2.1-tiny-ultralytics", "sam2.1_t.pt", "vision.segment"),
-            ("yolo26n-depth", "yolo26n-depth.pt", "vision.depth"),
+        for (id, name, runtime, task, filename) in [
+            (
+                "yolo26n",
+                "yolo26n.pt",
+                "vision-foundation",
+                "vision.detect",
+                "model.pt",
+            ),
+            (
+                "sam2.1-tiny-ultralytics",
+                "sam2.1_t.pt",
+                "vision-foundation",
+                "vision.segment",
+                "model.pt",
+            ),
+            (
+                "yolo26n-depth",
+                "yolo26n-depth.pt",
+                "vision-foundation",
+                "vision.depth",
+                "model.pt",
+            ),
+            (
+                "elephant-1-q4-k-m",
+                "elephant-1-Q4_K_M.gguf",
+                SYSTEMONE_RUNTIME_ID,
+                "language.classify",
+                "model.gguf",
+            ),
         ] {
             let manifest = find_model_manifest_in_dirs(id, dirs.clone())
                 .unwrap()
                 .unwrap();
-            assert_eq!(manifest.runtime_id, "vision-foundation");
+            assert_eq!(manifest.runtime_id, runtime);
             assert_eq!(manifest.use_cases, [task]);
-            assert_eq!(manifest.artifacts[0].filename, "model.pt");
+            assert_eq!(manifest.artifacts.len(), 1);
+            assert_eq!(manifest.artifacts[0].filename, filename);
             assert!(manifest.artifacts[0].url.ends_with(&format!("/{name}")));
             assert!(manifest_disk_size_gb(&manifest) > 0.0);
         }
@@ -3352,9 +3389,9 @@ mod tests {
 
     #[test]
     fn profile_library_does_not_duplicate_same_runtime_artifacts() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests/models");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests");
         let mut profiles_by_signature: HashMap<String, Vec<String>> = HashMap::new();
-        for manifest in load_pinned_manifests(&[dir.parent().unwrap().to_owned()]).unwrap() {
+        for manifest in load_pinned_manifests(&[dir]).unwrap() {
             let mut artifacts = manifest
                 .artifacts
                 .iter()

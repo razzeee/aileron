@@ -239,14 +239,13 @@ def main():
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
             catalog = Path(env["AILERON_MANIFEST_DIRS"])
-            (catalog / "models").mkdir()
-            shutil.copy2(source.parent / "manifests/models/elephant-1-q4-k-m.json", catalog / "models")
+            runtime = json.loads((source.parent / "manifests/runtimes/systemone.json").read_text())
+            runtime["images"] = {"cpu": "localhost/systemone:cpu"}
             (catalog / "runtimes").mkdir()
-            (catalog / "runtimes/systemone.json").write_text(json.dumps({
-                "runtime_id": "systemone", "images": {"cpu": "localhost/systemone:cpu"}
-            }))
-            (data / "models").mkdir()
-            (data / "models/elephant-1-q4-k-m").symlink_to(model_dir)
+            (catalog / "runtimes/systemone.json").write_text(json.dumps(runtime))
+            weights = data / "models/elephant-1-q4-k-m"
+            weights.mkdir(parents=True)
+            shutil.copyfile(model_dir / "model.gguf", weights / "model.gguf")
             (rootfs.parent / "localhost_systemone_cpu").symlink_to(classifier_rootfs)
         elif not args.latency_json:
             def get_info_response(interfaces):
