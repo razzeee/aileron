@@ -129,9 +129,24 @@ pub(crate) struct WhisperDiscovery {
     model_prefix: String,
     pub repository: String,
     filename: String,
+    #[serde(flatten)]
+    default: WhisperQuantization,
+    #[serde(default)]
+    quantization_overrides: Vec<WhisperOverride>,
+    transcription_only_suffixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WhisperOverride {
+    variants: Vec<String>,
+    #[serde(flatten)]
+    encoding: WhisperQuantization,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct WhisperQuantization {
     quantization: String,
     bytes_per_weight: f64,
-    transcription_only_suffixes: Vec<String>,
 }
 
 fn valid_source_component(s: &str) -> bool {
@@ -151,10 +166,30 @@ fn validate_hf_repository(repository: &str) -> Result<()> {
 }
 
 impl WhisperDiscovery {
+    fn encoding(&self, variant: &str) -> &WhisperQuantization {
+        self.quantization_overrides
+            .iter()
+            .find(|group| group.variants.iter().any(|name| name == variant))
+            .map_or(&self.default, |group| &group.encoding)
+    }
+
     pub(crate) fn filename(&self, variant: &str) -> String {
+        let quantization = &self.encoding(variant).quantization;
         self.filename
             .replace("{variant}", variant)
-            .replace("{quantization}", &self.quantization.to_ascii_lowercase())
+            .replace("{quantization}", &quantization.to_ascii_lowercase())
+    }
+
+    fn use_cases(&self, variant: &str) -> Vec<String> {
+        if self
+            .transcription_only_suffixes
+            .iter()
+            .any(|suffix| variant.ends_with(suffix))
+        {
+            vec!["speech.transcribe".into()]
+        } else {
+            WHISPER_USE_CASES.map(String::from).into()
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -168,8 +203,25 @@ impl WhisperDiscovery {
             bail!("discovery.model_prefix must include the publisher and model prefix");
         }
         validate_hf_repository(&self.repository)?;
-        if !valid_source_component(&self.quantization) || self.bytes_per_weight <= 0.0 {
-            bail!("invalid discovery quantization or bytes_per_weight");
+        let mut variants = HashSet::new();
+        for group in &self.quantization_overrides {
+            if group.variants.is_empty()
+                || group
+                    .variants
+                    .iter()
+                    .any(|variant| !valid_whisper_variant(variant) || !variants.insert(variant))
+            {
+                bail!("invalid or duplicate Whisper quantization override variant");
+            }
+        }
+        for encoding in std::iter::once(&self.default).chain(
+            self.quantization_overrides
+                .iter()
+                .map(|group| &group.encoding),
+        ) {
+            if !valid_source_component(&encoding.quantization) || encoding.bytes_per_weight <= 0.0 {
+                bail!("invalid discovery quantization or bytes_per_weight");
+            }
         }
         if !self.filename.contains("{variant}")
             || !valid_source_component(&self.filename("variant"))
@@ -181,6 +233,13 @@ impl WhisperDiscovery {
         }
         Ok(())
     }
+}
+
+fn valid_whisper_variant(variant: &str) -> bool {
+    !variant.is_empty()
+        && variant
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -483,10 +542,7 @@ impl RuntimeManifestStore {
         let variant = model.name.strip_prefix(&rule.model_prefix)?;
         (model.architecture.as_deref() == Some("whisper")
             && crate::llmfit_metadata::pipeline_tag(model) == Some("automatic-speech-recognition")
-            && !variant.is_empty()
-            && variant
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')))
+            && valid_whisper_variant(variant))
         .then_some((rule, variant))
     }
 
@@ -1126,17 +1182,19 @@ fn generated_catalog_profile_from_model(
 ) -> Option<CatalogProfileInfo> {
     let runtime_id = generated_profile_runtime_id(model, runtimes)?;
     let profile_id = generated_llmfit_profile_id(model, runtimes)?;
-    let whisper = runtimes.whisper_model(model);
+    let whisper = runtimes
+        .whisper_model(model)
+        .map(|(rule, variant)| rule.encoding(variant));
     let quantization = runtimes.model_quantization(model);
-    let estimated_gb = if let Some((rule, _)) = whisper {
-        model.params_b() * rule.bytes_per_weight
+    let estimated_gb = if let Some(encoding) = whisper {
+        model.params_b() * encoding.bytes_per_weight
     } else {
         model.estimate_disk_gb(quantization)
     };
     let disk_size_gb = estimated_gb * 1e9 / 1_073_741_824.0;
     let use_cases = generated_llmfit_use_cases(model, runtimes, &[]);
     Some(CatalogProfileInfo {
-        quantization_override: whisper.map(|(rule, _)| rule.quantization.clone()),
+        quantization_override: whisper.map(|encoding| encoding.quantization.clone()),
         gguf: (model.format == ModelFormat::Gguf).then(|| GgufDownload {
             quant: Some(quantization.to_owned()),
             ..Default::default()
@@ -1223,8 +1281,8 @@ fn generated_llmfit_profile_id(
     model: &LlmModel,
     runtimes: &RuntimeManifestStore,
 ) -> Option<String> {
-    if let Some((rule, _)) = runtimes.whisper_model(model) {
-        return short_model_id(&model.name, &rule.quantization);
+    if let Some((rule, variant)) = runtimes.whisper_model(model) {
+        return short_model_id(&model.name, &rule.encoding(variant).quantization);
     }
     let quantization = runtimes.model_quantization(model);
     if model.name.trim().is_empty() || quantization.trim().is_empty() {
@@ -1255,15 +1313,7 @@ fn generated_llmfit_use_cases(
     artifacts: &[ManifestArtifact],
 ) -> Vec<String> {
     if let Some((rule, variant)) = runtimes.whisper_model(model) {
-        return if rule
-            .transcription_only_suffixes
-            .iter()
-            .any(|suffix| variant.ends_with(suffix))
-        {
-            vec!["speech.transcribe".into()]
-        } else {
-            WHISPER_USE_CASES.map(String::from).into()
-        };
+        return rule.use_cases(variant);
     }
     if let Some(group) = runtimes.llama_override(model) {
         return group.use_cases.clone();
@@ -3153,6 +3203,49 @@ mod tests {
     }
 
     #[test]
+    fn whisper_variants_select_published_files_and_speech_tasks() {
+        let runtimes = shipped_runtimes();
+        let medium = crate::llmfit_metadata::find("openai/whisper-medium").unwrap();
+        let (rule, _) = runtimes.whisper_model(medium).unwrap();
+        for variant in ["tiny", "tiny.en", "base", "base.en", "small", "small.en"] {
+            assert_eq!(rule.filename(variant), format!("ggml-{variant}-q5_1.bin"));
+            assert_eq!(rule.encoding(variant).bytes_per_weight, 0.75);
+            if variant.ends_with(".en") {
+                assert_eq!(rule.use_cases(variant), ["speech.transcribe"]);
+            } else {
+                assert_eq!(rule.use_cases(variant), WHISPER_USE_CASES);
+            }
+        }
+        assert_eq!(rule.filename("medium.en"), "ggml-medium.en-q5_0.bin");
+        assert_eq!(rule.use_cases("medium.en"), ["speech.transcribe"]);
+        assert_eq!(rule.filename("large-v2"), "ggml-large-v2-q5_0.bin");
+    }
+
+    #[test]
+    fn whisper_override_controls_catalog_lookup_and_disk_estimate() {
+        // Exercise the override with a model in llmfit's embedded ASR catalog.
+        let mut runtimes = shipped_runtimes();
+        let runtime = runtimes.runtimes.get_mut(WHISPER_RUNTIME_ID).unwrap();
+        let Some(Discovery::Whisper(rule)) = &mut runtime.discovery else {
+            panic!("missing Whisper discovery");
+        };
+        rule.quantization_overrides[0]
+            .variants
+            .push("medium".into());
+        let id = "whisper-medium-q5-1";
+        let model = find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
+        let profile = generated_catalog_profile_from_model(model, &runtimes).unwrap();
+        assert_eq!(profile.profile_id, id);
+        assert_eq!(profile.quantization_override.as_deref(), Some("Q5_1"));
+        assert_eq!(
+            profile.disk_size_gb,
+            model.params_b() * 0.75 * 1e9 / 1_073_741_824.0
+        );
+        let (rule, variant) = runtimes.whisper_model(model).unwrap();
+        assert_eq!(rule.filename(variant), "ggml-medium-q5_1.bin");
+    }
+
+    #[test]
     fn whisper_runtime_controls_discovery_without_model_manifests() {
         let model = crate::llmfit_metadata::find("openai/whisper-medium").unwrap();
         assert!(
@@ -3187,6 +3280,18 @@ mod tests {
             ("filename", serde_json::json!("same.bin")),
             ("repository", serde_json::json!("example/../speech")),
             ("bytes_per_weight", serde_json::json!(0)),
+            (
+                "quantization_overrides",
+                serde_json::json!([{
+                    "variants": ["tiny", "tiny"], "quantization": "Q5_1", "bytes_per_weight": 0.75
+                }]),
+            ),
+            (
+                "quantization_overrides",
+                serde_json::json!([{
+                    "variants": ["tiny"], "quantization": "Q5_1", "bytes_per_weight": 0
+                }]),
+            ),
         ] {
             let mut bad = data.clone();
             bad["discovery"][field] = invalid;
