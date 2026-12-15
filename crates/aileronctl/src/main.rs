@@ -1,5 +1,6 @@
 use std::process::ExitCode;
 
+use aileron_varlink::models::{ErrorKind, VarlinkClient, VarlinkClientInterface};
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -13,10 +14,35 @@ struct Cli {
 enum Command {
     /// Check the local Aileron setup without downloading or running a model.
     Doctor,
+    /// Fetch Hugging Face metadata online and print a pinned model manifest as JSON.
+    ExportManifest { profile_id: String },
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::ExportManifest { profile_id } => {
+            let conn = match aileron_ipc::client::connect() {
+                Ok(conn) => conn,
+                Err(error) => {
+                    eprintln!("Cannot connect to aileron-daemon: {error}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match VarlinkClient::new(conn).export_manifest(profile_id).call() {
+                Ok(reply) => {
+                    println!("{}", reply.manifest);
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    if let ErrorKind::InstallFailed(Some(args)) = error.kind() {
+                        eprintln!("Cannot export {}: {}", args.profile_id, args.reason);
+                    } else {
+                        eprintln!("Cannot export manifest: {error}");
+                    }
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Command::Doctor => {
             let report = aileronctl::doctor();
             print!("{}", report.text);

@@ -122,6 +122,9 @@ method PruneUnusedModels() -> (removed: []string)
 
 method ListCatalog() -> (profiles: []CatalogProfileInfo)
 
+# Resolve discovery metadata online without installing the profile.
+method ExportManifest(profile_id: string) -> (manifest: string)
+
 type InstallProgress (
     profile_id: string,
     bytes_pulled: int,
