@@ -224,7 +224,16 @@ A single text GGUF defaults to the `llama-cpp` runtime, the
 requirements on the user's machine. See the [runtime manifests](../manifests/runtimes)
 for the image references that each runtime ID selects.
 
-When upgrading the catalog, remove retired upstream files from `/usr/share/aileron/manifests/models/`. A remaining file such as `elephant-1-q4-k-m.json` overrides the runtime's pin. Keep deliberate distribution overrides and leave downloaded models in each user's store.
+When upgrading the catalog, update the runtime manifests before removing
+retired files from `/usr/share/aileron/manifests/models/`. If you maintain
+your own `systemone.json`, copy the `discovery` section from the
+[upstream manifest](../manifests/runtimes/systemone.json) and keep your
+image references. You can then remove `elephant-1-q4-k-m.json` or keep it
+to override the runtime's pin. Without either definition, the daemon cannot
+list Elephant even if you package its weights.
+
+Keep deliberate distribution overrides and leave downloaded models in each
+user's store.
 
 If a distro chooses to ship model weights directly, install them under `/usr/lib/aileron/models/<model-id>/` only when the model license, redistribution terms, package size, and update policy are acceptable. Each file must match the installed filename and checksum in a runtime release or an explicit model manifest under `/usr/share/aileron/manifests/models/`.
 
