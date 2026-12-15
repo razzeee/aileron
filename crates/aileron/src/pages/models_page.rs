@@ -481,7 +481,7 @@ fn append_library_page(lists: &ModelLists, offset: usize) {
         let row = ActionRow::new();
         row.set_title("No profiles found");
         row.set_subtitle(
-            "Install llmfit-backed model manifests under a manifests/models directory.",
+            "Aileron finds profiles automatically. Check that the runtime manifests are installed.",
         );
         library.append(&row);
         return;

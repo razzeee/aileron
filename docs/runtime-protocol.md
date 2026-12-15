@@ -42,8 +42,10 @@ an app, use the [desktop portal](app-developer-guide.md).
    runs whisper.cpp and returns transcript text. The app receives the text
    through the portal without knowing which engine produced it.
 
-If you're adding model weights that an existing runtime already supports,
-you only need a [model manifest](distro-packaging.md), not another adapter.
+If an existing runtime supports your model, check the Profile Library first.
+Aileron discovers profiles automatically from runtime manifests and llmfit
+metadata. Distributors can [add or override a profile](distro-packaging.md)
+with a model manifest without writing another adapter.
 
 ## Start an adapter
 
