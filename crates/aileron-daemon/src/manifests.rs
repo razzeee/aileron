@@ -2841,6 +2841,16 @@ mod tests {
         assert!(profile.disk_size_gb > 0.0);
     }
 
+    fn test_projector() -> ManifestArtifact {
+        ManifestArtifact {
+            role: "mmproj".into(),
+            filename: "mmproj.gguf".into(),
+            url: "https://example.invalid/mmproj-F16.gguf".into(),
+            sha256: "b".repeat(64),
+            size_bytes: 819_395_232,
+        }
+    }
+
     #[test]
     fn discovered_vision_tasks_need_both_vision_metadata_and_a_projector() {
         let mut runtimes = shipped_runtimes();
@@ -2856,13 +2866,7 @@ mod tests {
                 .all(|task| task.starts_with("language."))
         );
 
-        artifacts.push(ManifestArtifact {
-            role: "mmproj".into(),
-            filename: "mmproj.gguf".into(),
-            url: "https://example.invalid/mmproj-F16.gguf".into(),
-            sha256: "b".repeat(64),
-            size_bytes: 819_395_232,
-        });
+        artifacts.push(test_projector());
         let vision = generated_llmfit_model_manifest(id, artifacts.clone(), &runtimes).unwrap();
         assert_eq!(&vision.use_cases[..text.use_cases.len()], text.use_cases);
         assert_eq!(
@@ -3036,6 +3040,54 @@ mod tests {
                 profile.use_cases
             );
         }
+    }
+
+    fn redundant_llama_override(model: &LlmModel, runtimes: &RuntimeManifestStore) -> bool {
+        let defaults = RuntimeManifestStore::default();
+        let tasks = |store: &RuntimeManifestStore, artifacts: &[ManifestArtifact]| {
+            generated_llmfit_use_cases(model, store, artifacts)
+                .into_iter()
+                .collect::<HashSet<_>>()
+        };
+        let pins_source = runtimes.gguf_source(model).is_some_and(|pin| {
+            !matches!(model.gguf_sources.as_slice(), [source] if source.repo == pin.repository)
+        });
+        let projector = [test_projector()];
+        tasks(runtimes, &[]) == tasks(&defaults, &[])
+            && tasks(runtimes, &projector) == tasks(&defaults, &projector)
+            && !pins_source
+            && runtimes.model_quantization(model) == defaults.model_quantization(model)
+            && runtimes.requires_projector(model) == defaults.requires_projector(model)
+            && runtimes.prefers_projector(model) == defaults.prefers_projector(model)
+    }
+
+    #[test]
+    fn shipped_llama_overrides_change_tasks_or_download_constraints() {
+        let runtimes = shipped_runtimes();
+        let Some(Discovery::Llama { task_overrides }) =
+            &runtimes.runtimes[LLAMA_RUNTIME_ID].discovery
+        else {
+            return;
+        };
+        for id in task_overrides.iter().flat_map(|group| &group.models) {
+            let model = crate::llmfit_metadata::find(id).expect(id);
+            assert!(runtimes.llama_override(model).is_some(), "{id}");
+            assert!(
+                !redundant_llama_override(model, &runtimes),
+                "redundant llama.cpp task override for {id}: llmfit already infers the same tasks"
+            );
+        }
+    }
+
+    #[test]
+    fn multilingual_metadata_can_make_a_translation_override_redundant() {
+        let runtimes = shipped_runtimes();
+        let mut model = crate::llmfit_metadata::find("Qwen/Qwen2.5-14B-Instruct")
+            .unwrap()
+            .clone();
+        assert!(!redundant_llama_override(&model, &runtimes));
+        model.languages = vec!["en".into(), "fr".into()];
+        assert!(redundant_llama_override(&model, &runtimes));
     }
 
     #[test]
