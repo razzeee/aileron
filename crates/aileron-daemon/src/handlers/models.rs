@@ -2146,6 +2146,14 @@ struct HfSibling {
     lfs: Option<HfLfs>,
 }
 
+impl HfSibling {
+    fn has_checksum(&self) -> bool {
+        self.lfs
+            .as_ref()
+            .is_some_and(|lfs| manifests::validate_sha256(&lfs.sha256).is_ok())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct HfLfs {
     #[serde(alias = "oid")]
@@ -2269,7 +2277,8 @@ async fn install_generated_llmfit_manifest(
     let model = manifests::find_generated_llmfit_catalog_model(profile_id, &runtimes)
         .ok_or_else(|| anyhow::anyhow!("manifest not found"))?;
     install_resolved_profile(state, profile_id, async {
-        let (repo, artifacts) = resolve_llmfit_hf_artifacts(model, &runtimes).await?;
+        let (repo, artifacts) =
+            resolve_llmfit_hf_artifacts(model, &runtimes, fetch_hf_model_info).await?;
         let manifest =
             manifests::generated_llmfit_model_manifest(profile_id, artifacts, &runtimes)?;
         Ok((manifest, InstallOrigin::Discovered(repo)))
@@ -2280,19 +2289,27 @@ async fn install_generated_llmfit_manifest(
 async fn resolve_llmfit_hf_artifacts(
     model: &llmfit_core::LlmModel,
     runtimes: &manifests::RuntimeManifestStore,
+    mut fetch: impl AsyncFnMut(&str) -> anyhow::Result<HfModelInfo>,
 ) -> anyhow::Result<(String, Vec<ManifestArtifact>)> {
+    let prefer_projector = runtimes.prefers_projector(model);
+    let mut fallback = None;
     let mut last_error = None;
     for repo in discovery_repos(model, runtimes) {
-        let result = match fetch_hf_model_info(repo).await {
+        let result = match fetch(repo).await {
             Ok(info) => discovery_artifacts(model, repo, &info, runtimes, None),
             Err(error) => Err(error),
         };
         match result {
+            Ok(artifacts) if prefer_projector && !artifacts.iter().any(|a| a.role == "mmproj") => {
+                fallback.get_or_insert_with(|| (repo.to_owned(), artifacts));
+            }
             Ok(artifacts) => return Ok((repo.to_owned(), artifacts)),
             Err(error) => last_error = Some(error),
         }
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("{} has no source repositories", model.name)))
+    fallback.ok_or_else(|| {
+        last_error.unwrap_or_else(|| anyhow::anyhow!("{} has no source repositories", model.name))
+    })
 }
 
 fn discovery_artifacts(
@@ -2459,7 +2476,7 @@ fn select_hf_model_files<'a>(
 fn select_hf_mmproj_file(siblings: &[HfSibling]) -> anyhow::Result<Option<&HfSibling>> {
     let mut candidates = siblings
         .iter()
-        .filter(|sibling| sibling.lfs.is_some())
+        .filter(|sibling| sibling.has_checksum())
         .filter(|sibling| {
             let filename = sibling.rfilename.to_ascii_lowercase();
             filename.ends_with(".gguf") && filename.contains("mmproj")
@@ -2477,7 +2494,7 @@ fn select_hf_mmproj_file(siblings: &[HfSibling]) -> anyhow::Result<Option<&HfSib
 }
 
 fn is_model_gguf_candidate(sibling: &HfSibling) -> bool {
-    if sibling.lfs.is_none() {
+    if !sibling.has_checksum() {
         return false;
     }
     let filename = sibling.rfilename.to_ascii_lowercase();
@@ -6100,6 +6117,72 @@ mod tests {
             cluster_mode: false,
             cluster_node_count: 1,
             cluster_node_gpu_counts: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn discovery_prefers_a_complete_vision_source_only_for_inferred_vision() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        let mut model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct")
+            .unwrap()
+            .clone();
+        model.quantization = "Q4_K_M".into();
+        let source = model.gguf_sources[0].clone();
+        model.gguf_sources = ["first", "invalid", "second", "last"]
+            .map(|repo| {
+                let mut source = source.clone();
+                source.repo = repo.into();
+                source
+            })
+            .into();
+        let weights = hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 100);
+        let mut projector = hf_sibling("mmproj-F16.gguf", &"b".repeat(64), 20);
+        let (repo, artifacts) = resolve_llmfit_hf_artifacts(&model, &runtimes, async |repo| {
+            let siblings = match repo {
+                "first" => vec![weights.clone()],
+                "invalid" => vec![hf_sibling("model-Q4_K_M.gguf", "", 100), projector.clone()],
+                "second" => vec![weights.clone(), projector.clone()],
+                _ => panic!("should stop at the complete source"),
+            };
+            Ok(HfModelInfo {
+                sha: format!("{repo}-rev"),
+                siblings,
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(repo, "second");
+        assert_eq!(artifacts.len(), 2);
+        assert!(
+            artifacts
+                .iter()
+                .all(|a| a.url.contains("/second/resolve/second-rev/"))
+        );
+
+        projector.lfs.as_mut().unwrap().sha256.clear();
+        let mut overridden = model.clone();
+        overridden.name = "Qwen/Qwen2.5-14B-Instruct".into();
+        let mut text = model.clone();
+        text.capabilities.clear();
+        for (candidate, expected_requests) in [(&model, 4), (&overridden, 1), (&text, 1)] {
+            let mut requests = 0;
+            let (repo, artifacts) =
+                resolve_llmfit_hf_artifacts(candidate, &runtimes, async |repo| {
+                    requests += 1;
+                    anyhow::ensure!(repo != "last", "unavailable");
+                    Ok(HfModelInfo {
+                        sha: repo.into(),
+                        siblings: vec![weights.clone(), projector.clone()],
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(repo, "first");
+            assert_eq!(artifacts.len(), 1);
+            assert_eq!(requests, expected_requests);
         }
     }
 

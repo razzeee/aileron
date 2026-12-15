@@ -458,6 +458,10 @@ impl RuntimeManifestStore {
         self.llama_override(model)?.gguf.as_ref()
     }
 
+    pub(crate) fn prefers_projector(&self, model: &LlmModel) -> bool {
+        model.capabilities.contains(&Capability::Vision) && self.llama_override(model).is_none()
+    }
+
     pub(crate) fn model_quantization<'a>(&'a self, model: &'a LlmModel) -> &'a str {
         self.gguf_source(model)
             .map_or(&model.quantization, |source| &source.quantization)
