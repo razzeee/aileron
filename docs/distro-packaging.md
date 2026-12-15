@@ -195,7 +195,11 @@ For matching llmfit speech recognition models, Aileron strips `model_prefix`
 to get `{variant}` and lowercases `{quantization}` in the download filename.
 For example, `openai/whisper-medium` selects `ggml-medium-q5_0.bin` from
 `ggerganov/whisper.cpp`. The runtime reads the installed file as `model.bin`.
-`bytes_per_weight` estimates disk usage offline. Downloads use the size and
+`quantization` and `bytes_per_weight` set the default encoding and offline
+disk estimate. Each optional `quantization_overrides` group replaces both
+values for its exact `variants`. Tiny, Base and Small, including their `.en`
+variants, use Q5_1 instead of Q5_0. Only variants present in llmfit's speech
+recognition catalog appear automatically. Downloads use the size and
 checksum reported for the selected revision. Variants matching
 `transcription_only_suffixes` do not offer translation.
 

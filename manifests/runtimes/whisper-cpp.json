@@ -6,6 +6,13 @@
     "filename": "ggml-{variant}-{quantization}.bin",
     "quantization": "Q5_0",
     "bytes_per_weight": 0.6875,
+    "quantization_overrides": [
+      {
+        "variants": ["tiny", "tiny.en", "base", "base.en", "small", "small.en"],
+        "quantization": "Q5_1",
+        "bytes_per_weight": 0.75
+      }
+    ],
     "transcription_only_suffixes": [
       "turbo",
       ".en"
