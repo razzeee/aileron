@@ -1,5 +1,16 @@
 {
   "runtime_id": "systemone",
+  "discovery": {
+    "release": "https://huggingface.co/waseigo/elephant-1-decision-GGUF/resolve/6494b79c57cdac75edccf3661889975618175b3b",
+    "assets": [
+      {
+        "name": "elephant-1-Q4_K_M.gguf",
+        "use_case": "language.classify",
+        "sha256": "5bc2a8f7c707da1680b49a3984a762478733f894eb38c9b4d07babf2f0004b6a",
+        "size_bytes": 5629111648
+      }
+    ]
+  },
   "images": {
     "cpu": "ghcr.io/razzeee/aileron-runtime-systemone:cpu@sha256:efdf87d6e03e593755f795240546af0247961b7ebf98c580bff1cabea6617a56",
     "cuda": "ghcr.io/razzeee/aileron-runtime-systemone:cuda@sha256:668c177dfd335b631f96459b97f2ae9b8b8459b2032bacd8de9bb69724f390ac",

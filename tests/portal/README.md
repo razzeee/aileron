@@ -19,7 +19,8 @@ GLib 2.88 or newer is also required. Nothing is installed into system directorie
 
 For a local CPU classification check, add `--systemone MODEL_DIR ROOTFS` to the stack command.
 `MODEL_DIR` must contain the pinned Elephant `model.gguf`; `ROOTFS` must be the unpacked
-System One CPU image. This exercises manifest installation, automatic assignment and all
+System One CPU image. Set `TMPDIR` to a filesystem with room for a temporary
+copy of the weights (5.3 GiB). This exercises manifest installation, automatic assignment and all
 three decision types through the public portal. The test waits up to six minutes
 for a portal response in this mode. Set `XDP_DBUS_TIMEOUT` in milliseconds to
 change the client timeout. The daemon has a separate startup limit.
