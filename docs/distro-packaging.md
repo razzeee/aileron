@@ -149,8 +149,23 @@ and `vision.ocr` if llmfit lists the `vision` capability and the selected
 revision supplies a projector with a checksum. An explicit task list still
 takes precedence.
 
-To pin the weights, ship a manifest with the file's SHA-256 checksum.
-Set `use_cases` in that manifest to override the default tasks.
+To pin a profile from llmfit discovery, run `aileronctl` against a running
+daemon with your distribution's runtime manifests:
+
+```sh
+aileronctl export-manifest whisper-medium-q5-0 > whisper-medium-q5-0.json
+```
+
+This command asks the daemon to look up Hugging Face metadata online.
+It resolves the current catalog selection, even if an older revision is
+installed. It downloads no weights and changes no installations. The JSON
+on standard output includes commit-specific URLs, SHA-256 checksums, sizes,
+installed filenames and roles for all files, including shards and projectors.
+It also records the resolved tasks and runtime options.
+
+Review the output, then ship it under `/usr/share/aileron/manifests/models/`.
+Edit `use_cases` to override the resolved tasks. To refresh a pin, run the
+command against a catalog without the existing pin for that profile ID.
 
 To change tasks without pinning weights, use `discovery.task_overrides`
 in the [llama.cpp runtime manifest](../manifests/runtimes/llama-cpp.json).

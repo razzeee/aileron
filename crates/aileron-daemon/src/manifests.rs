@@ -284,7 +284,7 @@ fn valid_whisper_variant(variant: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct ModelManifest {
     pub profile_id: String,
     pub model_id: String,
@@ -308,7 +308,7 @@ pub struct ModelManifest {
     pub artifacts: Vec<ManifestArtifact>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct ManifestArtifact {
     #[serde(default)]
     pub role: String,

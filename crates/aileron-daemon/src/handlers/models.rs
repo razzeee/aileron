@@ -21,11 +21,11 @@ use crate::state::{
 };
 use aileron_varlink::aileron_Models::{
     Call_AssignUseCase, Call_CancelInstall, Call_CheckModelUpdate,
-    Call_CountInstalledRuntimeImages, Call_DeleteProfile, Call_InstallManifest,
-    Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls, Call_ListRuntimeImages,
-    Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages, Call_RemoveRuntimeImage,
-    Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents,
-    InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage,
+    Call_CountInstalledRuntimeImages, Call_DeleteProfile, Call_ExportManifest,
+    Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
+    Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
+    Call_RemoveRuntimeImage, Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo,
+    FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage,
     RuntimeImageCleanupError, RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore,
     VarlinkInterface,
 };
@@ -181,6 +181,22 @@ impl VarlinkInterface for ModelsHandler {
                 Err(error) => call.reply_install_failed(profile_id, error.to_string()),
             }
         })
+    }
+
+    fn export_manifest(
+        &self,
+        call: &mut dyn Call_ExportManifest,
+        profile_id: String,
+    ) -> varlink::Result<()> {
+        let result = self.rt.block_on(async {
+            let (runtimes, pinned) = model_update_catalog().context("Cannot load model catalog")?;
+            anyhow::ensure!(!pinned.contains(&profile_id), "Profile is already pinned");
+            export_discovered_manifest(&profile_id, &runtimes, fetch_hf_model_info).await
+        });
+        match result {
+            Ok(json) => call.reply(json),
+            Err(error) => call.reply_install_failed(profile_id, error.to_string()),
+        }
     }
 
     fn install_manifest(
@@ -2231,6 +2247,32 @@ async fn resolve_model_update(
             epoch,
         },
     }))
+}
+
+async fn export_discovered_manifest(
+    profile_id: &str,
+    runtimes: &manifests::RuntimeManifestStore,
+    mut fetch: impl AsyncFnMut(&str) -> anyhow::Result<HfModelInfo>,
+) -> anyhow::Result<String> {
+    let model = manifests::find_generated_llmfit_catalog_model(profile_id, runtimes)
+        .context("Unknown discovery profile")?;
+    let (_, artifacts) = resolve_llmfit_hf_artifacts(model, runtimes, async |repo| {
+        let info = fetch(repo).await?;
+        anyhow::ensure!(
+            info.sha.len() == 40 && info.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Expected a full Hugging Face commit hash"
+        );
+        Ok(info)
+    })
+    .await?;
+    anyhow::ensure!(
+        artifacts.iter().all(|a| a.size_bytes > 0),
+        "Missing artifact size"
+    );
+    let manifest = manifests::generated_llmfit_model_manifest(profile_id, artifacts, runtimes)?;
+    let json = serde_json::to_string_pretty(&manifest)?;
+    manifests::parse_model_manifest_json(&json)?;
+    Ok(json)
 }
 
 async fn install_generated_llmfit_manifest(
@@ -7778,6 +7820,137 @@ mod tests {
             cancel_requested: false,
             samples: std::collections::VecDeque::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn export_discovered_whisper_overrides_discovery_and_loads_packaged_weights() {
+        use sha2::{Digest, Sha256};
+
+        let id = "whisper-medium-q5-0";
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("catalog");
+        let dirs = vec![
+            catalog.clone(),
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ];
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(dirs.clone()).unwrap();
+        let weights = b"test weights";
+        let hash = hex_digest(&Sha256::digest(weights));
+        let json = export_discovered_manifest(id, &runtimes, async |repo| {
+            assert_eq!(repo, "ggerganov/whisper.cpp");
+            Ok(HfModelInfo {
+                sha: "a".repeat(40),
+                siblings: vec![hf_sibling(
+                    "ggml-medium-q5_0.bin",
+                    &hash,
+                    weights.len() as u64,
+                )],
+            })
+        })
+        .await
+        .unwrap();
+        let manifest = manifests::parse_model_manifest_json(&json).unwrap();
+        assert_eq!(manifest.profile_id, id);
+        assert_eq!(manifest.model_id, id);
+        assert_eq!(manifest.llmfit_model_id, "openai/whisper-medium");
+        assert_eq!(manifest.use_cases, manifests::WHISPER_USE_CASES);
+        let artifact = &manifest.artifacts[0];
+        assert_eq!(
+            artifact.url,
+            format!(
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/{}/ggml-medium-q5_0.bin",
+                "a".repeat(40)
+            )
+        );
+        assert_eq!(artifact.size_bytes, weights.len() as u64);
+        assert_eq!(artifact.sha256, hash);
+        std::fs::create_dir_all(catalog.join("models")).unwrap();
+        std::fs::write(catalog.join(format!("models/{id}.json")), json).unwrap();
+        let profiles =
+            manifests::list_catalog_profiles_in_dirs(dirs.clone(), &HashMap::new(), &runtimes)
+                .unwrap();
+        let matches: Vec<_> = profiles
+            .iter()
+            .filter(|p| p.llmfit_model_id == manifest.llmfit_model_id)
+            .collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].profile_id, id);
+        assert_eq!(matches[0].quantization_override, None);
+
+        let store = dir.path().join("weights");
+        std::fs::create_dir_all(store.join(id)).unwrap();
+        std::fs::write(store.join(id).join("model.bin"), weights).unwrap();
+        let loaded =
+            crate::profiles::ProfileStore::load_from_dirs(&dir.path().join("user"), &dirs, &store)
+                .unwrap();
+        let profile = loaded.get(id).unwrap();
+        assert_eq!(profile.source, "system");
+        assert_eq!(profile.use_cases, manifest.use_cases);
+    }
+
+    #[tokio::test]
+    async fn export_discovered_rejects_unpinned_metadata() {
+        let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
+        ])
+        .unwrap();
+        for (sha, size) in [("main".to_owned(), 42), ("a".repeat(40), 0)] {
+            let result = export_discovered_manifest("whisper-medium-q5-0", &runtimes, async |_| {
+                Ok(HfModelInfo {
+                    sha: sha.clone(),
+                    siblings: vec![hf_sibling("ggml-medium-q5_0.bin", &"b".repeat(64), size)],
+                })
+            })
+            .await;
+            assert!(result.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn export_discovered_vision_preserves_shards_and_projector() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct").unwrap();
+        let quant = runtimes.model_quantization(model);
+        let id = format!("qwen_qwen3-vl-2b-instruct-{}", quant.to_ascii_lowercase());
+        let json = export_discovered_manifest(&id, &runtimes, async |_| {
+            Ok(HfModelInfo {
+                sha: "b".repeat(40),
+                siblings: vec![
+                    hf_sibling(
+                        &format!("M-{quant}-00002-of-00002.gguf"),
+                        &"b".repeat(64),
+                        5,
+                    ),
+                    hf_sibling(
+                        &format!("M-{quant}-00001-of-00002.gguf"),
+                        &"a".repeat(64),
+                        3,
+                    ),
+                    hf_sibling("mmproj-F16.gguf", &"c".repeat(64), 7),
+                ],
+            })
+        })
+        .await
+        .unwrap();
+        let manifest = manifests::parse_model_manifest_json(&json).unwrap();
+        assert_eq!(manifest.profile_id, id);
+        assert_eq!(
+            manifest.runtime_options["MODEL_PATH"],
+            "/model/model-00001-of-00002.gguf"
+        );
+        assert_eq!(manifest.runtime_options["VISION_HANDLER"], "qwen3_vl");
+        assert!(manifest.use_cases.iter().any(|task| task == "vision.ocr"));
+        let files = manifest.artifacts;
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].role, "model");
+        assert_eq!(files[1].role, "model_shard_00002");
+        assert_eq!(files[2].role, "mmproj");
+        assert_eq!(files[2].filename, "mmproj.gguf");
+        assert!(
+            files
+                .iter()
+                .all(|file| file.url.contains(&format!("/resolve/{}/", "b".repeat(40))))
+        );
     }
 
     fn discovered_test_manifest() -> ModelManifest {
