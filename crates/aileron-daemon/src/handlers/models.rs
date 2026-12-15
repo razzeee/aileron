@@ -2220,20 +2220,10 @@ async fn resolve_model_update(
         (profile.clone(), state.current_profile_epoch(id))
     };
     let (runtimes, pinned) = model_update_catalog()?;
-    let repo = discovery_source(&profile, &pinned, &runtimes)
+    let (repo, model) = discovery_source(&profile, &pinned, &runtimes)
         .context("Only models installed through discovery can be updated.")?;
-    let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes)
-        .filter(|model| model.name == profile.llmfit_model_id)
-        .context("The installed model is no longer in the catalog.")?;
     let info = fetch_hf_model_info(repo).await?;
-    let artifacts = discovery_artifacts(
-        model,
-        repo,
-        &info,
-        &runtimes,
-        profile.installed_quant(None).as_deref(),
-    )?;
-    let manifest = manifests::generated_llmfit_model_manifest(id, artifacts, &runtimes)?;
+    let manifest = model_update_manifest(&profile, model, repo, &info, &runtimes)?;
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
     }
@@ -2273,6 +2263,21 @@ async fn export_discovered_manifest(
     let json = serde_json::to_string_pretty(&manifest)?;
     manifests::parse_model_manifest_json(&json)?;
     Ok(json)
+}
+
+fn model_update_manifest(
+    profile: &Profile,
+    model: &llmfit_core::LlmModel,
+    repo: &str,
+    info: &HfModelInfo,
+    runtimes: &manifests::RuntimeManifestStore,
+) -> anyhow::Result<ModelManifest> {
+    let quant = profile.installed_quant(None);
+    let artifacts = discovery_artifacts(model, repo, info, runtimes, quant.as_deref())?;
+    let mut manifest =
+        manifests::generated_manifest_for_model(model, &profile.profile_id, artifacts, runtimes)?;
+    manifest.model_id.clone_from(&profile.model_id);
+    Ok(manifest)
 }
 
 async fn install_generated_llmfit_manifest(
@@ -7969,6 +7974,128 @@ mod tests {
     }
 
     #[test]
+    fn installed_gguf_survives_a_changed_default_quantization() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let current = "qwen_qwen2.5-7b-instruct-q4_k_m";
+        let model = manifests::find_generated_llmfit_catalog_model(current, &runtimes).unwrap();
+        let repo = discovery_repos(model, &runtimes)[0];
+        let info = HfModelInfo {
+            sha: "revision".into(),
+            siblings: vec![
+                hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 100),
+                hf_sibling("model-Q8_0.gguf", &"b".repeat(64), 200),
+            ],
+        };
+        let artifacts = discovery_artifacts(model, repo, &info, &runtimes, Some("Q8_0")).unwrap();
+        let mut manifest =
+            manifests::generated_llmfit_model_manifest(current, artifacts, &runtimes).unwrap();
+        let id = "qwen_qwen2.5-7b-instruct-q8_0";
+        manifest.profile_id = id.into();
+        manifest.model_id = "saved-weights".into();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("model.gguf"), b"model").unwrap();
+        let mut saved = manifest.clone().into_profile(dir.path().into());
+        saved.discovery_repo = Some(repo.into());
+        saved.use_cases.clear();
+        let installed = HashMap::from([(id.to_owned(), saved.clone())]);
+        let catalog =
+            manifests::list_catalog_profiles_in_dirs(vec![], &installed, &runtimes).unwrap();
+        let mut entries = catalog.iter().filter(|p| p.llmfit_model_id == model.name);
+        let entry = entries.next().unwrap();
+        assert_eq!(entry.profile_id, id);
+        assert_eq!(entry.model_id, manifest.model_id);
+        assert_eq!(entry.gguf.as_ref().unwrap().quant.as_deref(), Some("Q8_0"));
+        assert!(entries.next().is_none());
+        std::fs::write(
+            dir.path().join(format!("{id}.json")),
+            serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        let state = install_test_state();
+        let mut guard = state.0.blocking_lock();
+        guard
+            .assignments
+            .assign_in_memory("language.summarize".into(), id.into());
+        guard.profiles =
+            crate::profiles::ProfileStore::load_from_dirs(dir.path(), &[], dir.path()).unwrap();
+        assert_eq!(
+            super::super::inference::explicit_profile_for_use_case(&guard, "language.summarize"),
+            Some(id)
+        );
+        let saved = guard.profiles.get(id).unwrap();
+        assert_eq!(saved.use_cases, manifest.use_cases);
+        assert_eq!(saved.profile_id, id);
+        let (source, resolved) = discovery_source(saved, &HashSet::new(), &runtimes).unwrap();
+        assert_eq!(source, repo);
+        let update = model_update_manifest(saved, resolved, source, &info, &runtimes).unwrap();
+        assert_eq!(update.profile_id, id);
+        assert_eq!(update.model_id, manifest.model_id);
+        assert!(update.artifacts[0].url.ends_with("/model-Q8_0.gguf"));
+        assert!(same_model_files(saved, &update.artifacts));
+        assert!(manifests::find_generated_llmfit_catalog_model(id, &runtimes).is_none());
+        let fresh = discovery_artifacts(model, repo, &info, &runtimes, None).unwrap();
+        assert!(fresh[0].url.ends_with("/model-Q4_K_M.gguf"));
+    }
+
+    #[test]
+    fn catalog_does_not_guess_between_installed_quantizations() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let mut installed = HashMap::new();
+        for (id, quant) in [
+            ("google_codegemma-2b-q8_0", "Q8_0"),
+            ("google_codegemma-2b-q5_k_m", "Q5_K_M"),
+        ] {
+            let mut profile = discovered_test_manifest().into_profile("/model".into());
+            profile.profile_id = id.into();
+            profile.model_id = id.into();
+            profile.discovery_repo = Some("bartowski/codegemma-2b-GGUF".into());
+            profile.gguf_quantization = Some(quant.into());
+            assert!(discovery_source(&profile, &HashSet::new(), &runtimes).is_some());
+            installed.insert(id.to_owned(), profile);
+        }
+        let catalog =
+            manifests::list_catalog_profiles_in_dirs(vec![], &installed, &runtimes).unwrap();
+        let mut entries = catalog
+            .iter()
+            .filter(|p| p.llmfit_model_id == "google/codegemma-2b");
+        assert_eq!(
+            entries.next().unwrap().profile_id,
+            "google_codegemma-2b-q4_k_m"
+        );
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn historical_gguf_id_requires_an_approved_discovery_install() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let mut saved = discovered_test_manifest().into_profile("/model".into());
+        saved.profile_id = "codegemma-2b-q8-0".into();
+        saved.gguf_quantization = Some("Q8_0".into());
+        saved.discovery_repo = Some("bartowski/codegemma-2b-GGUF".into());
+        let pins = HashSet::from([saved.profile_id.clone()]);
+        assert!(discovery_source(&saved, &pins, &runtimes).is_none());
+        let eligible =
+            |saved: &Profile| discovery_source(saved, &HashSet::new(), &runtimes).is_some();
+        assert!(eligible(&saved));
+        saved.source = "system".into();
+        assert!(!eligible(&saved));
+        saved.source = "user".into();
+        saved.discovery_repo = Some("other/repo".into());
+        assert!(!eligible(&saved));
+        let catalog = manifests::list_catalog_profiles_in_dirs(
+            vec![],
+            &HashMap::from([(saved.profile_id.clone(), saved)]),
+            &runtimes,
+        )
+        .unwrap();
+        assert!(
+            catalog
+                .iter()
+                .any(|entry| entry.profile_id == "google_codegemma-2b-q4_k_m")
+        );
+    }
+
+    #[test]
     fn gguf_override_keeps_previous_discovery_installs_updatable() {
         let runtimes = manifests::RuntimeManifestStore::load_from_dirs(vec![
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../manifests"),
@@ -7985,7 +8112,7 @@ mod tests {
             .into_profile("/model".into());
             profile.discovery_repo = Some(repo.into());
             assert_eq!(
-                discovery_source(&profile, &HashSet::new(), &runtimes),
+                discovery_source(&profile, &HashSet::new(), &runtimes).map(|s| s.0),
                 Some(repo)
             );
             let model = manifests::find_generated_llmfit_catalog_model(id, &runtimes).unwrap();
@@ -8026,17 +8153,20 @@ mod tests {
         let runtimes = manifests::RuntimeManifestStore::default();
         let mut profile = discovered_test_manifest().into_profile("/model".into());
         let pins = HashSet::new();
-        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
+        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
         let repo = "bartowski/codegemma-2b-GGUF";
         profile.discovery_repo = Some(repo.into());
-        assert_eq!(discovery_source(&profile, &pins, &runtimes), Some(repo));
+        assert_eq!(
+            discovery_source(&profile, &pins, &runtimes).map(|s| s.0),
+            Some(repo)
+        );
         let pinned = HashSet::from([profile.profile_id.clone()]);
-        assert_eq!(discovery_source(&profile, &pinned, &runtimes), None);
+        assert!(discovery_source(&profile, &pinned, &runtimes).is_none());
         profile.discovery_repo = Some("other/repo".into());
-        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
+        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
         profile.discovery_repo = Some(repo.into());
         profile.source = "system".into();
-        assert_eq!(discovery_source(&profile, &pins, &runtimes), None);
+        assert!(discovery_source(&profile, &pins, &runtimes).is_none());
     }
 
     #[test]
@@ -8117,7 +8247,7 @@ mod tests {
         let mut profile = manifest.into_profile("/model".into());
         profile.discovery_repo = Some(repo.into());
         assert_eq!(
-            discovery_source(&profile, &HashSet::new(), &runtimes),
+            discovery_source(&profile, &HashSet::new(), &runtimes).map(|s| s.0),
             Some(repo)
         );
         info.sha.clear();
