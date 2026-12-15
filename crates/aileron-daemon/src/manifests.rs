@@ -990,15 +990,10 @@ pub(crate) fn list_catalog_profiles_in_dirs(
         {
             continue;
         }
-        if !installed.is_empty()
-            && !installed.contains_key(&profile.profile_id)
-            && let Some(download) = &mut profile.gguf
-            && let Some(saved) = gguf_aliases(model, runtimes)
-                .filter_map(|id| installed.get(&id))
-                .find(|saved| {
-                    saved.llmfit_model_id == profile.llmfit_model_id
-                        && !seen_profile_ids.contains(&saved.profile_id)
-                })
+        if let Some(download) = &mut profile.gguf
+            && let Some(saved) = installed
+                .get(&profile.profile_id)
+                .or_else(|| installed_gguf_alias(model, installed, &seen_profile_ids, runtimes))
         {
             profile.profile_id.clone_from(&saved.profile_id);
             profile.model_id.clone_from(&saved.model_id);
@@ -1012,6 +1007,27 @@ pub(crate) fn list_catalog_profiles_in_dirs(
     profiles.sort_by(|a, b| a.profile_id.cmp(&b.profile_id));
     profiles.dedup_by(|a, b| a.profile_id == b.profile_id);
     Ok(profiles)
+}
+
+fn installed_gguf_alias<'a>(
+    model: &LlmModel,
+    installed: &'a HashMap<String, Profile>,
+    pinned: &HashSet<String>,
+    runtimes: &RuntimeManifestStore,
+) -> Option<&'a Profile> {
+    let mut matches = installed.values().filter(|saved| {
+        saved.llmfit_model_id == model.name
+            && saved.runtime_id == LLAMA_RUNTIME_ID
+            && saved.source == "user"
+            && !pinned.contains(&saved.profile_id)
+            && if saved.discovery_repo.is_some() {
+                discovery_source(saved, pinned, runtimes).is_some()
+            } else {
+                gguf_aliases(model, runtimes).any(|id| id == saved.profile_id)
+            }
+    });
+    let saved = matches.next()?;
+    matches.next().is_none().then_some(saved)
 }
 
 pub(crate) fn discovery_repos<'a>(
@@ -1035,7 +1051,7 @@ pub(crate) fn discovery_source<'a>(
     profile: &'a Profile,
     pinned: &HashSet<String>,
     runtimes: &RuntimeManifestStore,
-) -> Option<&'a str> {
+) -> Option<(&'a str, &'static LlmModel)> {
     let repo = profile.discovery_repo.as_deref()?;
     if profile.source != "user"
         || pinned.contains(&profile.profile_id)
@@ -1044,10 +1060,28 @@ pub(crate) fn discovery_source<'a>(
         return None;
     }
     let model = crate::llmfit_metadata::find(&profile.llmfit_model_id)?;
+    if model.name != profile.llmfit_model_id
+        || generated_profile_runtime_id(model, runtimes) != Some(profile.runtime_id.as_str())
+    {
+        return None;
+    }
+    // A previous llmfit default is an identity only for the recorded install.
+    // Never expose arbitrary quantizations as new installation targets.
+    let matches_id = if profile.runtime_id == LLAMA_RUNTIME_ID {
+        gguf_aliases(model, runtimes).any(|id| id == profile.profile_id)
+            || profile
+                .installed_quant(None)
+                .is_some_and(|quant| gguf_ids(model, &quant).any(|id| id == profile.profile_id))
+    } else {
+        generated_llmfit_profile_id(model, runtimes).as_deref() == Some(&profile.profile_id)
+    };
+    if !matches_id {
+        return None;
+    }
     (discovery_repos(model, runtimes).contains(&repo)
         || (runtimes.gguf_source(model).is_some()
             && model.gguf_sources.iter().any(|source| source.repo == repo)))
-    .then_some(repo)
+    .then_some((repo, model))
 }
 
 pub(crate) fn refresh_discovered_tasks(
@@ -1055,17 +1089,9 @@ pub(crate) fn refresh_discovered_tasks(
     pinned: &HashSet<String>,
     runtimes: &RuntimeManifestStore,
 ) {
-    if discovery_source(profile, pinned, runtimes).is_none() {
-        return;
-    }
-    let Some(model) = find_generated_llmfit_catalog_model(&profile.profile_id, runtimes) else {
+    let Some((_, model)) = discovery_source(profile, pinned, runtimes) else {
         return;
     };
-    if model.name != profile.llmfit_model_id
-        || generated_profile_runtime_id(model, runtimes) != Some(profile.runtime_id.as_str())
-    {
-        return;
-    }
 
     // Discovery records hashes only after verifying the download. Do not infer
     // capabilities from untracked files that happen to be in the model directory.
@@ -1133,6 +1159,15 @@ pub(crate) fn generated_llmfit_model_manifest(
 ) -> Result<ModelManifest> {
     let model = find_generated_llmfit_catalog_model(profile_id, runtimes)
         .ok_or_else(|| anyhow::anyhow!("generated catalog profile not found: {profile_id}"))?;
+    generated_manifest_for_model(model, profile_id, artifacts, runtimes)
+}
+
+pub(crate) fn generated_manifest_for_model(
+    model: &LlmModel,
+    profile_id: &str,
+    artifacts: Vec<ManifestArtifact>,
+    runtimes: &RuntimeManifestStore,
+) -> Result<ModelManifest> {
     if artifacts.is_empty() {
         bail!("generated catalog profile requires at least one artifact");
     }
@@ -1414,10 +1449,15 @@ fn gguf_aliases<'a>(
 ) -> impl Iterator<Item = String> + 'a {
     let quant = runtimes.model_quantization(model);
     let previous = (quant != model.quantization).then_some(model.quantization.as_str());
-    let full = previous.and_then(|q| normalize_manifest_id(&format!("{}-{q}", model.name)).ok());
-    let short = std::iter::once(quant)
+    std::iter::once(quant)
         .chain(previous)
-        .flat_map(|q| std::iter::once(q).chain(q.strip_prefix("UD-")))
+        .flat_map(|q| gguf_ids(model, q))
+}
+
+fn gguf_ids<'a>(model: &'a LlmModel, quant: &'a str) -> impl Iterator<Item = String> + 'a {
+    let full = normalize_manifest_id(&format!("{}-{quant}", model.name)).ok();
+    let short = std::iter::once(quant)
+        .chain(quant.strip_prefix("UD-"))
         .filter_map(|q| short_model_id(&model.name, q))
         .flat_map(|id| {
             let compact = id.split_once('-').and_then(|(family, rest)| {
