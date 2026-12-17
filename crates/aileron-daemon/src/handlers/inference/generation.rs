@@ -65,6 +65,8 @@ fn event(kind: &str) -> GenerationEvent {
     GenerationEvent {
         kind: kind.into(),
         text: None,
+        image_base64: None,
+        mime_type: None,
         snapshot_json: None,
         tool_calls: None,
         finish_reason: None,
@@ -119,7 +121,7 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         ));
     }
     let mut aggregate = event("completed");
-    let result = generate(state, request, false, |incoming| {
+    let result = generate(state, request, false, wants_events, |incoming| {
         let done = incoming.kind == "completed";
         if wants_events {
             let visible = has_output(&incoming);
@@ -157,7 +159,8 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
 }
 
 fn has_output(event: &GenerationEvent) -> bool {
-    event.text.as_ref().is_some_and(|text| !text.is_empty())
+    event.image_base64.is_some()
+        || event.text.as_ref().is_some_and(|text| !text.is_empty())
         || event.snapshot_json.is_some()
         || event
             .tool_calls
@@ -169,7 +172,7 @@ pub(super) async fn measure(
     state: &SharedState,
     request: Request,
 ) -> Result<aileron_varlink::aileron_Inference::RequestMeasurement, GenerationError> {
-    generate(state, request, true, |_| Ok(false))
+    generate(state, request, true, false, |_| Ok(false))
         .await?
         .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()))
 }
@@ -195,6 +198,7 @@ async fn generate(
     state: &SharedState,
     request: Request,
     measure: bool,
+    streaming: bool,
     mut emit: impl FnMut(GenerationEvent) -> varlink::Result<bool>,
 ) -> Result<Option<aileron_varlink::aileron_Inference::RequestMeasurement>, GenerationError> {
     let options = request.options;
@@ -300,7 +304,7 @@ async fn generate(
                 resolved.request_id.to_string(),
                 if measure {
                     "measure_request"
-                } else if schema.is_some() {
+                } else if guided {
                     "generate_structured_stream"
                 } else {
                     "generate"
@@ -398,11 +402,21 @@ async fn generate(
             let mut reply_error = None;
             let execution_start = std::time::Instant::now();
             let mut first_visible_ms = None;
+            let mut images = 0;
             let result = container.stream_generation(&runtime, |value| {
                 resolved.cancellation
                     .ensure_not_cancelled()
                     .map_err(anyhow::Error::msg)?;
                 let mut events = Vec::new();
+                if let Some(image) = value["image_base64"].as_str() {
+                    anyhow::ensure!(streaming && !guided, "images require a streaming language response");
+                    images += 1;
+                    anyhow::ensure!(images <= 8, "too many images in language response");
+                    let mut e = event("image");
+                    e.image_base64 = Some(image.into());
+                    e.mime_type = value["mime_type"].as_str().map(str::to_owned);
+                    events.push(e);
+                }
                 if let Some(text) = value["token"].as_str() {
                     let mut e = event("answer");
                     e.text = Some(text.into());
@@ -427,7 +441,6 @@ async fn generate(
                     events.push(e);
                 }
                 if let Some(calls) = value.get("tool_calls") {
-                    anyhow::ensure!(guided, "unexpected tool calls outside a guided turn");
                     let calls: Vec<crate::container::ToolCall> =
                         serde_json::from_value(calls.clone())?;
                     conversation.lock().unwrap().remember(

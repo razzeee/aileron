@@ -91,7 +91,38 @@ pub(super) fn translate(
                 send(json!({"id":req.id,"reasoning":text}))?;
             }
             tool_calls.extend(delta)?;
-            if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
+            if let Some(parts) = delta["content"].as_array() {
+                ensure!(
+                    req.request_type == "generate" && finish.is_none(),
+                    "unexpected multipart reply"
+                );
+                for part in parts {
+                    let event = match part["type"].as_str() {
+                        Some("text") => {
+                            let text = part["text"].as_str().context("missing reply text")?;
+                            if text.is_empty() {
+                                continue;
+                            }
+                            json!({"id": req.id, "token": text})
+                        }
+                        Some("image_url") => {
+                            let (mime, data) = part["image_url"]["url"]
+                                .as_str()
+                                .and_then(|url| url.strip_prefix("data:"))
+                                .and_then(|url| url.split_once(";base64,"))
+                                .context("expected an inline image data URL")?;
+                            ensure!(
+                                matches!(mime, "image/png" | "image/jpeg"),
+                                "unsupported reply image"
+                            );
+                            json!({"id": req.id, "mime_type": mime, "image_base64": data})
+                        }
+                        _ => anyhow::bail!("unsupported reply part"),
+                    };
+                    first_content_ms.get_or_insert_with(|| started.elapsed().as_millis() as u64);
+                    send(event)?;
+                }
+            } else if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
                 let text = content
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("non-text server content"))?;
@@ -241,6 +272,40 @@ mod tests {
         let (result, events) = detect(&json!({"detections":[item]}).to_string());
         result.unwrap();
         assert_eq!(events[0]["detections"][0], item);
+    }
+
+    #[test]
+    fn streams_inline_images_in_content_order_without_fetching_urls() {
+        let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
+        let (result, output) = run(
+            "generate",
+            vec![chunk(
+                json!({"content":[
+                    image("data:image/png;base64,iVBORw0KGgo="),
+                    {"type":"text","text":"then"},
+                    image("data:image/jpeg;base64,/9j/"),
+                ]}),
+                json!("stop"),
+            )],
+            true,
+        );
+        result.unwrap();
+        assert_eq!(output[0]["mime_type"], "image/png");
+        assert_eq!(output[1]["token"], "then");
+        assert_eq!(output[2]["image_base64"], "/9j/");
+        assert_eq!(output[3]["done"], true);
+        for url in [
+            "https://example.org/a.png",
+            "file:///image",
+            "data:image/svg+xml;base64,AAAA",
+        ] {
+            let (result, output) = run(
+                "generate",
+                vec![chunk(json!({"content":[image(url)]}), json!("stop"))],
+                true,
+            );
+            assert!(result.is_err() && output.is_empty());
+        }
     }
 
     #[test]

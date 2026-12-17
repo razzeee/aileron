@@ -148,26 +148,16 @@ impl TestPortal {
 }
 
 #[tokio::test]
-async fn annotated_reply_pairs_the_image_with_the_answer() -> Result<()> {
+async fn reply_preserves_inline_and_consecutive_images() -> Result<()> {
     let mut portal = TestPortal::new().await?;
     let session = portal.session().await?;
-    let input = File::open("/dev/null")?;
-    let media = [input];
     let mut events = Vec::new();
-    let options = Options::from([("annotate".into(), true.into())]);
-    let app = session.respond("screenshot", &media, options, |event| {
+    let app = session.respond("illustrate", &[], Options::new(), |event| {
         events.push(event);
         Ok(())
     });
     let service = async {
-        let call = portal
-            .call(ModelPortal::Language.interface(), "StreamResponse")
-            .await?;
-        let (session, _, files, opts): (OwnedObjectPath, String, Vec<OwnedFd>, Options) =
-            call.body().deserialize()?;
-        assert_eq!(files.len(), 1);
-        assert!(bool::try_from(&opts["annotate"])?);
-        let request = portal.path("request", &opts, "handle_token")?;
+        let (call, request, session) = portal.generation().await?;
         portal.service.reply(&call.header(), &request).await?;
         let document = File::open("/dev/zero")?;
         portal
@@ -176,22 +166,47 @@ async fn annotated_reply_pairs_the_image_with_the_answer() -> Result<()> {
                 None::<()>,
                 PATH,
                 ModelPortal::Language.interface(),
-                "ImageReceived",
-                &(&request, &session, "image/svg+xml", Fd::from(&document)),
+                "TokenReceived",
+                &(&request, &session, "Before", false),
             )
             .await?;
-        portal.token(&request, &session, "Look here").await?;
+        for mime in ["image/png", "image/jpeg"] {
+            portal
+                .service
+                .emit_signal(
+                    None::<()>,
+                    PATH,
+                    ModelPortal::Language.interface(),
+                    "ImageReceived",
+                    &(&request, &session, mime, Fd::from(&document)),
+                )
+                .await?;
+        }
+        portal.token(&request, &session, "After").await?;
         portal.response(&request, 0, Options::new()).await
     };
     tokio::try_join!(app, service)?;
     let [
-        TextEvent::Image(image),
+        TextEvent::Token {
+            text: before,
+            done: false,
+        },
+        TextEvent::Image {
+            mime_type: png,
+            file: image,
+        },
+        TextEvent::Image {
+            mime_type: jpeg, ..
+        },
         TextEvent::Token { text, done: true },
     ] = events.as_mut_slice()
     else {
-        anyhow::bail!("expected an image followed by the final text token");
+        anyhow::bail!("expected two images between text tokens");
     };
-    assert_eq!(text, "Look here");
+    assert_eq!(before, "Before");
+    assert_eq!(png, "image/png");
+    assert_eq!(jpeg, "image/jpeg");
+    assert_eq!(text, "After");
     let mut byte = [1];
     std::io::Read::read_exact(image, &mut byte)?;
     assert_eq!(byte, [0]);

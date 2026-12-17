@@ -862,7 +862,7 @@ fn summarize_streaming(
             match event {
                 TextEvent::Loading(message) => tx.send(DemoEvent::Status(message))?,
                 TextEvent::Token { text, .. } => tx.send(DemoEvent::Token(text))?,
-                TextEvent::Reasoning(_) | TextEvent::Image(_) => {}
+                TextEvent::Reasoning(_) | TextEvent::Image { .. } => {}
             }
             Ok(())
         });

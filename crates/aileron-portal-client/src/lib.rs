@@ -149,8 +149,11 @@ pub enum TextEvent {
         text: String,
         done: bool,
     },
-    /// A sealed SVG file returned before the final token when `annotate` is true.
-    Image(File),
+    /// Insert the sealed PNG or JPEG here, in arrival order with text tokens.
+    Image {
+        mime_type: String,
+        file: File,
+    },
 }
 
 #[derive(Default)]
@@ -298,7 +301,7 @@ impl Session {
                         receive(TextEvent::Token { text, done })?;
                         return Ok(done.then_some(()));
                     }
-                } else if member == "ImageReceived" {
+                } else if signal == "TokenReceived" && member == "ImageReceived" {
                     let (id, session, mime, fd): (
                         OwnedObjectPath,
                         OwnedObjectPath,
@@ -307,10 +310,13 @@ impl Session {
                     ) = msg.body().deserialize()?;
                     if id == *request && session == self.handle.path {
                         anyhow::ensure!(
-                            mime == "image/svg+xml",
-                            "unexpected annotation image format"
+                            matches!(mime.as_str(), "image/png" | "image/jpeg"),
+                            "unexpected reply image format"
                         );
-                        receive(TextEvent::Image(File::from(std::os::fd::OwnedFd::from(fd))))?;
+                        receive(TextEvent::Image {
+                            mime_type: mime,
+                            file: File::from(std::os::fd::OwnedFd::from(fd)),
+                        })?;
                     }
                 } else if matches!(member, "ModelLoading" | "ReasoningReceived") {
                     let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =

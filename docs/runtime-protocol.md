@@ -179,6 +179,24 @@ Streaming response:
 {"id":"request-id","token":" world","done":true}
 ```
 
+For `Generate`, send each image in its own nonterminal frame in answer
+order. Each `fd` indexes the sealed attachments on that frame, so two
+different images can both use index zero:
+
+```json
+{"id":"request-id","token":"Before: "}
+{"id":"request-id","image":{"fd":0,"size":4219},"mime_type":"image/png"}
+{"id":"request-id","token":"After: "}
+{"id":"request-id","image":{"fd":0,"size":7263},"mime_type":"image/jpeg"}
+{"id":"request-id","done":true}
+```
+
+Send at most eight PNG or JPEG files of up to 8 MiB each. The Rust and
+Python `reply` helpers accept `image_base64` and `mime_type` and convert
+the bytes into a sealed attachment. Inline base64 is not valid on the
+runtime socket. Do not mix an image with text or other payloads in one
+frame. Guided generation and measurement do not return images.
+
 The final response may include a token and `done: true`, or may be an empty final marker:
 
 ```json
