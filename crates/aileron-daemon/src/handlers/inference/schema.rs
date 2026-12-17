@@ -7,8 +7,7 @@ pub(super) fn response_schema(
     let Some(explicit) = explicit else {
         return fields.map(guided_fields_schema).transpose();
     };
-    let fields = fields.ok_or("response_schema requires guided generation")?;
-    if !fields.is_empty() {
+    if fields.is_some_and(|fields| !fields.is_empty()) {
         return Err("response_schema and fields are mutually exclusive".into());
     }
     if explicit.len() > 64 * 1024 {

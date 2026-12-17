@@ -70,7 +70,7 @@ Generation methods accept an `execution_mode` option. Use `interactive` for user
 
 ## Classification
 
-For `language.classify`, use version 2 or later of the `Language1` interface and call `Language1.StreamClassify(session, text, questions_json, options)`.
+For `language.classify`, call `Language1.StreamClassify(session, text, questions_json, options)`.
 Supply an empty session instruction string and put the decision instructions in each question:
 
 ```json
@@ -115,11 +115,30 @@ For chat or tool-mediated flows, pass a role-message array. Each message has a `
 ]
 ```
 
-The five generation tasks share the `language.generate` permission with classification. Generation supports `input_text`, `output_text`, `input_image` and, since Language1 version 3, `input_audio`. Media parts reference sealable memfds by zero-based `fd_index`. Part order determines prompt order, regardless of descriptor order. Do not mix top-level shorthand parts and role-message objects in one array.
+The five generation tasks share the `language.generate` permission with classification. Generation supports `input_text`, `output_text`, `input_image` and `input_audio`. Media parts reference sealable memfds by zero-based `fd_index`. Part order determines prompt order, regardless of descriptor order. Do not mix top-level shorthand parts and role-message objects in one array.
 
 Images accept `image/png` or `image/jpeg`. Use `{"type":"input_audio","fd_index":0,"mime_type":"audio/wav"}` for mono 16 kHz PCM16 WAV. Interleave up to eight audio parts with images or text, with at most 30 seconds of audio combined (repeated references count each time). Images require Vision1 access and image-to-text consent. Audio requires separate audio-prompt consent. Both grants apply to mixed prompts, including measurement and guided tool continuations. If the assigned profile cannot process audio, the request fails with `org.freedesktop.portal.Error.UnsupportedInput`.
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
+
+### Return an annotated screenshot
+
+Call `StreamResponse` with the boolean option `annotate` set to true.
+Pass one PNG screenshot as `input_image` and set `fd_index`
+to its position in `media_fds`. The PNG must fit both limits: 7 MiB and
+33,554,432 pixels. Use text or audio
+to ask what to highlight. For example, "Which button opens preferences?
+Highlight it." The same image and audio grants apply as for `StreamResponse`.
+
+In Rust, `Session::respond` delivers `TextEvent::Image` before the final text token.
+On D-Bus, subscribe before calling and match both the request and session
+handles. `ImageReceived` delivers a self-contained `image/svg+xml` document
+in a sealed file descriptor. The final `TokenReceived` carries the answer.
+Wait for a successful `Request::Response` before using the pair. The SVG embeds
+the original PNG. The model selects the rectangles and can leave the screenshot
+unmarked.
+
+To read an answer aloud, pass the returned text to libspiel.
 
 ## Guided output
 
@@ -238,7 +257,7 @@ Use `StreamTranscribe` with `speech.transcribe` for a transcript in the spoken l
 
 Your app controls when to send microphone audio. For an interim transcript, keep recording locally and send aligned PCM chunks large enough for transcription through `StreamTranscribe`. When recording stops, call `StreamTranscribe` once more with the whole recording.
 
-For independent recordings, SpokenLanguage1 version 2 adds `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch. The single-recording method and signal are unchanged.
+For independent recordings, call `StreamTranscribeClips(session_handle, audio_fds, options)`. Pass one to eight nonempty raw 16 kHz mono f32le memfds, at most 64 MiB combined. The session task and source-language hint apply to every recording. Append each `ClipTranscriptionReceived(request, session, clip_index, text, clip_done)` segment to the transcript for that zero-based index. Clips arrive in order; an empty final segment can complete a silent clip. The request response terminates the batch. Invalid input fails before any output; on a later failure or cancellation, keep completed clips and discard the unfinished clip. Closing the request cancels the batch.
 
 For speech output, use libspiel with the desktop's speech provider.
 

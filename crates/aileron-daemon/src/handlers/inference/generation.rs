@@ -300,7 +300,7 @@ async fn generate(
                 resolved.request_id.to_string(),
                 if measure {
                     "measure_request"
-                } else if guided {
+                } else if schema.is_some() {
                     "generate_structured_stream"
                 } else {
                     "generate"
@@ -427,6 +427,7 @@ async fn generate(
                     events.push(e);
                 }
                 if let Some(calls) = value.get("tool_calls") {
+                    anyhow::ensure!(guided, "unexpected tool calls outside a guided turn");
                     let calls: Vec<crate::container::ToolCall> =
                         serde_json::from_value(calls.clone())?;
                     conversation.lock().unwrap().remember(

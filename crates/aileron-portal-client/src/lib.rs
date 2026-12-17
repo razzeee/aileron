@@ -145,7 +145,12 @@ pub struct Session {
 pub enum TextEvent {
     Loading(String),
     Reasoning(String),
-    Token { text: String, done: bool },
+    Token {
+        text: String,
+        done: bool,
+    },
+    /// A sealed SVG file returned before the final token when `annotate` is true.
+    Image(File),
 }
 
 #[derive(Default)]
@@ -292,6 +297,20 @@ impl Session {
                     if let Some((text, done)) = self.chunk::<String>(msg, request)? {
                         receive(TextEvent::Token { text, done })?;
                         return Ok(done.then_some(()));
+                    }
+                } else if member == "ImageReceived" {
+                    let (id, session, mime, fd): (
+                        OwnedObjectPath,
+                        OwnedObjectPath,
+                        String,
+                        zbus::OwnedFd,
+                    ) = msg.body().deserialize()?;
+                    if id == *request && session == self.handle.path {
+                        anyhow::ensure!(
+                            mime == "image/svg+xml",
+                            "unexpected annotation image format"
+                        );
+                        receive(TextEvent::Image(File::from(std::os::fd::OwnedFd::from(fd))))?;
                     }
                 } else if matches!(member, "ModelLoading" | "ReasoningReceived") {
                     let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =
