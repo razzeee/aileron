@@ -56,7 +56,6 @@ method Generate(
 ) -> (
   id: string,
   token: ?string,
-  # A separate, nonterminal frame in answer order. PNG or JPEG.
   image: ?Attachment,
   mime_type: ?string,
   done: ?bool,

@@ -25,6 +25,8 @@ const GET_INFO_METHOD: &str = "org.varlink.service.GetInfo";
 const MAX_FRAME: usize = 128 << 20;
 pub const MAX_MEDIA: usize = 64 << 20;
 const MAX_REPLY_IMAGE: usize = 8 << 20;
+pub const MAX_REPLY_IMAGES: usize = 8;
+pub const MAX_ENCODED_REPLY_IMAGE: usize = MAX_REPLY_IMAGE.div_ceil(3) * 4;
 const MAX_FDS: usize = 253; // Linux SCM_MAX_FD
 const MAX_TOTAL: usize = 512 << 20;
 
@@ -533,7 +535,7 @@ pub fn reply(socket: &UnixStream, mut event: Value) -> Result<()> {
     if let Some(encoded) = event.as_object_mut().and_then(|e| e.remove("image_base64")) {
         let encoded = encoded.as_str().context("invalid image output")?;
         ensure!(
-            encoded.len() <= MAX_REPLY_IMAGE.div_ceil(3) * 4,
+            encoded.len() <= MAX_ENCODED_REPLY_IMAGE,
             "oversized image output"
         );
         let bytes = STANDARD.decode(encoded)?;

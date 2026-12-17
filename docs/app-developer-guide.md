@@ -124,23 +124,23 @@ For `language.translate`, `ResponseOptions` includes optional `source_language_h
 ### Display images inline
 
 On Language1 version 4 or later, `StreamResponse` can return images anywhere
-in the answer. The model and runtime must support image output. A text prompt
-is enough. Accepting images as input does not imply a model can produce them.
+in the answer, even for a text-only prompt. The model and runtime must
+support image output. Some models accept images but reply only with text.
 
 Subscribe to `TokenReceived` and `ImageReceived` before making the call.
 Filter both signals by request and session handle. Append each part in arrival
-order. For example, a comparison might return:
+order. A comparison can return this sequence:
 
-1. `TokenReceived("Before: ", false)`
-2. `ImageReceived("image/png", first_fd)`
-3. `TokenReceived("After: ", false)`
-4. `ImageReceived("image/jpeg", second_fd)`
-5. `TokenReceived("", true)`
+1. `TokenReceived(request, session, "Before: ", false)`
+2. `ImageReceived(request, session, "image/png", first_fd)`
+3. `TokenReceived(request, session, "After: ", false)`
+4. `ImageReceived(request, session, "image/jpeg", second_fd)`
+5. `TokenReceived(request, session, "", true)`
 
 In Rust, `Session::respond` delivers `TextEvent::Token` and
 `TextEvent::Image { mime_type, file }` in that same order. Each sealed file
-contains one PNG or JPEG, at most 8 MiB. A reply can include up to eight
-images, including consecutive images. Reserve each image's position before
+contains one PNG or JPEG of at most 8 MiB. A reply can contain up to eight
+images. Images can arrive consecutively. Reserve each image's position before
 decoding it asynchronously. There are no placeholders to parse in the text.
 
 The final token can be empty, including for image-only answers. Wait for
