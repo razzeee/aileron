@@ -121,6 +121,31 @@ Images accept `image/png` or `image/jpeg`. Use `{"type":"input_audio","fd_index"
 
 For `language.translate`, `ResponseOptions` includes optional `source_language_hint` and `target_language_hint` strings. Pass empty strings when the app does not know one side. These are hints, not strict locale settings; apps should still make the requested translation clear in the prompt.
 
+### Display images inline
+
+On Language1 version 4 or later, `StreamResponse` can return images anywhere
+in the answer, even for a text-only prompt. The model and runtime must
+support image output. Some models accept images but reply only with text.
+
+Subscribe to `TokenReceived` and `ImageReceived` before making the call.
+Filter both signals by request and session handle. Append each part in arrival
+order. A comparison can return this sequence:
+
+1. `TokenReceived(request, session, "Before: ", false)`
+2. `ImageReceived(request, session, "image/png", first_fd)`
+3. `TokenReceived(request, session, "After: ", false)`
+4. `ImageReceived(request, session, "image/jpeg", second_fd)`
+5. `TokenReceived(request, session, "", true)`
+
+In Rust, `Session::respond` delivers `TextEvent::Token` and
+`TextEvent::Image { mime_type, file }` in that same order. Each sealed file
+contains one PNG or JPEG of at most 8 MiB. A reply can contain up to eight
+images. Images can arrive consecutively. Reserve each image's position before
+decoding it asynchronously. There are no placeholders to parse in the text.
+
+The final token can be empty, including for image-only answers. Wait for
+a successful `Request::Response` before treating the answer as complete.
+
 ## Guided output
 
 Use guided generation when the app needs structured data. The portal API accepts field guides and the daemon converts them to a JSON Schema used by the runtime protocol.

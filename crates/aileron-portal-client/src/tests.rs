@@ -148,6 +148,72 @@ impl TestPortal {
 }
 
 #[tokio::test]
+async fn reply_preserves_inline_and_consecutive_images() -> Result<()> {
+    let mut portal = TestPortal::new().await?;
+    let session = portal.session().await?;
+    let mut events = Vec::new();
+    let app = session.respond("illustrate", &[], Options::new(), |event| {
+        events.push(event);
+        Ok(())
+    });
+    let service = async {
+        let (call, request, session) = portal.generation().await?;
+        portal.service.reply(&call.header(), &request).await?;
+        let document = File::open("/dev/zero")?;
+        portal
+            .service
+            .emit_signal(
+                None::<()>,
+                PATH,
+                ModelPortal::Language.interface(),
+                "TokenReceived",
+                &(&request, &session, "Before", false),
+            )
+            .await?;
+        for mime in ["image/png", "image/jpeg"] {
+            portal
+                .service
+                .emit_signal(
+                    None::<()>,
+                    PATH,
+                    ModelPortal::Language.interface(),
+                    "ImageReceived",
+                    &(&request, &session, mime, Fd::from(&document)),
+                )
+                .await?;
+        }
+        portal.token(&request, &session, "After").await?;
+        portal.response(&request, 0, Options::new()).await
+    };
+    tokio::try_join!(app, service)?;
+    let [
+        TextEvent::Token {
+            text: before,
+            done: false,
+        },
+        TextEvent::Image {
+            mime_type: png,
+            file: image,
+        },
+        TextEvent::Image {
+            mime_type: jpeg, ..
+        },
+        TextEvent::Token { text, done: true },
+    ] = events.as_mut_slice()
+    else {
+        anyhow::bail!("expected two images between text tokens");
+    };
+    assert_eq!(before, "Before");
+    assert_eq!(png, "image/png");
+    assert_eq!(jpeg, "image/jpeg");
+    assert_eq!(text, "After");
+    let mut byte = [1];
+    std::io::Read::read_exact(image, &mut byte)?;
+    assert_eq!(byte, [0]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn availability_preserves_unknown_status() -> Result<()> {
     let mut portal = TestPortal::new().await?;
     let client = portal.client.clone();

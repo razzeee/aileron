@@ -36,9 +36,15 @@ type GenerationUsage (
   total_tokens: ?int
 )
 
+type ReplyImage (
+  mime_type: string,
+  data_base64: string
+)
+
 type GenerationEvent (
   kind: string,
   text: ?string,
+  image: ?ReplyImage,
   snapshot_json: ?string,
   tool_calls: ?[]ToolCall,
   finish_reason: ?string,

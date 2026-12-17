@@ -88,7 +88,7 @@ Use `journalctl --user -u aileron-daemon -o cat -g 'inference_resolved|inference
 
 - `resolve_ms` covers session and profile resolution. After resolution, `before_execution_ms` includes `prepare_ms` (getting or starting the runtime) and `lock_wait_ms` (waiting to use it). The existing `runtime_ready` event times cold starts.
 - `generation_pass` reports llama-server's prompt evaluation and token decoding times and token counts. `first_reasoning_ms`, `last_reasoning_ms`, and `first_content_ms` are offsets from the start of that server call. A tool request can have separate selection and answer passes. Missing fields mean the runtime didn't report the measurement or that kind of output wasn't produced.
-- `generation_finished` reports execution time. For streaming calls, `first_visible_ms` measures time until the daemon first sends answer text, requested reasoning text, a validated snapshot, or tool calls. For non-streaming calls, it measures time until the daemon sends the aggregate reply containing that output. It does not measure UI rendering. Timings contain no prompt, reply, or reasoning text.
+- `generation_finished` reports execution time. For streaming calls, `first_visible_ms` measures time until the daemon first sends answer text, an image, requested reasoning text, a validated snapshot or tool calls. For non-streaming calls, it measures time until the daemon sends the aggregate reply. It does not measure UI rendering. Timings contain no prompt, reply or reasoning text.
 
 The daemon can include `prompt_cache_session` on a generation request. Applications submit the full input each time. The llama-server adapter can reuse a text prefix it evaluated earlier in the same session. A new session evaluates its full prompt even if another session submitted identical text.
 
@@ -179,6 +179,24 @@ Streaming response:
 {"id":"request-id","token":" world","done":true}
 ```
 
+For `Generate`, send each image in its own nonterminal frame in answer
+order. Each `fd` indexes the sealed attachments on that frame, so two
+different images can both use index zero:
+
+```json
+{"id":"request-id","token":"Before: "}
+{"id":"request-id","image":{"fd":0,"size":4219},"mime_type":"image/png"}
+{"id":"request-id","token":"After: "}
+{"id":"request-id","image":{"fd":0,"size":7263},"mime_type":"image/jpeg"}
+{"id":"request-id","done":true}
+```
+
+Send at most eight PNG or JPEG files of up to 8 MiB each. The Rust and
+Python `reply` helpers accept `image_base64` and `mime_type` and convert
+the bytes into a sealed attachment. Inline base64 is not valid on the
+runtime socket. Do not mix an image with text or other payloads in one
+frame. Guided generation and measurement do not return images.
+
 The final response may include a token and `done: true`, or may be an empty final marker:
 
 ```json
@@ -194,12 +212,14 @@ The llama-server adapter includes `finish_reason` (`stop`, `length`, or
 {"id":"request-id","done":true,"finish_reason":"length","usage":{"prompt_tokens":24,"completion_tokens":512,"total_tokens":536}}
 ```
 
-The daemon's `StreamResponse`, `StreamRespondGuided`, and
-`StreamSubmitToolResultsGuided` methods return `GenerationEvent` replies with
-answer, reasoning, snapshot, tool-call, and completed event kinds. Generation
-options are optional fields shared by all three methods.
-The daemon API forwards these fields in its completed event. The version 1
-Language portal includes them in successful Request.Response results. The
+The daemon's `StreamResponse`, `StreamRespondGuided` and
+`StreamSubmitToolResultsGuided` methods return `GenerationEvent` replies.
+The event kinds are `answer`, `image`, `reasoning`, `snapshot`, `tool_calls`
+and `completed`. Only streaming `StreamResponse` calls can return `image`
+events. Each carries an `image` record with `mime_type` and `data_base64`.
+All three methods share the same optional generation settings.
+The daemon forwards `finish_reason` and `usage` in the `completed` event.
+The Language portal includes them in successful `Request::Response` results. The
 output token limit includes both reasoning and the answer, so a `length`
 completion can contain no answer tokens.
 

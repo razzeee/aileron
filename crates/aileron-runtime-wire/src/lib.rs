@@ -24,6 +24,9 @@ const RUNTIME_INTERFACE_NAME: &str = "aileron.Runtime";
 const GET_INFO_METHOD: &str = "org.varlink.service.GetInfo";
 const MAX_FRAME: usize = 128 << 20;
 pub const MAX_MEDIA: usize = 64 << 20;
+const MAX_REPLY_IMAGE: usize = 8 << 20;
+pub const MAX_REPLY_IMAGES: usize = 8;
+pub const MAX_ENCODED_REPLY_IMAGE: usize = MAX_REPLY_IMAGE.div_ceil(3) * 4;
 const MAX_FDS: usize = 253; // Linux SCM_MAX_FD
 const MAX_TOTAL: usize = 512 << 20;
 
@@ -529,6 +532,16 @@ pub fn next_input(socket: &UnixStream) -> Result<Option<RuntimeInput>> {
 pub fn reply(socket: &UnixStream, mut event: Value) -> Result<()> {
     let mut files = Attachments::default();
     ensure!(event.get("audio").is_none(), "unexpected audio output");
+    if let Some(encoded) = event.as_object_mut().and_then(|e| e.remove("image_base64")) {
+        let encoded = encoded.as_str().context("invalid image output")?;
+        ensure!(
+            encoded.len() <= MAX_ENCODED_REPLY_IMAGE,
+            "oversized image output"
+        );
+        let bytes = STANDARD.decode(encoded)?;
+        validate_image(&event, &bytes)?;
+        event["image"] = files.add(&bytes)?;
+    }
     if let Some(masks) = event.get_mut("masks").and_then(Value::as_array_mut) {
         let mut packed = (masks.len() > MAX_FDS).then(Vec::new);
         for mask in masks {
@@ -565,6 +578,28 @@ pub fn reply(socket: &UnixStream, mut event: Value) -> Result<()> {
     write_frame(socket, &frame, &files)
 }
 
+fn validate_image(event: &Value, bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.len() <= MAX_REPLY_IMAGE
+            && match event["mime_type"].as_str() {
+                Some("image/png") => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                Some("image/jpeg") => bytes.starts_with(b"\xff\xd8\xff"),
+                _ => false,
+            },
+        "invalid reply image format or size"
+    );
+    ensure!(
+        event["done"] != true
+            && event
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| matches!(key.as_str(), "id" | "mime_type" | "done")),
+        "expected a standalone image event"
+    );
+    Ok(())
+}
+
 pub fn next_event(socket: &UnixStream) -> Result<Value> {
     let (mut frame, files) = read_frame(socket)?.context("runtime closed before terminal reply")?;
     if let Some(error) = frame.get("error")
@@ -586,6 +621,15 @@ pub fn next_event(socket: &UnixStream) -> Result<Value> {
         "inconsistent Varlink error"
     );
     ensure!(event.get("audio").is_none(), "unexpected audio output");
+    ensure!(
+        event.get("image_base64").is_none(),
+        "image must be a sealed attachment"
+    );
+    if let Some(reference) = event.as_object_mut().unwrap().remove("image") {
+        let bytes = files.read(&reference, MAX_REPLY_IMAGE)?;
+        validate_image(&event, &bytes)?;
+        event["image_base64"] = STANDARD.encode(bytes).into();
+    }
     if let Some(masks) = event.get_mut("masks").and_then(Value::as_array_mut) {
         let mut remaining = MAX_TOTAL;
         for mask in masks {
@@ -711,6 +755,38 @@ mod tests {
         };
         assert!(decode(5).is_err());
         assert_eq!(decode(6).unwrap().audio.unwrap(), b"pcm");
+    }
+
+    #[test]
+    fn reply_images_require_a_separate_sealed_frame() {
+        let (sender, receiver) = UnixStream::pair().unwrap();
+        let image = json!({"id":"one","mime_type":"image/png","image_base64":"iVBORw0KGgo="});
+        reply(&sender, image.clone()).unwrap();
+        let (frame, files) = read_frame(&receiver).unwrap().unwrap();
+        let part: idl::Generate_Reply =
+            serde_json::from_value(frame["parameters"].clone()).unwrap();
+        assert!(part.image.is_some());
+        assert!(frame["parameters"].get("image_base64").is_none());
+        write_frame(&sender, &frame, &files).unwrap();
+        assert_eq!(next_event(&receiver).unwrap(), image);
+
+        write_frame(
+            &sender,
+            &json!({"continues":true,"parameters":image}),
+            &Attachments::default(),
+        )
+        .unwrap();
+        assert!(next_event(&receiver).is_err());
+        for (field, value) in [
+            ("done", json!(true)),
+            ("token", json!("ambiguous")),
+            ("mime_type", json!("image/jpeg")),
+        ] {
+            let mut invalid = frame.clone();
+            invalid["parameters"][field] = value;
+            write_frame(&sender, &invalid, &files).unwrap();
+            assert!(next_event(&receiver).is_err());
+        }
     }
 
     #[test]

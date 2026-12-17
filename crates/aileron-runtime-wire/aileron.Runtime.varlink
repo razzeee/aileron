@@ -56,6 +56,8 @@ method Generate(
 ) -> (
   id: string,
   token: ?string,
+  image: ?Attachment,
+  mime_type: ?string,
   done: ?bool,
   reasoning: ?string,
   tool_calls: ?[]ToolCall,

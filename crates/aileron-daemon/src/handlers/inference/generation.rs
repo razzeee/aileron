@@ -2,7 +2,7 @@ use super::*;
 use crate::container::{ContainerRequest, ResponseFormat};
 use aileron_varlink::aileron_Inference::{
     Call_StreamRespondGuided, Call_StreamResponse, Call_StreamSubmitToolResultsGuided,
-    GenerationEvent, GenerationOptions, ReasoningCapabilities,
+    GenerationEvent, GenerationOptions, ReasoningCapabilities, ReplyImage,
 };
 
 pub(super) trait EventCall {
@@ -65,6 +65,7 @@ fn event(kind: &str) -> GenerationEvent {
     GenerationEvent {
         kind: kind.into(),
         text: None,
+        image: None,
         snapshot_json: None,
         tool_calls: None,
         finish_reason: None,
@@ -119,7 +120,12 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
         ));
     }
     let mut aggregate = event("completed");
-    let result = generate(state, request, false, |incoming| {
+    let delivery = if wants_events {
+        Delivery::Stream
+    } else {
+        Delivery::Aggregate
+    };
+    let result = generate(state, request, delivery, |incoming| {
         let done = incoming.kind == "completed";
         if wants_events {
             let visible = has_output(&incoming);
@@ -157,7 +163,8 @@ pub(super) async fn serve<C: EventCall + ?Sized>(
 }
 
 fn has_output(event: &GenerationEvent) -> bool {
-    event.text.as_ref().is_some_and(|text| !text.is_empty())
+    event.image.is_some()
+        || event.text.as_ref().is_some_and(|text| !text.is_empty())
         || event.snapshot_json.is_some()
         || event
             .tool_calls
@@ -169,7 +176,7 @@ pub(super) async fn measure(
     state: &SharedState,
     request: Request,
 ) -> Result<aileron_varlink::aileron_Inference::RequestMeasurement, GenerationError> {
-    generate(state, request, true, |_| Ok(false))
+    generate(state, request, Delivery::Measure, |_| Ok(false))
         .await?
         .ok_or_else(|| GenerationError::Failed("runtime omitted measurement".into()))
 }
@@ -191,10 +198,17 @@ fn require_media_grants(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Delivery {
+    Measure,
+    Stream,
+    Aggregate,
+}
+
 async fn generate(
     state: &SharedState,
     request: Request,
-    measure: bool,
+    delivery: Delivery,
     mut emit: impl FnMut(GenerationEvent) -> varlink::Result<bool>,
 ) -> Result<Option<aileron_varlink::aileron_Inference::RequestMeasurement>, GenerationError> {
     let options = request.options;
@@ -298,7 +312,7 @@ async fn generate(
             }
             let mut runtime = ContainerRequest::new(
                 resolved.request_id.to_string(),
-                if measure {
+                if delivery == Delivery::Measure {
                     "measure_request"
                 } else if guided {
                     "generate_structured_stream"
@@ -343,7 +357,7 @@ async fn generate(
             };
             check_support(&media)?;
             let mut epoch = 0;
-            if guided && !measure {
+            if guided && delivery != Delivery::Measure {
                 let prompt = runtime.prompt.as_deref().unwrap_or_default();
                 let input = runtime.input.as_deref();
                 let (turn_epoch, context) = if let Some(results) = request.results {
@@ -366,13 +380,18 @@ async fn generate(
                 epoch = turn_epoch;
                 runtime.tool_context = Some(context);
             }
-            if measure {
+            if delivery == Delivery::Measure {
                 let mut measurement = None;
                 container
                     .stream_generation(&runtime, |value| {
                         resolved.cancellation
-                        .ensure_not_cancelled()
-                        .map_err(anyhow::Error::msg)?;
+                            .ensure_not_cancelled()
+                            .map_err(anyhow::Error::msg)?;
+                        anyhow::ensure!(
+                            ["token", "reasoning", "image_base64", "snapshot", "tool_calls", "result"]
+                                .iter().all(|key| value[*key].is_null()),
+                            "unexpected generated output during measurement"
+                        );
                         if value["done"] == true {
                             let measured: aileron_varlink::aileron_Inference::RequestMeasurement =
                                 serde_json::from_value(value["measurement"].clone())?;
@@ -398,11 +417,23 @@ async fn generate(
             let mut reply_error = None;
             let execution_start = std::time::Instant::now();
             let mut first_visible_ms = None;
+            let mut images = 0;
             let result = container.stream_generation(&runtime, |value| {
                 resolved.cancellation
                     .ensure_not_cancelled()
                     .map_err(anyhow::Error::msg)?;
                 let mut events = Vec::new();
+                if let Some(image) = value["image_base64"].as_str() {
+                    anyhow::ensure!(delivery == Delivery::Stream && !guided, "images require a streaming language response");
+                    images += 1;
+                    anyhow::ensure!(images <= aileron_runtime_wire::MAX_REPLY_IMAGES, "too many images in language response");
+                    let mut e = event("image");
+                    e.image = Some(ReplyImage {
+                        data_base64: image.into(),
+                        mime_type: value["mime_type"].as_str().ok_or_else(|| anyhow::anyhow!("missing image MIME type"))?.into(),
+                    });
+                    events.push(e);
+                }
                 if let Some(text) = value["token"].as_str() {
                     let mut e = event("answer");
                     e.text = Some(text.into());

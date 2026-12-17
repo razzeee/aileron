@@ -35,6 +35,26 @@ fn handle_request(req: Request) -> Result<()> {
 }
 
 fn handle_generate(req: &Request) -> Result<()> {
+    if req
+        .prompt
+        .as_deref()
+        .is_some_and(|p| p.contains("[stub:inline-images]"))
+    {
+        for (text, image) in [
+            (
+                "Black: ",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==",
+            ),
+            (
+                " White: ",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGP4DwABAQEAsTj2FAAAAABJRU5ErkJggg==",
+            ),
+        ] {
+            send(json!({"id": req.id, "token": text}))?;
+            send(json!({"id": req.id, "mime_type": "image/png", "image_base64": image}))?;
+        }
+        return send(json!({"id": req.id, "token": ".", "done": true}));
+    }
     let rendered_input = req.input.as_ref().map(|messages| {
         messages
             .iter()

@@ -4,10 +4,47 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use super::stream::read_events;
+use super::stream::{MAX_EVENT_BYTES, inline_image, read_events};
 use crate::Request;
+use aileron_runtime_wire::{MAX_ENCODED_REPLY_IMAGE, MAX_REPLY_IMAGES};
 
 const MAX_STRUCTURED_BYTES: usize = 16 * 1024 * 1024;
+
+fn image_url(part: &Value) -> Result<Option<&str>> {
+    if part["type"] != "image_url" {
+        return Ok(None);
+    }
+    part["image_url"]["url"]
+        .as_str()
+        .map(Some)
+        .context("missing reply image URL")
+}
+
+fn parse_chunk(data: &str) -> Result<Value> {
+    let chunk: Value = serde_json::from_str(data).context("invalid JSON in server event")?;
+    if data.len() > MAX_EVENT_BYTES {
+        let parts = chunk["choices"][0]["delta"]["content"]
+            .as_array()
+            .context("oversized server event without images")?;
+        let image_bytes = parts.iter().try_fold(0, |bytes, part| {
+            anyhow::Ok(bytes + image_url(part)?.map_or(0, str::len))
+        })?;
+        ensure!(
+            data.len() <= MAX_EVENT_BYTES + image_bytes,
+            "server SSE event exceeds size limit"
+        );
+    }
+    Ok(chunk)
+}
+
+fn image_event(id: &str, url: &str) -> Result<Value> {
+    let (mime, data) = inline_image(url).context("expected an inline PNG or JPEG data URL")?;
+    ensure!(
+        data.len() <= MAX_ENCODED_REPLY_IMAGE,
+        "oversized reply image"
+    );
+    Ok(json!({"id":id,"mime_type":mime,"image_base64":data}))
+}
 
 pub(super) fn translate(
     req: &Request,
@@ -28,8 +65,18 @@ pub(super) fn translate(
     let mut first_content_ms = None;
     let mut tool_calls = super::tools::Calls::default();
     let mut tool_reasoning = String::new();
-    read_events(input, |data| {
-        let chunk: Value = serde_json::from_str(data).context("invalid JSON in server event")?;
+    let mut remaining_images =
+        if req.request_type == "generate" && req.tools.as_ref().is_none_or(Vec::is_empty) {
+            MAX_REPLY_IMAGES
+        } else {
+            0
+        };
+    read_events(input, remaining_images, |data| {
+        let arrival_ms = started.elapsed().as_millis() as u64;
+        let mut record_first_content = || {
+            first_content_ms.get_or_insert(arrival_ms);
+        };
+        let chunk = parse_chunk(data)?;
         if let Some(error) = chunk.get("error") {
             return Err(super::server_error(
                 error,
@@ -62,17 +109,14 @@ pub(super) fn translate(
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
             {
-                let ms = started.elapsed().as_millis() as u64;
-                first_reasoning_ms.get_or_insert(ms);
-                last_reasoning_ms = Some(ms);
+                first_reasoning_ms.get_or_insert(arrival_ms);
+                last_reasoning_ms = Some(arrival_ms);
             }
-            if first_content_ms.is_none()
-                && (delta["content"].as_str().is_some_and(|s| !s.is_empty())
-                    || delta["tool_calls"]
-                        .as_array()
-                        .is_some_and(|calls| !calls.is_empty()))
+            if delta["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
             {
-                first_content_ms = Some(started.elapsed().as_millis() as u64);
+                record_first_content();
             }
             if req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
                 && let Some(text) = delta["reasoning_content"].as_str()
@@ -91,21 +135,41 @@ pub(super) fn translate(
                 send(json!({"id":req.id,"reasoning":text}))?;
             }
             tool_calls.extend(delta)?;
-            if let Some(content) = delta.get("content").filter(|v| !v.is_null()) {
-                let text = content
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("non-text server content"))?;
-                ensure!(
-                    finish.is_none() || text.is_empty(),
-                    "content after server finish reason"
-                );
+            let content = &delta["content"];
+            let parts = match content {
+                Value::Null => &[][..],
+                Value::String(_) => std::slice::from_ref(content),
+                Value::Array(parts) if req.request_type == "generate" && finish.is_none() => {
+                    parts.as_slice()
+                }
+                _ => anyhow::bail!("unexpected server content"),
+            };
+            for part in parts {
+                if let Some(url) = image_url(part)? {
+                    ensure!(remaining_images > 0, "unexpected or excess reply image");
+                    let event = image_event(&req.id, url)?;
+                    remaining_images -= 1;
+                    record_first_content();
+                    send(event)?;
+                    continue;
+                }
+                let text = if part["type"] == "text" {
+                    part["text"].as_str().context("missing reply text")?
+                } else {
+                    part.as_str().context("unsupported reply part")?
+                };
+                if text.is_empty() {
+                    continue;
+                }
+                ensure!(finish.is_none(), "content after server finish reason");
+                record_first_content();
                 if structured {
                     ensure!(
                         answer.len() + text.len() <= MAX_STRUCTURED_BYTES,
                         "structured answer exceeds size limit"
                     );
                     answer.push_str(text);
-                } else if !text.is_empty() {
+                } else {
                     send(json!({"id":req.id,"token":text}))?;
                 }
             }
@@ -241,6 +305,138 @@ mod tests {
         let (result, events) = detect(&json!({"detections":[item]}).to_string());
         result.unwrap();
         assert_eq!(events[0]["detections"][0], item);
+    }
+
+    #[test]
+    fn accepts_multiple_images_in_a_large_server_event() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut bytes = vec![0; 400 * 1024];
+        bytes[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        let url = format!("data:image/png;base64,{}", STANDARD.encode(bytes));
+        let image = json!({"type":"image_url","image_url":{"url":url}});
+        let (result, output) = run(
+            "generate",
+            vec![chunk(
+                json!({"content":[
+                    image, {"type":"text","text":"between"}, image
+                ]}),
+                json!("stop"),
+            )],
+            true,
+        );
+        result.unwrap();
+        assert_eq!(output[0]["mime_type"], "image/png");
+        assert_eq!(output[1]["token"], "between");
+        assert_eq!(output[2]["mime_type"], "image/png");
+        assert_eq!(output[3]["done"], true);
+    }
+
+    #[test]
+    fn image_budget_counts_escaped_slashes_once() {
+        let payload = "/".repeat(600 * 1024);
+        let part = json!({"type":"image_url","image_url":{"url":format!("data:image/jpeg;base64,{payload}")}});
+        let event = chunk(json!({"content":[part,part]}), json!("stop"));
+        for slash in ["\\/", "\\u002f"] {
+            let escaped = event
+                .to_string()
+                .replace('/', slash)
+                .replace("base64,", "base64\\u002c")
+                .replace("\"url\":", "\"url\"\ndata: :");
+            let input = format!("data: {escaped}\n\ndata: [DONE]\n\n");
+            let req = serde_json::from_value(json!({"id":"test","type":"generate"})).unwrap();
+            let mut images = 0;
+            translate(&req, Instant::now(), Cursor::new(input), |event| {
+                if let Some(data) = event["image_base64"].as_str() {
+                    assert_eq!(data, payload);
+                    images += 1;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(images, 2);
+        }
+    }
+
+    #[test]
+    fn image_budget_does_not_raise_the_text_limit() {
+        let text = "x".repeat(MAX_EVENT_BYTES);
+        for content in [json!(text), json!([{"type":"text", "text":text}])] {
+            let (result, output) = run(
+                "generate",
+                vec![chunk(json!({"content":content}), json!("stop"))],
+                true,
+            );
+            assert!(result.is_err() && output.is_empty());
+        }
+    }
+
+    #[test]
+    fn limits_images_across_server_events() {
+        let image = json!({"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}});
+        let mut chunks = vec![chunk(json!({"content":[image]}), Value::Null); 9];
+        chunks.push(chunk(json!({}), json!("stop")));
+        let (result, output) = run("generate", chunks, true);
+        assert!(result.is_err());
+        assert_eq!(output.len(), 8);
+    }
+
+    #[test]
+    fn streams_inline_images_in_content_order_without_fetching_urls() {
+        let image = |url: &str| json!({"type":"image_url","image_url":{"url":url}});
+        let (result, output) = run(
+            "generate",
+            vec![chunk(
+                json!({"content":[
+                    image("data:image/png;base64,iVBORw0KGgo="),
+                    {"type":"text","text":"then"},
+                    image("data:image/jpeg;base64,/9j/"),
+                ]}),
+                json!("stop"),
+            )],
+            true,
+        );
+        result.unwrap();
+        assert_eq!(output[0]["mime_type"], "image/png");
+        assert_eq!(output[1]["token"], "then");
+        assert_eq!(output[2]["image_base64"], "/9j/");
+        assert_eq!(output[3]["done"], true);
+        for url in [
+            "https://example.org/a.png",
+            "file:///image",
+            "data:image/svg+xml;base64,AAAA",
+        ] {
+            let (result, output) = run(
+                "generate",
+                vec![chunk(json!({"content":[image(url)]}), json!("stop"))],
+                true,
+            );
+            assert!(result.is_err() && output.is_empty());
+        }
+    }
+
+    #[test]
+    fn reasoning_and_content_in_one_delta_share_the_arrival_time() {
+        let req =
+            serde_json::from_value(json!({"id":"test","type":"generate","include_reasoning":true}))
+                .unwrap();
+        let event = chunk(
+            json!({"reasoning_content":"thinking","content":"answer"}),
+            json!("stop"),
+        );
+        let input = format!("data: {event}\n\ndata: [DONE]\n\n");
+        let mut pass = Value::Null;
+        translate(&req, Instant::now(), Cursor::new(input), |event| {
+            if event["reasoning"].is_string() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if event["done"] == true {
+                pass = event["timing_passes"][0].clone();
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(pass["first_content_ms"].is_u64());
+        assert_eq!(pass["first_content_ms"], pass["first_reasoning_ms"]);
     }
 
     #[test]

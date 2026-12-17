@@ -145,7 +145,15 @@ pub struct Session {
 pub enum TextEvent {
     Loading(String),
     Reasoning(String),
-    Token { text: String, done: bool },
+    Token {
+        text: String,
+        done: bool,
+    },
+    /// Insert the sealed PNG or JPEG here, in arrival order with text tokens.
+    Image {
+        mime_type: String,
+        file: File,
+    },
 }
 
 #[derive(Default)]
@@ -292,6 +300,23 @@ impl Session {
                     if let Some((text, done)) = self.chunk::<String>(msg, request)? {
                         receive(TextEvent::Token { text, done })?;
                         return Ok(done.then_some(()));
+                    }
+                } else if signal == "TokenReceived" && member == "ImageReceived" {
+                    let (id, session, mime, fd): (
+                        OwnedObjectPath,
+                        OwnedObjectPath,
+                        String,
+                        zbus::OwnedFd,
+                    ) = msg.body().deserialize()?;
+                    if id == *request && session == self.handle.path {
+                        anyhow::ensure!(
+                            matches!(mime.as_str(), "image/png" | "image/jpeg"),
+                            "unexpected reply image format"
+                        );
+                        receive(TextEvent::Image {
+                            mime_type: mime,
+                            file: File::from(std::os::fd::OwnedFd::from(fd)),
+                        })?;
                     }
                 } else if matches!(member, "ModelLoading" | "ReasoningReceived") {
                     let (id, session, text): (OwnedObjectPath, OwnedObjectPath, String) =

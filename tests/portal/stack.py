@@ -6,6 +6,7 @@ Run after cargo build -p aileron-daemon -p aileron-runtime.
 
 import argparse
 import base64
+import fcntl
 import wave
 from contextlib import ExitStack
 import json
@@ -554,6 +555,45 @@ def main():
                 for event in tokens
             ), tokens
             assert "hello stack" in "".join(str(event[2]) for event in tokens), tokens
+
+            parts = []
+            def record_part(handle, owner, value, payload):
+                parts.append((handle, owner, value, payload))
+
+            matches = [
+                bus.add_signal_receiver(
+                    record_part, signal_name=name, dbus_interface=interface.dbus_interface,
+                    bus_name="org.freedesktop.portal.Desktop", path="/org/freedesktop/portal/desktop",
+                )
+                for name in ("TokenReceived", "ImageReceived")
+            ]
+            request = xdp.Request(bus, interface)
+            try:
+                response = request.call(
+                    "StreamResponse", session_handle=session.handle,
+                    input_json='[{"type":"input_text","text":"[stub:inline-images]"}]',
+                    media_fds=dbus.Array([], signature="h"), options={},
+                )
+            finally:
+                for match in matches:
+                    match.remove()
+            assert response is not None and response.response == 0, response
+            assert all((handle, owner) == (request.handle, session.handle)
+                       for handle, owner, _, _ in parts), parts
+            assert [value for _, _, value, _ in parts] == [
+                "Black: ", "image/png", " White: ", "image/png", ".", "",
+            ], parts
+            assert [parts[i][3] for i in (0, 2, 4, 5)] == [False, False, False, True]
+            images = []
+            for i in (1, 3):
+                with os.fdopen(parts[i][3].take(), "rb") as image_file:
+                    seals = fcntl.fcntl(image_file, fcntl.F_GET_SEALS)
+                    required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW
+                    assert seals & required == required
+                    images.append(image_file.read())
+            assert all(data.startswith(b"\x89PNG\r\n\x1a\n") for data in images)
+            assert images[0] != images[1]
+            print("PASS: ordered text and two distinct sealed images in one language reply")
 
             guided_events = {}
             for name in ("GuidedSnapshotReceived", "GuidedToolCallsReceived"):
