@@ -1,7 +1,7 @@
 ARG BUILDER_IMAGE="rust:1-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94"
 ARG FINAL_IMAGE="debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e"
 ARG PREPARED_BASE=runtime-base
-ARG LLAMA_SERVER_REVISION="5f55650a78f92aff4d48d671423e888fac0469ff"
+ARG LLAMA_SERVER_REVISION="7b923e60af99239b876f33c192b736623ab573cf"
 FROM ${BUILDER_IMAGE} AS builder
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
