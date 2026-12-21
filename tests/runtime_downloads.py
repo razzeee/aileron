@@ -174,8 +174,15 @@ def check_shared_weights(root, registry, request, call):
     assert installed("first").read_bytes() == b"held weight"
     assert installed("packaged").read_bytes() == updated
     assert not installed("packaged").samefile(packaged)
+    assert next(p for p in call("List")["profiles"] if p["profile_id"] == "first")["can_check_updates"]
+    assert not call("CheckModelUpdate", profile_id="first").get("revision")
     shared_manifest(root, registry, "first", "updated.gguf", updated)
-    call("InstallManifest", profile_id="first")
+    update = call("CheckModelUpdate", profile_id="first")
+    assert update["size_bytes"] == len(updated)
+    assert "error" in request("UpdateModel", profile_id="first", revision="stale")
+    assert installed("first").read_bytes() == b"held weight"
+    call("UpdateModel", profile_id="first", revision=update["revision"])
+    assert not call("CheckModelUpdate", profile_id="first").get("revision")
     assert installed("first").samefile(installed("packaged"))
     preview = call("PreviewProfileRemoval", profile_ids=["first"])
     assert "first" in preview["eligible"]
