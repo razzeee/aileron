@@ -36,6 +36,11 @@ first. The script runs Cargo with `--frozen` twice, using each side's root
 runtime manifests. It reads embedded metadata without installed profiles,
 local overrides, release pins, hardware probes or downloads.
 
+If the current daemon uses an API missing from the older llmfit release,
+pass `--base-code` to build the first run with the base revision's crates.
+Both runs still use the current runtime manifests. The report then includes
+changes to Aileron's discovery logic as well as changes to llmfit.
+
 The report counts additions and exits with status 1 for removals, changed
 IDs, lost tasks or source repositories, or disk estimates changing by at
 least 20% in either direction. It matches unique runtime and model pairs,
