@@ -43,30 +43,77 @@ fn prune_unused(paths: Vec<PathBuf>, only: Option<&Path>) -> io::Result<Vec<Stri
     if !metadata.is_dir() {
         return Ok(Vec::new());
     }
+    let protected = protected_models(paths)?;
+    let mut removed = Vec::new();
+    let mut remove = |path: &Path| {
+        if path.symlink_metadata()?.is_dir() {
+            std::fs::remove_dir_all(path)?;
+        } else {
+            std::fs::remove_file(path)?;
+        }
+        removed.push(
+            path.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        Ok(())
+    };
+    if let Some(path) = only {
+        for target in removal_targets(&root, vec![path.to_owned()])? {
+            visit_unused(&root, &root, Some(&target), &protected, None, &mut remove)?;
+        }
+    } else {
+        visit_unused(&root, &root, None, &protected, None, &mut remove)?;
+    }
+    Ok(removed)
+}
+
+fn protected_models(paths: Vec<PathBuf>) -> io::Result<ModelReferences> {
     let mut protected = model_references(paths)?;
     let system = resolve_links(
         &profiles::system_data_dir().join("models"),
         &mut protected.traversed,
     )?;
     protected.artifacts.insert(system);
-    let mut removed = Vec::new();
-    if let Some(path) = only {
-        let canonical_root = root.canonicalize()?;
-        let dependencies = model_references(vec![path.to_owned()])?;
-        for artifact in dependencies.artifacts {
-            let Ok(relative) = artifact.strip_prefix(&canonical_root) else {
-                continue;
-            };
-            if relative.as_os_str().is_empty() {
-                continue;
-            }
-            let target = root.join(relative);
-            prune_directories(&root, &root, Some(&target), &protected, None, &mut removed)?;
-        }
-    } else {
-        prune_directories(&root, &root, None, &protected, None, &mut removed)?;
+    Ok(protected)
+}
+
+fn removal_targets(root: &Path, paths: Vec<PathBuf>) -> io::Result<Vec<PathBuf>> {
+    let canonical_root = root.canonicalize()?;
+    let dependencies = model_references(paths)?;
+    Ok(dependencies
+        .artifacts
+        .iter()
+        .filter_map(|artifact| {
+            let relative = artifact.strip_prefix(&canonical_root).ok()?;
+            (!relative.as_os_str().is_empty()).then(|| root.join(relative))
+        })
+        .collect())
+}
+
+pub(super) fn estimate(kept: Vec<PathBuf>, selected: Vec<PathBuf>) -> io::Result<i64> {
+    estimate_in(&profiles::data_dir().join("models"), kept, selected)
+}
+
+fn estimate_in(root: &Path, kept: Vec<PathBuf>, mut selected: Vec<PathBuf>) -> io::Result<i64> {
+    selected.retain(|p| p.starts_with(root) && p != root);
+    if selected.is_empty() || !root.try_exists()? || !root.symlink_metadata()?.is_dir() {
+        return Ok(0);
     }
-    Ok(removed)
+    let protected = protected_models(kept)?;
+    let mut paths = HashSet::new();
+    for target in removal_targets(root, selected)? {
+        visit_unused(root, root, Some(&target), &protected, None, &mut |path| {
+            paths.insert(path.to_owned());
+            Ok(())
+        })?;
+    }
+    Ok(paths
+        .iter()
+        .filter(|p| !p.ancestors().skip(1).any(|a| paths.contains(a)))
+        .map(|p| super::stored_size_bytes(p))
+        .fold(0, i64::saturating_add))
 }
 
 fn model_references(paths: Vec<PathBuf>) -> io::Result<ModelReferences> {
@@ -179,13 +226,13 @@ fn legacy_partial_directories(directory: &Path) -> io::Result<HashSet<PathBuf>> 
     Ok(ancestors)
 }
 
-fn prune_directories(
+fn visit_unused(
     root: &Path,
     parent: &Path,
     only: Option<&Path>,
     protected: &ModelReferences,
     partial_directories: Option<&HashSet<PathBuf>>,
-    removed: &mut Vec<String>,
+    visit: &mut dyn FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     for entry in parent.read_dir()? {
         let entry = entry?;
@@ -222,7 +269,7 @@ fn prune_directories(
                 .any(|p| p.starts_with(&resolved))
         {
             if kind.is_dir() {
-                prune_directories(root, &path, only, protected, partial_directories, removed)?;
+                visit_unused(root, &path, only, protected, partial_directories, visit)?;
             }
             continue;
         }
@@ -236,26 +283,18 @@ fn prune_directories(
                 }
             };
             if partial_directories.contains(&path) {
-                prune_directories(
+                visit_unused(
                     root,
                     &path,
                     only,
                     protected,
                     Some(partial_directories),
-                    removed,
+                    visit,
                 )?;
                 continue;
             }
-            std::fs::remove_dir_all(&path)?;
-        } else {
-            std::fs::remove_file(&path)?;
         }
-        removed.push(
-            path.strip_prefix(root)
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        );
+        visit(&path)?;
     }
     Ok(())
 }
@@ -263,6 +302,28 @@ fn prune_directories(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_counts_shared_weights_only_after_the_last_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = root.join("a");
+        let b = root.join("b");
+        let weights = root.join("weights");
+        std::fs::create_dir(&weights).unwrap();
+        std::fs::write(weights.join("model"), [0; 100]).unwrap();
+        for path in [&a, &b] {
+            std::fs::create_dir(path).unwrap();
+            std::fs::write(path.join("config"), [0; 10]).unwrap();
+            std::os::unix::fs::symlink(&weights, path.join("shared")).unwrap();
+        }
+        assert_eq!(
+            estimate_in(root, vec![b.clone()], vec![a.clone()]).unwrap(),
+            10
+        );
+        assert_eq!(estimate_in(root, vec![], vec![a, b]).unwrap(), 120);
+        assert!(weights.join("model").exists());
+    }
 
     #[test]
     fn nested_partials_preserve_ancestors_and_report_only_removed_roots() {
@@ -279,13 +340,22 @@ mod tests {
             std::fs::create_dir_all(root.join(orphan).join("nested")).unwrap();
         }
         let mut removed = Vec::new();
-        prune_directories(
+        visit_unused(
             root,
             root,
             None,
             &ModelReferences::default(),
             None,
-            &mut removed,
+            &mut |path| {
+                std::fs::remove_dir_all(path)?;
+                removed.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+                Ok(())
+            },
         )
         .unwrap();
         removed.sort();

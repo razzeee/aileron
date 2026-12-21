@@ -13,12 +13,15 @@ use libadwaita::{ActionRow, AlertDialog, EntryRow, PreferencesGroup, Preferences
 use super::downloads_page::DownloadsMsg;
 use super::{RefreshGeneration, source_label};
 
+mod profile_cleanup;
+mod updates;
+
 const LIBRARY_PAGE_SIZE: usize = 24;
 
 pub fn build_pages(
     downloads: relm4::Sender<DownloadsMsg>,
     models_changed: Rc<dyn Fn()>,
-) -> [PreferencesPage; 3] {
+) -> [PreferencesPage; 4] {
     let tasks_page = PreferencesPage::new();
     let library_page = PreferencesPage::new();
     let installed_page = PreferencesPage::new();
@@ -76,7 +79,9 @@ pub fn build_pages(
     library_type.set_tooltip_text(Some("Filter profiles by type"));
     library_type.update_property(&[gtk4::accessible::Property::Label("Profile type")]);
 
+    let updates_page = PreferencesPage::new();
     let lists = ModelLists {
+        updates: updates::Updates::new(&updates_page),
         downloads,
         profiles: profile_groups.clone(),
         readiness: readiness_box.clone(),
@@ -151,16 +156,27 @@ pub fn build_pages(
     installed_page.add(&add);
     let cleanup_group = PreferencesGroup::new();
     cleanup_group.set_title("Storage");
+    let profiles = ActionRow::builder()
+        .title("Remove Unassigned Profiles…")
+        .subtitle("Choose which profiles to remove and see how much space you could free.")
+        .activatable(true)
+        .build();
+    profiles.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    profiles.connect_activated({
+        let lists = lists.clone();
+        move |row| profile_cleanup::open(row, lists.clone())
+    });
+    cleanup_group.add(&profiles);
     let cleanup = ActionRow::new();
-    cleanup.set_title("Remove Unused Models…");
-    cleanup.set_subtitle("Reclaim space from model files no installed profile uses.");
+    cleanup.set_title("Remove Unused Model Files…");
+    cleanup.set_subtitle("Delete leftover files without removing any profiles.");
     cleanup.set_activatable(true);
     cleanup.add_suffix(&gtk4::Image::from_icon_name("edit-clear-all-symbolic"));
     cleanup.connect_activated(|button| {
         let window = button.root().and_downcast::<gtk4::Window>();
         let dialog = AlertDialog::builder()
-            .heading("Remove unused models?")
-            .body("This deletes unused model files from your user store. Aileron keeps files used by installed profiles or active downloads.")
+            .heading("Remove unused model files?")
+            .body("Aileron keeps all installed profiles and any files used by profiles or active downloads.")
             .build();
         dialog.add_response("cancel", "Cancel");
         dialog.add_response("remove", "Remove");
@@ -177,7 +193,7 @@ pub fn build_pages(
                         .map(|reply| reply.removed).map_err(|e| e.to_string())
                 }).await;
                 let message = match result {
-                    Ok(Ok(removed)) if removed.is_empty() => "No unused models found.".to_owned(),
+                    Ok(Ok(removed)) if removed.is_empty() => "No unused model files found.".to_owned(),
                     Ok(Ok(removed)) => format!("Removed:\n{}", removed.join("\n")),
                     Ok(Err(reason)) => format!("Cleanup failed: {reason}"),
                     Err(_) => "Cleanup task failed.".to_owned(),
@@ -195,11 +211,13 @@ pub fn build_pages(
         move |_| refresh_readiness_list(&lists)
     });
 
-    [tasks_page, library_page, installed_page]
+    updates::setup(&updates_page, &lists);
+    [tasks_page, library_page, installed_page, updates_page]
 }
 
 #[derive(Clone)]
 struct ModelLists {
+    updates: Rc<updates::Updates>,
     downloads: relm4::Sender<DownloadsMsg>,
     profiles: Box,
     readiness: Box,
@@ -1234,7 +1252,11 @@ fn install_catalog_profile(profile_id: String, lists: ModelLists, window: Option
 
 type InstallResult = Result<(Vec<String>, Vec<UseCaseConflict>), String>;
 
-fn model_update_row(profile_id: String, lists: ModelLists) -> libadwaita::ButtonRow {
+fn model_update_row(
+    profile_id: String,
+    installed_at: String,
+    lists: ModelLists,
+) -> libadwaita::ButtonRow {
     let row = libadwaita::ButtonRow::builder()
         .title("Check for Updates")
         .build();
@@ -1250,6 +1272,7 @@ fn model_update_row(profile_id: String, lists: ModelLists) -> libadwaita::Button
         let lists = lists.clone();
         let id = profile_id.clone();
         let check_id = id.clone();
+        let installed_at = installed_at.clone();
         button.set_sensitive(false);
         button.set_title("Checking for Updates…");
         glib::spawn_future_local(async move {
@@ -1265,6 +1288,15 @@ fn model_update_row(profile_id: String, lists: ModelLists) -> libadwaita::Button
             .unwrap_or_else(|_| Err("The update check stopped.".into()));
             button.set_sensitive(true);
             button.set_title("Check for Updates");
+            updates::record_check(
+                &lists,
+                &id,
+                &installed_at,
+                result
+                    .as_ref()
+                    .map(|r| (r.revision.clone(), r.size_bytes))
+                    .ok(),
+            );
             let reply = match result {
                 Ok(reply) => reply,
                 Err(reason) => {
@@ -1281,41 +1313,53 @@ fn model_update_row(profile_id: String, lists: ModelLists) -> libadwaita::Button
                 }
                 return;
             };
-            let dialog = AlertDialog::builder()
-                .heading("Update Model?")
-                .body(format!(
-                    "Download the new version of {id} from Hugging Face? The model files total {}.",
-                    super::installed_size(reply.size_bytes)
-                ))
-                .build();
-            dialog.add_response("cancel", "Cancel");
-            dialog.add_response("update", "Update");
-            dialog.set_response_appearance("update", libadwaita::ResponseAppearance::Suggested);
-            dialog.set_close_response("cancel");
-            let parent = window.clone();
-            dialog.connect_response(Some("update"), move |_, _| {
-                let id = id.clone();
-                let revision = revision.clone();
-                run_profile_install(
-                    Some(id.clone()),
-                    lists.clone(),
-                    Some(parent.clone()),
-                    "Model updated",
-                    move || {
-                        let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
-                        let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-                        client
-                            .update_model(id, revision)
-                            .call()
-                            .map_err(|e| e.to_string())?;
-                        Ok((Vec::new(), Vec::new()))
-                    },
-                );
-            });
-            dialog.present(Some(&window));
+            confirm_model_update(id, revision, reply.size_bytes, lists, window);
         });
     });
     row
+}
+
+fn confirm_model_update(
+    id: String,
+    revision: String,
+    size_bytes: i64,
+    lists: ModelLists,
+    window: gtk4::Window,
+) {
+    use aileron_varlink::aileron_Models::VarlinkClientInterface;
+    let dialog = AlertDialog::builder()
+        .heading("Update Model?")
+        .body(format!(
+            "Download the new version of {id} from Hugging Face? The model files total {}.",
+            super::installed_size(size_bytes)
+        ))
+        .build();
+    dialog.add_response("cancel", "Cancel");
+    dialog.add_response("update", "Update");
+    dialog.set_response_appearance("update", libadwaita::ResponseAppearance::Suggested);
+    dialog.set_close_response("cancel");
+    let parent = window.clone();
+    dialog.connect_response(Some("update"), move |_, _| {
+        let id = id.clone();
+        let revision = revision.clone();
+        updates::install_started(&lists, &id);
+        run_profile_install(
+            Some(id.clone()),
+            lists.clone(),
+            Some(parent.clone()),
+            "Model updated",
+            move || {
+                let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+                let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                client
+                    .update_model(id, revision)
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                Ok((Vec::new(), Vec::new()))
+            },
+        );
+    });
+    dialog.present(Some(&window));
 }
 
 fn completed_install(
@@ -1342,6 +1386,9 @@ fn run_profile_install(
         .emit(DownloadsMsg::InstallStarted(profile.clone()));
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(install).await;
+        if let Some(id) = &profile {
+            lists.updates.installing.borrow_mut().remove(id);
+        }
         lists.downloads.emit(DownloadsMsg::InstallFinished(profile));
         refresh_model_page(&lists);
 
@@ -1418,7 +1465,7 @@ fn delete_profile(
                     window.as_ref(),
                     "Profile deleted",
                     &format!(
-                        "Could not remove the model files: {error}\n\nChoose \"Remove unused…\" to retry."
+                        "Could not remove the model files: {error}\n\nChoose \"Remove Unused Model Files…\" to retry."
                     ),
                 );
             }
@@ -1451,6 +1498,7 @@ fn delete_profile(
 }
 
 fn refresh_model_page(lists: &ModelLists) {
+    updates::refresh(lists, false);
     refresh_readiness_list(lists);
     refresh_library_list(lists);
     refresh_model_list(lists);
@@ -1546,7 +1594,7 @@ fn render_readiness_list(
         {
             let better = better_catalog_candidate(&catalog, &profile.profile_id, use_case);
             if let Some(candidate) = better {
-                let detail = current_task_detail(profile, &catalog, use_case, "Assigned");
+                let detail = current_task_detail(profile, &catalog, use_case);
                 let action_hint =
                     better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
                 let tooltip =
@@ -1592,7 +1640,7 @@ fn render_readiness_list(
                     Some(&profile.profile_id),
                     &detail,
                     button,
-                    Some(&format!("{}: {action_hint}", candidate.profile_id)),
+                    Some(&format!("{action_hint} with {}", candidate.profile_id)),
                     Some(&tooltip),
                 );
                 rows.push((readiness_sort_key("Ready"), use_case, row));
@@ -1601,11 +1649,7 @@ fn render_readiness_list(
                     use_case,
                     "Ready",
                     Some(&profile.profile_id),
-                    &format!(
-                        "Assigned to {} · {}",
-                        profile.profile_id,
-                        use_case_kind(use_case)
-                    ),
+                    &current_task_detail(profile, &catalog, use_case),
                     None,
                     None,
                     None,
@@ -1622,7 +1666,7 @@ fn render_readiness_list(
             if let Some(candidate) =
                 better_catalog_candidate(&catalog, &profile.profile_id, use_case)
             {
-                let detail = current_task_detail(profile, &catalog, use_case, "Installed");
+                let detail = current_task_detail(profile, &catalog, use_case);
                 let action_hint =
                     better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
                 let tooltip =
@@ -1634,7 +1678,7 @@ fn render_readiness_list(
                     Some(&profile.profile_id),
                     &detail,
                     Some(button),
-                    Some(&format!("{}: {action_hint}", candidate.profile_id)),
+                    Some(&format!("{action_hint} with {}", candidate.profile_id)),
                     Some(&tooltip),
                 );
                 rows.push((readiness_sort_key("Installed"), use_case, row));
@@ -1656,10 +1700,7 @@ fn render_readiness_list(
                     use_case,
                     "Installed",
                     Some(&profile.profile_id),
-                    &format!(
-                        "Installed: {} · Not assigned",
-                        installed_task_summary(profile, &catalog, use_case)
-                    ),
+                    &current_task_detail(profile, &catalog, use_case),
                     Some(button),
                     None,
                     None,
@@ -1789,6 +1830,7 @@ fn readiness_row(
         .build();
     details.add(&recommendation);
     if let Some(hint) = action_hint {
+        row.set_subtitle(hint);
         details.add(
             &ActionRow::builder()
                 .use_markup(false)
@@ -1864,17 +1906,16 @@ fn current_task_detail(
     profile: &aileron_varlink::aileron_Models::ProfileInfo,
     catalog: &[aileron_varlink::aileron_Models::CatalogProfileInfo],
     use_case: &str,
-    prefix: &str,
 ) -> String {
     catalog
         .iter()
         .find(|candidate| candidate.profile_id == profile.profile_id)
-        .map(|candidate| format!("{prefix}: {}", compact_task_summary(candidate, use_case)))
+        .map(|candidate| compact_task_summary(candidate, use_case))
         .unwrap_or_else(|| {
             format!(
-                "{prefix}: {} · {}",
-                profile.profile_id,
-                use_case_kind(use_case)
+                "{} · {}",
+                profile.runtime_id,
+                super::installed_size(profile.size_bytes)
             )
         })
 }
@@ -1883,8 +1924,8 @@ fn compact_task_summary(
     profile: &aileron_varlink::aileron_Models::CatalogProfileInfo,
     use_case: &str,
 ) -> String {
-    let mut parts = vec![profile.profile_id.clone()];
-    if let Some(score) = fit_score_label(task_fit_score(profile, use_case)) {
+    let mut parts = vec![profile.runtime_id.clone()];
+    if let Some(score) = comparable_task_fit_score(profile, use_case).and_then(fit_score_label) {
         parts.push(format!("Fit {score}"));
     } else {
         parts.push(fit_label(&profile.fit_level, profile.recommended).to_string());
@@ -1907,7 +1948,11 @@ fn better_action_hint(
         .unwrap_or_default();
 
     if candidate_score > 0.0 && current_score > 0.0 && candidate_score > current_score {
-        format!("Better: +{:.0} fit", candidate_score - current_score)
+        if candidate_score - current_score < 1.0 {
+            "Slightly higher task fit".into()
+        } else {
+            format!("Higher task fit: {current_score:.0} to {candidate_score:.0}")
+        }
     } else if let Some(score) = fit_score_label(candidate_score) {
         format!("Better: fit {score}")
     } else {
@@ -2331,7 +2376,11 @@ fn refresh_model_list(lists: &ModelLists) {
                 });
                 row.add_row(&details_btn);
                 if model.can_check_updates == Some(true) {
-                    row.add_row(&model_update_row(model.profile_id.clone(), lists.clone()));
+                    row.add_row(&model_update_row(
+                        model.profile_id.clone(),
+                        model.installed_at.clone(),
+                        lists.clone(),
+                    ));
                 }
 
                 let assign_btn = libadwaita::ButtonRow::builder()
@@ -2670,6 +2719,7 @@ mod tests {
     #[test]
     fn compact_task_summary_keeps_task_rows_scannable() {
         let mut profile = catalog_profile("gemma-4-e4b-it-q4-k-xl", "balanced", 4.85);
+        profile.use_cases = vec!["language.summarize".into()];
         profile.fit_score = 70.0;
         profile.use_case_fit_scores = vec![aileron_varlink::aileron_Models::UseCaseFitScore {
             use_case: "language.summarize".to_string(),
@@ -2678,7 +2728,7 @@ mod tests {
 
         assert_eq!(
             compact_task_summary(&profile, "language.summarize"),
-            "gemma-4-e4b-it-q4-k-xl · Fit 72/100 · 4.8 GiB"
+            format!("{} · Fit 72/100 · 4.8 GiB", profile.runtime_id)
         );
     }
 
@@ -2691,7 +2741,7 @@ mod tests {
 
         assert_eq!(
             better_action_hint(&[current], "current", &better, "language.summarize"),
-            "Better: +9 fit"
+            "Higher task fit: 70 to 79"
         );
     }
 
@@ -3169,9 +3219,12 @@ mod tests {
         }
     }
 
-    fn installed_profile(profile_id: &str) -> aileron_varlink::aileron_Models::ProfileInfo {
+    pub(super) fn installed_profile(
+        profile_id: &str,
+    ) -> aileron_varlink::aileron_Models::ProfileInfo {
         aileron_varlink::aileron_Models::ProfileInfo {
             can_check_updates: None,
+            can_recover_source: None,
             profile_id: profile_id.to_string(),
             model_id: profile_id.to_string(),
             runtime_id: "llm-vision-whisper".to_string(),

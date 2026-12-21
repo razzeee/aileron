@@ -434,6 +434,7 @@ mod tests {
     fn profile(use_cases: &[&str], assigned_use_cases: &[&str]) -> ProfileInfo {
         ProfileInfo {
             can_check_updates: None,
+            can_recover_source: None,
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             runtime_id: "runtime".to_string(),

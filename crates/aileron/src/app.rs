@@ -61,7 +61,7 @@ impl SimpleComponent for AppModel {
         let downloads = downloads_page::DownloadsPage::builder()
             .launch((window.clone(), breakpoint.clone()))
             .detach();
-        let [tasks, library, installed] = models_page::build_pages(
+        let [tasks, library, installed, updates] = models_page::build_pages(
             downloads.sender().clone(),
             std::rc::Rc::new(move || {
                 let _ = runtimes_sender.send(runtimes_page::RuntimesMsg::Refresh);
@@ -108,6 +108,13 @@ impl SimpleComponent for AppModel {
                 "runtimes",
                 "Runtimes",
                 "applications-system-symbolic",
+                None,
+            ),
+            (
+                &updates,
+                "updates",
+                "Updates",
+                "software-update-available-symbolic",
                 None,
             ),
             (
