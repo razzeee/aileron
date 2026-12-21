@@ -139,13 +139,16 @@ changes under `manifests/runtimes/` and ship them together.
 Each model manifest lists the files to download, their checksums and sizes, the supported tasks, and the runtime and llmfit metadata IDs. Installing the JSON file adds the profile to the manager and makes it available to `InstallManifest`. The user chooses whether to download the weights.
 
 Aileron uses llmfit metadata to choose tasks for models it discovers.
-Chat models with at least two distinct two-letter language codes in llmfit
-also offer `language.translate`. This does not guarantee translation quality
-for every language pair.
+Chat models also offer `language.translate` when llmfit lists at least two
+distinct language codes. Aileron accepts both two-letter and three-letter
+codes. Translation quality can vary by language pair.
 
-For discovered GGUFs, the offline catalog cannot tell whether a repository
-includes a vision projector. On install or update, Aileron adds `vision.describe`
-and `vision.ocr` if llmfit lists the `vision` capability and the selected
+For vision models, Aileron first checks GGUF repositories where llmfit
+found a projector. It checks repositories with unknown availability next
+and those where llmfit found no projector last.
+
+On install or update, Aileron adds `vision.describe` and `vision.ocr`
+if llmfit lists the `vision` capability and the selected
 revision supplies a matching projector with a checksum. Aileron prefers a
 projector named for the selected weights, then a shared `mmproj` file in
 the weights directory or a parent directory. Text-only profiles skip the
