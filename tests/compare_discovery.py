@@ -2,12 +2,14 @@
 
 import argparse
 from collections import defaultdict
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 
@@ -96,12 +98,23 @@ def compare(before, after):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", help="Git revision before the llmfit-core upgrade")
+    parser.add_argument(
+        "--base-code", action="store_true",
+        help="Use the base revision's crates for the first run if the llmfit API changed",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
         workspace = Path(directory)
         for name in ("crates", "manifests"):
             shutil.copytree(ROOT / name, workspace / name)
-        previous, before = discover(workspace, args.base)
+        baseline = workspace
+        if args.base_code:
+            baseline = workspace / "baseline"
+            archive = subprocess.check_output(["git", "archive", args.base, "crates"], cwd=ROOT)
+            with tarfile.open(fileobj=io.BytesIO(archive)) as files:
+                files.extractall(baseline, filter="data")
+            shutil.copytree(ROOT / "manifests", baseline / "manifests")
+        previous, before = discover(baseline, args.base)
         current, after = discover(workspace)
     changes, added = compare(before, after)
     print(f"llmfit-core {previous} -> {current}: {len(before)} -> {len(after)} profiles, "
