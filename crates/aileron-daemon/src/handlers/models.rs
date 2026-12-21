@@ -109,19 +109,7 @@ impl VarlinkInterface for ModelsHandler {
 
     fn list(&self, call: &mut dyn Call_List) -> varlink::Result<()> {
         self.rt.block_on(async {
-            let updates = if self
-                .state
-                .0
-                .lock()
-                .await
-                .profiles
-                .all()
-                .any(|p| !p.llmfit_model_id.is_empty())
-            {
-                model_update_catalog().ok()
-            } else {
-                None
-            };
+            let updates = model_update_catalog().ok();
             let guard = self.state.0.lock().await;
             let mut assignments = HashMap::<String, Vec<String>>::new();
             for &use_case in manifests::SUPPORTED_USE_CASES {
@@ -147,11 +135,13 @@ impl VarlinkInterface for ModelsHandler {
                         profile.runtime_images.clone()
                     };
                     ProfileInfo {
-                        can_recover_source: Some(updates.as_ref().is_some_and(
-                            |(runtimes, ids)| !recovery_sources(profile, ids, runtimes).is_empty(),
-                        )),
-                        can_check_updates: Some(updates.as_ref().is_some_and(|(runtimes, ids)| {
-                            discovery_source(profile, ids, runtimes).is_ok()
+                        can_recover_source: Some(updates.as_ref().is_some_and(|catalog| {
+                            !recovery_sources(profile, &catalog.ids, &catalog.runtimes).is_empty()
+                        })),
+                        can_check_updates: Some(updates.as_ref().is_some_and(|catalog| {
+                            catalog.compatible_pin(profile).is_some()
+                                || discovery_source(profile, &catalog.ids, &catalog.runtimes)
+                                    .is_ok()
                         })),
                         profile_id: profile.profile_id.clone(),
                         model_id: profile.model_id.clone(),
@@ -272,7 +262,11 @@ impl VarlinkInterface for ModelsHandler {
         profile_id: String,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
-            let (runtimes, pinned) = model_update_catalog().context("Cannot load model catalog")?;
+            let UpdateCatalog {
+                runtimes,
+                ids: pinned,
+                ..
+            } = model_update_catalog().context("Cannot load model catalog")?;
             anyhow::ensure!(!pinned.contains(&profile_id), "Profile is already pinned");
             export_discovered_manifest(&profile_id, &runtimes, fetch_hf_model_info).await
         });
@@ -2284,7 +2278,7 @@ struct HfLfs {
 enum InstallOrigin {
     Explicit,
     Discovered(String),
-    Update { repo: String, epoch: u64 },
+    Update { repo: Option<String>, epoch: u64 },
 }
 
 struct ModelUpdate {
@@ -2294,14 +2288,51 @@ struct ModelUpdate {
     origin: InstallOrigin,
 }
 
-fn model_update_catalog() -> anyhow::Result<(manifests::RuntimeManifestStore, HashSet<String>)> {
+struct UpdateCatalog {
+    runtimes: manifests::RuntimeManifestStore,
+    ids: HashSet<String>,
+    pins: Vec<ModelManifest>,
+}
+
+impl UpdateCatalog {
+    fn compatible_pin(&self, profile: &Profile) -> Option<&ModelManifest> {
+        let pin = self
+            .pins
+            .iter()
+            .find(|m| m.profile_id == profile.profile_id)?;
+        let runtime_matches = pin.runtime_id == profile.runtime_id
+            || (pin.runtime_id == COMBINED_RUNTIME_ID
+                && matches!(
+                    profile.runtime_id.as_str(),
+                    LLAMA_RUNTIME_ID | WHISPER_RUNTIME_ID
+                ));
+        (profile.source == "user"
+            && profile.discovery_repo.is_none()
+            && runtime_matches
+            && pin.model_id == profile.model_id
+            && pin.llmfit_model_id == profile.llmfit_model_id
+            && !pin.artifacts.is_empty()
+            && pin.artifacts.len() == profile.artifact_hashes.len()
+            && pin.artifacts.iter().all(|a| {
+                profile
+                    .artifact_hashes
+                    .iter()
+                    .any(|h| h.filename == a.filename && h.role == a.role)
+            }))
+        .then_some(pin)
+    }
+}
+
+fn model_update_catalog() -> anyhow::Result<UpdateCatalog> {
     let dirs = manifests::manifest_dirs();
     let runtimes = manifests::RuntimeManifestStore::load_from_dirs(dirs.clone())?;
-    let pinned = manifests::pinned_manifests(&dirs, &runtimes)?
-        .into_iter()
-        .map(|m| m.profile_id)
-        .collect();
-    Ok((runtimes, pinned))
+    let pins = manifests::pinned_manifests(&dirs, &runtimes)?;
+    let ids = pins.iter().map(|m| m.profile_id.clone()).collect();
+    Ok(UpdateCatalog {
+        runtimes,
+        ids,
+        pins,
+    })
 }
 
 fn recovery_sources(
@@ -2369,7 +2400,11 @@ async fn recover_model_source(state: &SharedState, id: &str) -> anyhow::Result<b
             state.current_profile_epoch(id),
         )
     };
-    let (runtimes, pinned) = model_update_catalog()?;
+    let UpdateCatalog {
+        runtimes,
+        ids: pinned,
+        ..
+    } = model_update_catalog()?;
     let sources = recovery_sources(&profile, &pinned, &runtimes);
     if sources.is_empty() {
         return Ok(false);
@@ -2387,7 +2422,11 @@ async fn recover_model_source(state: &SharedState, id: &str) -> anyhow::Result<b
     {
         return Ok(false);
     }
-    let (runtimes, pinned) = model_update_catalog()?;
+    let UpdateCatalog {
+        runtimes,
+        ids: pinned,
+        ..
+    } = model_update_catalog()?;
     let mut guard = state.0.lock().await;
     anyhow::ensure!(
         state.current_profile_epoch(id) == epoch && !guard.installing_profiles.contains_key(id),
@@ -2421,22 +2460,34 @@ async fn resolve_model_update(
         let profile = guard.profiles.get(id).context("Profile not found.")?;
         (profile.clone(), state.current_profile_epoch(id))
     };
-    let (runtimes, pinned) = model_update_catalog()?;
-    let (repo, model) = discovery_source(&profile, &pinned, &runtimes)?;
-    let info = fetch_hf_model_info(repo).await?;
-    let manifest = model_update_manifest(&profile, model, repo, &info, &runtimes)?;
+    let catalog = model_update_catalog()?;
+    let (manifest, revision, repo) = if let Some(pin) = catalog.compatible_pin(&profile) {
+        let mut manifest = pin.clone();
+        manifest.runtime_id.clone_from(&profile.runtime_id);
+        manifest
+            .runtime_options
+            .clone_from(&profile.runtime_options);
+        manifest.use_cases.clone_from(&profile.use_cases);
+        manifest
+            .specializations
+            .clone_from(&profile.specializations);
+        let revision = artifact_revision_dir(Path::new(id), &manifest.artifacts)?;
+        (manifest, revision.display().to_string(), None)
+    } else {
+        let (repo, model) = discovery_source(&profile, &catalog.ids, &catalog.runtimes)?;
+        let info = fetch_hf_model_info(repo).await?;
+        let manifest = model_update_manifest(&profile, model, repo, &info, &catalog.runtimes)?;
+        (manifest, info.sha, Some(repo.to_owned()))
+    };
     if same_model_files(&profile, &manifest.artifacts) {
         return Ok(None);
     }
     let size_bytes = manifests::artifact_size_bytes(&manifest.artifacts)?.try_into()?;
     Ok(Some(ModelUpdate {
-        revision: info.sha,
+        revision,
         size_bytes,
         manifest,
-        origin: InstallOrigin::Update {
-            repo: repo.to_owned(),
-            epoch,
-        },
+        origin: InstallOrigin::Update { repo, epoch },
     }))
 }
 
@@ -2897,7 +2948,7 @@ async fn install_manifest_data_inner(
             None
         }
         InstallOrigin::Update { repo, epoch } => {
-            profile.discovery_repo = Some(repo);
+            profile.discovery_repo = repo;
             Some(epoch)
         }
     };
@@ -3971,10 +4022,20 @@ async fn register_profile(
     update_epoch: Option<u64>,
 ) -> anyhow::Result<(Vec<String>, Vec<UseCaseConflict>)> {
     if update_epoch.is_some() {
-        anyhow::ensure!(
-            manifests::find_model_manifest(&profile.profile_id)?.is_none(),
-            "This model is now managed by a manifest."
-        );
+        let catalog = model_update_catalog()?;
+        if profile.discovery_repo.is_some() {
+            anyhow::ensure!(
+                !catalog.ids.contains(&profile.profile_id),
+                "This model is now managed by a manifest."
+            );
+        } else {
+            anyhow::ensure!(
+                catalog
+                    .compatible_pin(&profile)
+                    .is_some_and(|pin| same_model_files(&profile, &pin.artifacts)),
+                "The catalog changed during the update."
+            );
+        }
     }
     let mut guard = state.0.lock().await;
     if let Some(epoch) = update_epoch {

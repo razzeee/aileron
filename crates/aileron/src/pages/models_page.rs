@@ -1330,7 +1330,7 @@ fn confirm_model_update(
     let dialog = AlertDialog::builder()
         .heading("Update Model?")
         .body(format!(
-            "Download the new version of {id} from Hugging Face? The model files total {}.",
+            "Download the new version of {id}? The model files total {}.",
             super::installed_size(size_bytes)
         ))
         .build();

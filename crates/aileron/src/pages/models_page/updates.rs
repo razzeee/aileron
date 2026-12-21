@@ -54,7 +54,7 @@ impl Updates {
         check.add_css_class("pill");
         check.set_halign(gtk4::Align::Center);
         group.add(&check);
-        group.set_description(Some("Check Hugging Face and runtime registries for new versions. Choose which updates to download."));
+        group.set_description(Some("Check the model catalog, Hugging Face and runtime registries for new versions. Choose which updates to download."));
         page.add(&group);
         let content = Box::new(Orientation::Vertical, 24);
         let results = PreferencesGroup::new();
