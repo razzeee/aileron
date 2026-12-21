@@ -2163,6 +2163,11 @@ struct HfSibling {
 }
 
 impl HfSibling {
+    fn gguf_filename(&self) -> Option<String> {
+        let filename = self.rfilename.rsplit('/').next()?.to_ascii_lowercase();
+        filename.ends_with(".gguf").then_some(filename)
+    }
+
     fn has_checksum(&self) -> bool {
         self.lfs
             .as_ref()
@@ -2524,8 +2529,9 @@ fn select_hf_mmproj_file<'a>(
         .iter()
         .filter(|sibling| sibling.has_checksum())
         .filter(|sibling| {
-            let filename = sibling.rfilename.to_ascii_lowercase();
-            filename.ends_with(".gguf") && filename.contains("mmproj")
+            sibling
+                .gguf_filename()
+                .is_some_and(|name| name.contains("mmproj"))
         })
         .filter_map(|sibling| {
             let path = Path::new(&sibling.rfilename);
@@ -2561,8 +2567,10 @@ fn is_model_gguf_candidate(sibling: &HfSibling) -> bool {
     if !sibling.has_checksum() {
         return false;
     }
-    let filename = sibling.rfilename.to_ascii_lowercase();
-    filename.ends_with(".gguf") && !filename.contains("mmproj") && !filename.contains("/.")
+    !sibling.rfilename.contains("/.")
+        && sibling
+            .gguf_filename()
+            .is_some_and(|name| !name.contains("mmproj"))
 }
 
 fn hf_file_score(filename: &str) -> (usize, usize, String) {
@@ -8537,6 +8545,27 @@ mod tests {
             artifacts[1]
                 .url
                 .ends_with("/0123456789abcdef/mmproj-F16.gguf")
+        );
+    }
+
+    #[test]
+    fn gguf_projector_detection_ignores_directory_names() {
+        let weights = "mmproj-assets/model-Q4_K_M.gguf";
+        let mut files = vec![hf_sibling(weights, &"a".repeat(64), 100)];
+        assert!(select_hf_mmproj_file(weights, &files).unwrap().is_none());
+
+        let projector = "MMProj-Q4_K_M.gguf";
+        files.push(hf_sibling(projector, &"b".repeat(64), 10));
+        assert_eq!(
+            select_hf_model_files("Q4_K_M", &files).unwrap()[0].rfilename,
+            weights
+        );
+        assert_eq!(
+            select_hf_mmproj_file(weights, &files)
+                .unwrap()
+                .unwrap()
+                .rfilename,
+            projector
         );
     }
 
