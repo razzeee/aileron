@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use aileron_varlink::SUPPORTED_USE_CASES as USE_CASES;
-use aileron_varlink::aileron_Models::UseCaseConflict;
+use aileron_varlink::aileron_Models::{CatalogProfileInfo, ProfileInfo, UseCaseConflict};
 use gtk4::prelude::*;
 use gtk4::{Box, Button, CheckButton, DropDown, Label, ListBox, Orientation, SearchEntry};
 use libadwaita::prelude::*;
@@ -857,6 +857,23 @@ fn show_catalog_profile_details(
     }
 }
 
+fn profile_details(model: &ProfileInfo) -> ProfileDetails {
+    ProfileDetails {
+        profile_id: model.profile_id.clone(),
+        model_id: model.model_id.clone(),
+        runtime_id: model.runtime_id.clone(),
+        artifact_path: model.artifact_path.clone(),
+        source: source_label(&model.source).to_string(),
+        runtime_images: model
+            .runtime_images
+            .iter()
+            .map(|image| format!("{}: {}", image.variant, image.image_ref))
+            .collect(),
+        use_cases: model.use_cases.clone(),
+        assigned_use_cases: model.assigned_use_cases.clone(),
+    }
+}
+
 fn show_profile_details(window: Option<&gtk4::Window>, details: &ProfileDetails) {
     let page = PreferencesPage::new();
     let tasks = PreferencesGroup::builder().title("Tasks").build();
@@ -1581,6 +1598,8 @@ fn render_readiness_list(
         }
     };
 
+    let profiles = Rc::new(profiles);
+    let catalog = Rc::new(catalog);
     let assigned: HashSet<&str> = profiles
         .iter()
         .flat_map(|profile| profile.assigned_use_cases.iter().map(String::as_str))
@@ -1592,70 +1611,20 @@ fn render_readiness_list(
             .iter()
             .find(|profile| profile.assigned_use_cases.iter().any(|uc| uc == use_case))
         {
+            let row = task_row(use_case, "Assigned");
             let better = better_catalog_candidate(&catalog, &profile.profile_id, use_case);
             if let Some(candidate) = better {
-                let detail = current_task_detail(profile, &catalog, use_case);
-                let action_hint =
-                    better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
-                let tooltip =
-                    better_candidate_tooltip(Some(profile), &catalog, candidate, use_case);
-                let installed_better = profiles
-                    .iter()
-                    .any(|installed| installed.profile_id == candidate.profile_id);
-                let button = if installed_better {
-                    let button = Button::with_label("Assign better");
-                    button.set_valign(gtk4::Align::Center);
-                    let profile_id = candidate.profile_id.clone();
-                    let use_case = use_case.to_string();
-                    let lists_for_assign = lists.clone();
-                    button.connect_clicked(move |btn| {
-                        let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-                        assign_tasks(
-                            vec![(profile_id.clone(), use_case.clone())],
-                            lists_for_assign.clone(),
-                            window,
-                        );
-                    });
-                    Some(button)
-                } else {
-                    let button = Button::with_label("Install better");
-                    button.set_valign(gtk4::Align::Center);
-                    button.set_sensitive(!candidate.installing);
-                    let profile_id = candidate.profile_id.clone();
-                    let lists_for_install = lists.clone();
-                    button.connect_clicked(move |btn| {
-                        btn.set_sensitive(false);
-                        let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-                        install_catalog_profile(
-                            profile_id.clone(),
-                            lists_for_install.clone(),
-                            window,
-                        );
-                    });
-                    Some(button)
-                };
-                let row = readiness_row(
-                    use_case,
-                    "Ready",
-                    Some(&profile.profile_id),
-                    &detail,
-                    button,
-                    Some(&format!("{action_hint} with {}", candidate.profile_id)),
-                    Some(&tooltip),
-                );
-                rows.push((readiness_sort_key("Ready"), use_case, row));
-            } else {
-                let row = readiness_row(
-                    use_case,
-                    "Ready",
-                    Some(&profile.profile_id),
-                    &current_task_detail(profile, &catalog, use_case),
-                    None,
-                    None,
-                    None,
-                );
-                rows.push((readiness_sort_key("Ready"), use_case, row));
+                let hint = better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
+                row.set_subtitle(&format!("{hint} with {}", candidate.profile_id));
             }
+            let current = profile.clone();
+            let catalog = catalog.clone();
+            let profiles = profiles.clone();
+            let lists = lists.clone();
+            row.connect_activated(move |row| {
+                show_assigned_task(row, use_case, &current, &profiles, &catalog, &lists);
+            });
+            rows.push((readiness_sort_key("Ready"), use_case, row));
             continue;
         }
 
@@ -1790,6 +1759,247 @@ fn readiness_sort_key(status: &str) -> u8 {
     if status == "Ready" { 1 } else { 0 }
 }
 
+fn task_row(use_case: &str, label: &str) -> ActionRow {
+    let row = ActionRow::builder()
+        .title(task_name(use_case))
+        .activatable(true)
+        .use_markup(false)
+        .tooltip_text(use_case)
+        .build();
+    let state = Label::new(Some(label));
+    state.add_css_class("dim-label");
+    row.add_suffix(&state);
+    row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    row
+}
+
+fn task_alternatives<'a>(
+    task: &str,
+    current: &str,
+    profiles: &'a [ProfileInfo],
+    catalog: &[CatalogProfileInfo],
+) -> (Vec<&'a ProfileInfo>, Vec<usize>) {
+    let installed = profiles
+        .iter()
+        .filter(|p| p.profile_id != current && p.use_cases.iter().any(|uc| uc == task))
+        .collect();
+    let ids: HashSet<_> = profiles.iter().map(|p| p.profile_id.as_str()).collect();
+    let mut available: Vec<_> = catalog
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            !ids.contains(p.profile_id.as_str()) && p.use_cases.iter().any(|uc| uc == task)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let assigned = HashSet::new();
+    available.sort_by(|a, b| {
+        let a = &catalog[*a];
+        let b = &catalog[*b];
+        let rank = |p: &CatalogProfileInfo| {
+            (
+                comparable_task_fit_score(p, task).is_none(),
+                task_fit_score(p, task) <= 0.0,
+                p.disk_size_gb * 1024.0 < 0.5,
+            )
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| compare_candidates(a, b, &assigned, task))
+    });
+    (installed, available)
+}
+
+fn show_assigned_task(
+    parent: &ActionRow,
+    task: &'static str,
+    current: &ProfileInfo,
+    profiles: &[ProfileInfo],
+    catalog: &Rc<Vec<CatalogProfileInfo>>,
+    lists: &ModelLists,
+) {
+    let page = PreferencesPage::new();
+    let toolbar = libadwaita::ToolbarView::new();
+    toolbar.add_top_bar(&libadwaita::HeaderBar::new());
+    toolbar.set_content(Some(&page));
+    let dialog = libadwaita::Dialog::builder()
+        .title(task_name(task))
+        .content_width(520)
+        .content_height(540)
+        .child(&toolbar)
+        .build();
+    let group = PreferencesGroup::builder()
+        .title("Assigned Profile")
+        .build();
+    let row = ActionRow::builder()
+        .use_markup(false)
+        .activatable(true)
+        .title(&current.profile_id)
+        .subtitle(current_task_detail(current, catalog, task))
+        .build();
+    row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    let details = profile_details(current);
+    row.connect_activated(move |row| {
+        show_profile_details(row.root().and_downcast::<gtk4::Window>().as_ref(), &details);
+    });
+    group.add(&row);
+    page.add(&group);
+
+    let (installed, available) = task_alternatives(task, &current.profile_id, profiles, catalog);
+    let better = better_catalog_candidate(catalog, &current.profile_id, task);
+    let recommendation = better.map(|candidate| {
+        let hint = better_action_hint(catalog, &current.profile_id, candidate, task);
+        (
+            candidate.profile_id.clone(),
+            hint,
+            better_candidate_tooltip(Some(current), catalog, candidate, task),
+        )
+    });
+    if installed.is_empty() && available.is_empty() {
+        group.set_description(Some("No other profiles support this task."));
+        dialog.set_content_height(240);
+    }
+    if !installed.is_empty() {
+        let group = PreferencesGroup::builder()
+            .title("Other Installed Profiles")
+            .build();
+        for profile in installed {
+            let button = Button::with_label("Assign");
+            let id = profile.profile_id.clone();
+            let lists = lists.clone();
+            button.connect_clicked(move |btn| {
+                assign_tasks(
+                    vec![(id.clone(), task.into())],
+                    lists.clone(),
+                    btn.root().and_downcast(),
+                );
+            });
+            group.add(&alternative_row(
+                &profile.profile_id,
+                current_task_detail(profile, catalog, task),
+                button,
+                &dialog,
+                recommendation.as_ref(),
+            ));
+        }
+        page.add(&group);
+    }
+    if !available.is_empty() {
+        let group = PreferencesGroup::builder().title("Profile Library").build();
+        let search = SearchEntry::builder()
+            .placeholder_text("Search compatible profiles")
+            .build();
+        search.update_property(&[gtk4::accessible::Property::Label(
+            "Search compatible profiles",
+        )]);
+        group.add(&search);
+        let library = ListBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .margin_top(12)
+            .build();
+        let empty = Label::new(Some("No matching profiles"));
+        empty.set_margin_top(12);
+        let more = Button::with_label("Show More Profiles");
+        more.set_halign(gtk4::Align::Center);
+        more.set_margin_top(12);
+        let catalog = catalog.clone();
+        let lists = lists.clone();
+        let render = Rc::new(glib::clone!(
+            #[weak]
+            library,
+            #[weak]
+            dialog,
+            #[weak]
+            empty,
+            move |query: &str, more: &Button, offset: usize| {
+                if offset == 0 {
+                    library.remove_all();
+                }
+                let mut matches = available
+                    .iter()
+                    .map(|i| &catalog[*i])
+                    .filter(|p| library_profile_matches(p, LibraryTypeFilter::All, query))
+                    .skip(offset)
+                    .peekable();
+                empty.set_visible(offset == 0 && matches.peek().is_none());
+                for profile in matches.by_ref().take(LIBRARY_PAGE_SIZE) {
+                    let button = install_profile_button(profile, &lists, "Install");
+                    let mut summary = compact_task_summary(profile, task);
+                    if profile.fit_level == "too_large"
+                        && comparable_task_fit_score(profile, task).is_some()
+                    {
+                        summary.push_str(" · Too large");
+                    }
+                    library.append(&alternative_row(
+                        &profile.profile_id,
+                        summary,
+                        button,
+                        &dialog,
+                        recommendation.as_ref(),
+                    ));
+                }
+                more.set_visible(matches.peek().is_some());
+            }
+        ));
+        render("", &more, 0);
+        search.connect_search_changed(glib::clone!(
+            #[weak]
+            more,
+            #[strong]
+            render,
+            move |search| render(&search.text(), &more, 0)
+        ));
+        more.connect_clicked(glib::clone!(
+            #[weak]
+            search,
+            #[weak]
+            library,
+            move |more| {
+                let offset = library
+                    .last_child()
+                    .and_downcast::<gtk4::ListBoxRow>()
+                    .map_or(0, |row| row.index() as usize + 1);
+                render(&search.text(), more, offset);
+            }
+        ));
+        group.add(&library);
+        group.add(&empty);
+        group.add(&more);
+        page.add(&group);
+    }
+    dialog.present(Some(parent));
+}
+
+fn alternative_row(
+    id: &str,
+    detail: String,
+    button: Button,
+    dialog: &libadwaita::Dialog,
+    recommendation: Option<&(String, String, String)>,
+) -> ActionRow {
+    let row = ActionRow::builder()
+        .use_markup(false)
+        .title(id)
+        .subtitle(&detail)
+        .build();
+    if let Some((_, hint, reason)) = recommendation.filter(|(candidate, _, _)| candidate == id) {
+        row.set_subtitle(&format!("{detail}\n{hint}"));
+        row.set_tooltip_text(Some(reason));
+        button.add_css_class("suggested-action");
+    }
+    button.set_valign(gtk4::Align::Center);
+    button.connect_clicked(glib::clone!(
+        #[weak]
+        dialog,
+        move |_| {
+            dialog.close();
+        }
+    ));
+    row.add_suffix(&button);
+    row
+}
+
 fn readiness_row(
     use_case: &str,
     status: &str,
@@ -1799,26 +2009,17 @@ fn readiness_row(
     action_hint: Option<&str>,
     tooltip: Option<&str>,
 ) -> ActionRow {
-    let row = ActionRow::builder()
-        .title(task_name(use_case))
-        .activatable(true)
-        .use_markup(false)
-        .tooltip_text(use_case)
-        .build();
-    let label = match status {
-        "Ready" => "Assigned",
-        "Installed" => "Profile installed",
-        "Missing" if profile.is_some() => "Not installed",
-        "Missing" => "Unavailable",
-        other => other,
-    };
-    let state = Label::new(Some(label));
-    state.add_css_class("dim-label");
-    row.add_suffix(&state);
-    row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
+    let row = task_row(
+        use_case,
+        match status {
+            "Installed" => "Profile installed",
+            "Missing" if profile.is_some() => "Not installed",
+            "Missing" => "Unavailable",
+            other => other,
+        },
+    );
     let details = PreferencesGroup::builder()
         .title(match status {
-            "Ready" => "Assigned Profile",
             "Installed" => "Installed Profile",
             _ => "Recommended Profile",
         })
@@ -1930,7 +2131,11 @@ fn compact_task_summary(
     } else {
         parts.push(fit_label(&profile.fit_level, profile.recommended).to_string());
     }
-    parts.push(format_size(profile.disk_size_gb));
+    parts.push(if profile.disk_size_gb * 1024.0 >= 0.5 {
+        format_size(profile.disk_size_gb)
+    } else {
+        "Size unknown".into()
+    });
     parts.join(" · ")
 }
 
@@ -2076,18 +2281,30 @@ fn recommendation_button(
         });
         button
     } else {
-        let button = Button::with_label("Install better");
-        button.set_valign(gtk4::Align::Center);
-        button.set_sensitive(!candidate.installing);
-        let profile_id = candidate.profile_id.clone();
-        let lists_for_install = lists.clone();
-        button.connect_clicked(move |btn| {
-            btn.set_sensitive(false);
-            let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
-            install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
-        });
-        button
+        install_profile_button(candidate, lists, "Install better")
     }
+}
+
+fn install_profile_button(
+    candidate: &CatalogProfileInfo,
+    lists: &ModelLists,
+    label: &str,
+) -> Button {
+    let button = Button::with_label(if candidate.installing {
+        "Installing…"
+    } else {
+        label
+    });
+    button.set_valign(gtk4::Align::Center);
+    button.set_sensitive(!candidate.installing);
+    let profile_id = candidate.profile_id.clone();
+    let lists_for_install = lists.clone();
+    button.connect_clicked(move |btn| {
+        btn.set_sensitive(false);
+        let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
+        install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
+    });
+    button
 }
 
 fn use_case_kind(use_case: &str) -> &'static str {
@@ -2356,20 +2573,7 @@ fn refresh_model_list(lists: &ModelLists) {
                 let details_btn = libadwaita::ButtonRow::builder()
                     .title("Profile Details")
                     .build();
-                let details = ProfileDetails {
-                    profile_id: model.profile_id.clone(),
-                    model_id: model.model_id.clone(),
-                    runtime_id: model.runtime_id.clone(),
-                    artifact_path: model.artifact_path.clone(),
-                    source: source_label(&model.source).to_string(),
-                    runtime_images: model
-                        .runtime_images
-                        .iter()
-                        .map(|image| format!("{}: {}", image.variant, image.image_ref))
-                        .collect(),
-                    use_cases: model.use_cases.clone(),
-                    assigned_use_cases: model.assigned_use_cases.clone(),
-                };
+                let details = profile_details(model);
                 details_btn.connect_activated(move |btn| {
                     let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                     show_profile_details(window.as_ref(), &details);
@@ -3168,6 +3372,25 @@ mod tests {
                 .map(|profile| profile.profile_id.as_str()),
             Some("better")
         );
+    }
+
+    #[test]
+    fn assigned_task_offers_compatible_profiles_without_a_better_score() {
+        let task = "language.summarize";
+        let profiles = [installed_profile("current"), installed_profile("other")];
+        let mut catalog = ["current", "other", "unscored", "available", "unrelated"]
+            .map(|id| catalog_profile(id, "small", 1.0));
+        for profile in &mut catalog[..4] {
+            profile.use_cases = vec![task.into()];
+        }
+        catalog[2].disk_size_gb = 0.00018;
+        assert!(compact_task_summary(&catalog[2], task).contains("Size unknown"));
+        catalog[3].fit_score = 55.0;
+        assert!(better_catalog_candidate(&catalog, "current", task).is_none());
+        let (installed, available) = task_alternatives(task, "current", &profiles, &catalog);
+        assert_eq!(installed.len(), 1);
+        assert_eq!(installed[0].profile_id, "other");
+        assert_eq!(available, [3, 2]);
     }
 
     fn catalog_profile(
