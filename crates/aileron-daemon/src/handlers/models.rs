@@ -58,6 +58,55 @@ impl ModelsHandler {
 }
 
 impl VarlinkInterface for ModelsHandler {
+    fn preview_profile_removal(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Models::Call_PreviewProfileRemoval,
+        profile_ids: Vec<String>,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            let _cleanup = model_cleanup::MODEL_CLEANUP.lock().await;
+            let guard = self.state.0.lock().await;
+            let mut eligible = Vec::new();
+            let mut selected = Vec::new();
+            let mut kept = Vec::new();
+            for profile in guard.profiles.all() {
+                let id = &profile.profile_id;
+                let available = profile.source != "system"
+                    && !guard.installing_profiles.contains_key(id)
+                    && !guard
+                        .sessions
+                        .values()
+                        .any(|session| session.profile_id == *id)
+                    && !profile_assigned(&guard, id);
+                if available {
+                    eligible.push(id.clone());
+                }
+                if available && profile_ids.contains(id) {
+                    selected.push(profile.artifact_path.clone());
+                } else {
+                    kept.push(profile.artifact_path.clone());
+                }
+            }
+            kept.extend(
+                guard
+                    .installing_profiles
+                    .values()
+                    .flat_map(|i| i.artifact_paths.iter().cloned()),
+            );
+            drop(guard);
+            eligible.sort();
+            let bytes = if selected.is_empty() {
+                0
+            } else {
+                tokio::task::spawn_blocking(move || model_cleanup::estimate(kept, selected))
+                    .await
+                    .map_err(io_err)?
+                    .map_err(io_err)?
+            };
+            call.reply(eligible, bytes)
+        })
+    }
+
     fn list(&self, call: &mut dyn Call_List) -> varlink::Result<()> {
         self.rt.block_on(async {
             let updates = if self
@@ -67,7 +116,7 @@ impl VarlinkInterface for ModelsHandler {
                 .await
                 .profiles
                 .all()
-                .any(|p| p.discovery_repo.is_some())
+                .any(|p| !p.llmfit_model_id.is_empty())
             {
                 model_update_catalog().ok()
             } else {
@@ -98,6 +147,9 @@ impl VarlinkInterface for ModelsHandler {
                         profile.runtime_images.clone()
                     };
                     ProfileInfo {
+                        can_recover_source: Some(updates.as_ref().is_some_and(
+                            |(runtimes, ids)| !recovery_sources(profile, ids, runtimes).is_empty(),
+                        )),
                         can_check_updates: Some(updates.as_ref().is_some_and(|(runtimes, ids)| {
                             discovery_source(profile, ids, runtimes).is_ok()
                         })),
@@ -128,6 +180,37 @@ impl VarlinkInterface for ModelsHandler {
                 .collect();
 
             call.reply(profiles)
+        })
+    }
+
+    fn refresh_runtime_updates(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Models::Call_RefreshRuntimeUpdates,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            let (_, store) = runtime_image_snapshot(&self.state).await;
+            let images = stored_aileron_runtime_images(&store).map_err(io_err)?;
+            self.state
+                .0
+                .lock()
+                .await
+                .runtime_update_checks
+                .retain(|_, check| check.claim.is_some());
+            schedule_runtime_update_checks(&self.state, &images).await;
+            call.reply()
+        })
+    }
+
+    fn recover_model_source(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Models::Call_RecoverModelSource,
+        profile_id: String,
+    ) -> varlink::Result<()> {
+        self.rt.block_on(async {
+            match recover_model_source(&self.state, &profile_id).await {
+                Ok(recovered) => call.reply(recovered),
+                Err(error) => call.reply_install_failed(profile_id, error.to_string()),
+            }
         })
     }
 
@@ -834,10 +917,18 @@ impl VarlinkInterface for ModelsHandler {
                     return call.reply_profile_not_found(profile_id);
                 }
 
-                let assigned = guard.assignments.all().keys().any(|task| {
-                    super::inference::explicit_profile_for_use_case(&guard, task)
-                        == Some(profile_id.as_str())
-                });
+                let assigned = profile_assigned(&guard, &profile_id);
+                if guard.installing_profiles.contains_key(&profile_id)
+                    || guard
+                        .profiles
+                        .get(&profile_id)
+                        .is_some_and(|p| p.source == "system")
+                {
+                    return call.reply_profile_removal_failed(
+                        profile_id,
+                        "Profile is updating or managed by the system".into(),
+                    );
+                }
                 let active_sessions: Vec<String> = guard
                     .sessions
                     .iter()
@@ -1858,6 +1949,14 @@ fn image_ref_variant(image_ref: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn profile_assigned(guard: &crate::state::Inner, id: &str) -> bool {
+    guard
+        .assignments
+        .all()
+        .keys()
+        .any(|task| super::inference::explicit_profile_for_use_case(guard, task) == Some(id))
+}
+
 fn stored_size_bytes(path: &Path) -> i64 {
     directory_size_bytes(path).unwrap_or(0).min(i64::MAX as u64) as i64
 }
@@ -2203,6 +2302,104 @@ fn model_update_catalog() -> anyhow::Result<(manifests::RuntimeManifestStore, Ha
         .map(|m| m.profile_id)
         .collect();
     Ok((runtimes, pinned))
+}
+
+fn recovery_sources(
+    profile: &Profile,
+    pinned: &HashSet<String>,
+    runtimes: &manifests::RuntimeManifestStore,
+) -> Vec<String> {
+    if profile.discovery_repo.is_some()
+        || profile.source != "user"
+        || profile.llmfit_model_id.is_empty()
+        || profile.artifact_hashes.is_empty()
+        || pinned.contains(&profile.profile_id)
+        || profile.model_id != profile.profile_id
+    {
+        return Vec::new();
+    }
+    let Some(model) = crate::llmfit_metadata::find(&profile.llmfit_model_id) else {
+        return Vec::new();
+    };
+    let mut candidate = profile.clone();
+    let mut sources = Vec::new();
+    for repo in discovery_repos(model, runtimes) {
+        candidate.discovery_repo = Some(repo.to_owned());
+        if discovery_source(&candidate, pinned, runtimes).is_ok() {
+            sources.push(repo.to_owned());
+        }
+    }
+    sources.sort();
+    sources.dedup();
+    sources
+}
+
+async fn matching_source(
+    profile: &Profile,
+    sources: &[String],
+    runtimes: &manifests::RuntimeManifestStore,
+    mut fetch: impl AsyncFnMut(&str) -> anyhow::Result<HfModelInfo>,
+) -> anyhow::Result<Option<(String, Vec<ManifestArtifact>)>> {
+    let model = crate::llmfit_metadata::find(&profile.llmfit_model_id).context("Unknown model")?;
+    let mut matched = None;
+    for repo in sources {
+        let info = fetch(repo).await?;
+        let Ok(manifest) = model_update_manifest(profile, model, repo, &info, runtimes) else {
+            continue;
+        };
+        if same_model_files(profile, &manifest.artifacts) {
+            if matched.is_some() {
+                return Ok(None);
+            }
+            matched = Some((repo.clone(), manifest.artifacts));
+        }
+    }
+    Ok(matched)
+}
+
+async fn recover_model_source(state: &SharedState, id: &str) -> anyhow::Result<bool> {
+    let (profile, epoch) = {
+        let guard = state.0.lock().await;
+        anyhow::ensure!(
+            !guard.installing_profiles.contains_key(id),
+            "Installation in progress"
+        );
+        (
+            guard.profiles.get(id).context("Profile not found")?.clone(),
+            state.current_profile_epoch(id),
+        )
+    };
+    let (runtimes, pinned) = model_update_catalog()?;
+    let sources = recovery_sources(&profile, &pinned, &runtimes);
+    if sources.is_empty() {
+        return Ok(false);
+    }
+    let Some((repo, artifacts)) =
+        matching_source(&profile, &sources, &runtimes, fetch_hf_model_info).await?
+    else {
+        return Ok(false);
+    };
+    let path = profile.artifact_path;
+    if !tokio::task::spawn_blocking(move || {
+        crate::profiles::system_artifacts_match(&path, &artifacts)
+    })
+    .await??
+    {
+        return Ok(false);
+    }
+    let (runtimes, pinned) = model_update_catalog()?;
+    let mut guard = state.0.lock().await;
+    anyhow::ensure!(
+        state.current_profile_epoch(id) == epoch && !guard.installing_profiles.contains_key(id),
+        "Profile changed during the check"
+    );
+    let current = guard.profiles.get(id).context("Profile not found")?;
+    anyhow::ensure!(
+        recovery_sources(current, &pinned, &runtimes) == sources,
+        "Catalog changed during the check"
+    );
+    guard.profiles.record_discovery_repo(id, repo)?;
+    Ok(true)
 }
 
 fn same_model_files(profile: &Profile, artifacts: &[ManifestArtifact]) -> bool {
@@ -8202,6 +8399,52 @@ mod tests {
             &manifests::RuntimeManifestStore::default(),
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn legacy_source_requires_one_matching_catalog_repository() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let mut profile = discovered_test_manifest().into_profile("/model".into());
+        let pins = HashSet::new();
+        let sources = recovery_sources(&profile, &pins, &runtimes);
+        assert!(!sources.is_empty());
+        let fetch = async |_: &str| {
+            Ok(HfModelInfo {
+                sha: "a".repeat(40),
+                siblings: vec![hf_sibling("model-Q4_K_M.gguf", &"a".repeat(64), 32)],
+            })
+        };
+        let found = matching_source(&profile, &sources[..1], &runtimes, fetch)
+            .await
+            .unwrap();
+        assert_eq!(found.unwrap().0, sources[0]);
+        let ambiguous = [sources[0].clone(), "another/source".into()];
+        assert!(
+            matching_source(&profile, &ambiguous, &runtimes, fetch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        profile.artifact_hashes[0].sha256 = "b".repeat(64);
+        assert!(
+            matching_source(&profile, &sources[..1], &runtimes, fetch)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            recovery_sources(
+                &profile,
+                &HashSet::from([profile.profile_id.clone()]),
+                &runtimes
+            )
+            .is_empty()
+        );
+        profile.source = "system".into();
+        assert!(recovery_sources(&profile, &pins, &runtimes).is_empty());
+        profile.source = "user".into();
+        profile.discovery_repo = Some("unapproved/source".into());
+        assert!(recovery_sources(&profile, &pins, &runtimes).is_empty());
     }
 
     #[test]

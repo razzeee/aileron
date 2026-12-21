@@ -19,6 +19,7 @@ type ProfileInfo (
     size_bytes: int,
     installed_at: string,
     can_check_updates: ?bool,
+    can_recover_source: ?bool,
     source: string
 )
 
@@ -98,11 +99,17 @@ type CatalogProfileInfo (
 
 method List() -> (profiles: []ProfileInfo)
 
+method PreviewProfileRemoval(profile_ids: []string) -> (eligible: []string, reclaimable_bytes: int)
+
 method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
 method CountInstalledRuntimeImages() -> (count: int)
 
 method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
+
+method RefreshRuntimeUpdates() -> ()
+
+method RecoverModelSource(profile_id: string) -> (recovered: bool)
 
 method RemoveRuntimeImage(image_id: string, confirm_fallback: ?bool) -> ()
 

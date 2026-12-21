@@ -155,6 +155,18 @@ impl ProfileStore {
             .or_else(|| self.system_profiles.get(profile_id))
     }
 
+    pub(crate) fn record_discovery_repo(&mut self, id: &str, repo: String) -> Result<()> {
+        let profile = self.profiles.get_mut(id).context("Profile not found")?;
+        anyhow::ensure!(profile.discovery_repo.is_none(), "Source already recorded");
+        let mut updated = profile.clone();
+        updated.discovery_repo = Some(repo);
+        let publication = crate::assignments::write_atomic(&profile_path(id)?, |file| {
+            Ok(serde_json::to_writer_pretty(file, &updated)?)
+        })?;
+        *profile = updated;
+        publication.check_durability()
+    }
+
     pub(crate) fn insert(
         &mut self,
         profile: Profile,
@@ -453,7 +465,7 @@ fn load_system_profiles(
     Ok(profiles)
 }
 
-fn system_artifacts_match(
+pub(crate) fn system_artifacts_match(
     target_dir: &Path,
     artifacts: &[crate::manifests::ManifestArtifact],
 ) -> Result<bool> {
@@ -463,7 +475,7 @@ fn system_artifacts_match(
             return Ok(false);
         }
         let mut file = std::fs::File::open(&path)
-            .with_context(|| format!("open system model artifact {}", path.display()))?;
+            .with_context(|| format!("open model artifact {}", path.display()))?;
         let mut hasher = Sha256::new();
         let mut buffer = [0; 1024 * 1024];
         loop {

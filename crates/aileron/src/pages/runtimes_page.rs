@@ -191,6 +191,11 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                 !active_runtime_downloads.is_empty(),
             ) {
                 refresh_runtime_images_after_pending_work(list_box);
+            } else if list_box.rows.list.root().is_some() {
+                let _ = list_box
+                    .rows
+                    .list
+                    .activate_action("win.refresh-updates", None);
             }
         }
         Err(e) => items.push((
@@ -300,10 +305,7 @@ impl RuntimeView {
         );
     }
 }
-fn create_image_row(
-    list_box: &Rc<RuntimeView>,
-    image: &OciRuntimeImage,
-) -> (gtk4::ListBoxRow, RuntimeRow) {
+pub(super) fn image_title(image: &OciRuntimeImage) -> String {
     let engine = if image.runtime_id.is_empty() {
         runtime_ref_label(&image.image_ref)
     } else {
@@ -313,12 +315,20 @@ fn create_image_row(
         "cpu" => "CPU",
         "vulkan" => "Vulkan",
         "cuda" => "CUDA",
+        "rocm" => "ROCm",
         "" => "Unknown variant",
         other => other,
     };
+    format!("{engine} ({variant})")
+}
+
+fn create_image_row(
+    list_box: &Rc<RuntimeView>,
+    image: &OciRuntimeImage,
+) -> (gtk4::ListBoxRow, RuntimeRow) {
     let row = libadwaita::ExpanderRow::builder()
         .use_markup(false)
-        .title(format!("{engine} ({variant})"))
+        .title(image_title(image))
         .build();
     let size = Label::new(None);
     size.add_css_class("numeric");
@@ -421,8 +431,9 @@ fn runtime_ref_label(image_ref: &str) -> &str {
 
 fn runtime_status_label<'a>(status: &'a str, image_ref: &str) -> &'a str {
     match status {
-        "installed: update not checked" => "installed",
-        "not checkable" if image_ref.contains("@sha256:") => "digest pinned",
+        "installed: update not checked" => "not checked",
+        "not checkable" if image_ref.contains("@sha256:") => "updates unavailable (digest pinned)",
+        "not checkable" => "updates unavailable",
         _ => status,
     }
 }
@@ -433,31 +444,31 @@ fn update_runtime_image(list_box: &Rc<RuntimeView>, image_ref: &str) {
     let list_box = list_box.clone();
     let image_ref = image_ref.to_string();
     glib::spawn_future_local(async move {
-        let result = gio::spawn_blocking(move || {
-            use aileron_varlink::aileron_Models::VarlinkClientInterface;
-
-            aileron_ipc::client::connect()
-                .map_err(|e| e.to_string())
-                .and_then(|conn| {
-                    let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
-                    client
-                        .update_runtime_image(image_ref)
-                        .call()
-                        .map(|_| ())
-                        .map_err(|e| e.to_string())
-                })
-        })
-        .await
-        .map_err(|_| "Runtime image update task failed".to_string())
-        .and_then(|result| result);
-
-        match result {
+        match update_image(image_ref).await {
             Ok(()) => refresh_runtime_images(&list_box),
-            Err(e) => {
-                append_message(&list_box, &format!("Update failed: {e}"));
-            }
+            Err(e) => append_message(&list_box, &format!("Update failed: {e}")),
         }
     });
+}
+
+pub(super) async fn update_image(image_ref: String) -> Result<(), String> {
+    gio::spawn_blocking(move || {
+        use aileron_varlink::aileron_Models::VarlinkClientInterface;
+
+        aileron_ipc::client::connect()
+            .map_err(|e| e.to_string())
+            .and_then(|conn| {
+                let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                client
+                    .update_runtime_image(image_ref)
+                    .call()
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+    })
+    .await
+    .map_err(|_| "Runtime image update task failed".to_string())
+    .and_then(|result| result)
 }
 
 fn prune_unused_runtime_images(list_box: &Rc<RuntimeView>) {
@@ -724,17 +735,17 @@ mod tests {
     }
 
     #[test]
-    fn runtime_status_label_hides_unchecked_update_wording() {
+    fn runtime_status_label_distinguishes_unchecked_from_unavailable() {
         assert_eq!(
             runtime_status_label(
                 "installed: update not checked",
                 "registry.example/runtime:cpu"
             ),
-            "installed"
+            "not checked"
         );
         assert_eq!(
             runtime_status_label("not checkable", "localhost/runtime:cpu"),
-            "not checkable"
+            "updates unavailable"
         );
     }
 
@@ -745,7 +756,7 @@ mod tests {
         assert_eq!(runtime_ref_label(&pinned), "0123456789ab");
         assert_eq!(
             runtime_status_label("not checkable", &pinned),
-            "digest pinned"
+            "updates unavailable (digest pinned)"
         );
         assert_eq!(
             runtime_status_label("system package", &pinned),

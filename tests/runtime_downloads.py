@@ -177,6 +177,11 @@ def check_shared_weights(root, registry, request, call):
     shared_manifest(root, registry, "first", "updated.gguf", updated)
     call("InstallManifest", profile_id="first")
     assert installed("first").samefile(installed("packaged"))
+    preview = call("PreviewProfileRemoval", profile_ids=["first"])
+    assert "first" in preview["eligible"]
+    assert preview["reclaimable_bytes"] == 0
+    preview = call("PreviewProfileRemoval", profile_ids=["first", "packaged"])
+    assert preview["reclaimable_bytes"] == len(updated)
     call("DeleteProfile", profile_id="packaged", force=True)
     assert installed("first").read_bytes() == updated
     call("DeleteProfile", profile_id="first", force=True)
@@ -354,7 +359,11 @@ def check_shared_model_installs(root, registry, request, call):
     assert (with_projector / "mmproj.gguf").read_bytes() == b"vision"
     call("DeleteProfile", profile_id="image-model", force=True)
 
+    assert "same-user" in call("PreviewProfileRemoval", profile_ids=[])["eligible"]
     call("AssignUseCase", profile_id="same-user", use_case="language.summarize")
+    preview = call("PreviewProfileRemoval", profile_ids=["same-user"])
+    assert "same-user" not in preview["eligible"]
+    assert preview["reclaimable_bytes"] == 0
     assignments = root / "aileron/assignments.json"
     saved = assignments.with_suffix(".saved")
     assignments.rename(saved)
@@ -1121,6 +1130,7 @@ exec "$REAL_SKOPEO" "$@"
         def speech_row():
             return next(i for i in call("ListRuntimeImages")["images"] if i["image_ref"] == whisper_pin)
 
+        call("RefreshRuntimeUpdates")
         assert speech_row()["update_available"]
         missing = Registry.blobs.pop(layers[-1])
         call("UpdateRuntimeImage", image_ref=whisper_pin)
