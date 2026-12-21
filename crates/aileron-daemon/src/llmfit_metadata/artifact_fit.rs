@@ -169,9 +169,7 @@ impl ArtifactFit {
         variant: Variant,
     ) -> Option<f64> {
         let quant = download.quant.as_ref()?;
-        if self.level == llmfit_core::FitLevel::TooTight
-            || !llmfit_core::models::quant_is_recognized(quant)
-        {
+        if self.level == llmfit_core::FitLevel::TooTight {
             return None;
         }
         let mut system = system.clone();
@@ -196,15 +194,13 @@ impl ArtifactFit {
             Variant::Cpu if cfg!(target_arch = "aarch64") => llmfit_core::GpuBackend::CpuArm,
             Variant::Cpu => llmfit_core::GpuBackend::CpuX86,
         };
-        let mut model = model.clone();
-        model.quantization.clone_from(quant);
         let request = llmfit_core::PlanRequest {
-            quant: None,
+            quant: (!model.is_mxfp4_native()).then(|| quant.clone()),
             context: self.usable_context,
             kv_quant: None,
             target_tps: None,
         };
-        let plan = llmfit_core::estimate_model_plan(&model, &request, &system).ok()?;
+        let plan = llmfit_core::estimate_model_plan(model, &request, &system).ok()?;
         (plan.current.run_mode == self.run_mode && plan.quantization == *quant)
             .then_some(plan.current.estimated_tps)
     }
@@ -274,19 +270,20 @@ impl ArtifactFit {
             return None;
         }
         let quant = download.quant.as_deref().unwrap_or(&model.quantization);
+        let estimated_weight_bytes = model.estimate_disk_gb(quant) * 1_000_000_000.0;
         let weight_gib = download.bytes.map_or_else(
             || {
                 let model_bytes = if download.model_bytes > 0 && !download.missing_model_bytes {
                     download.model_bytes as f64
                 } else {
-                    (model.estimate_disk_gb(quant) * 1_000_000_000.0)
-                        .max(download.model_bytes as f64)
+                    estimated_weight_bytes.max(download.model_bytes as f64)
                 };
                 (model_bytes + download.known_companion_bytes as f64) / 1_073_741_824.0
             },
             |bytes| bytes as f64 / 1_073_741_824.0,
         );
-        let fixed = weight_gib + model.estimate_memory_gb(quant, 0) - model.estimate_disk_gb(quant);
+        let estimated_weight_gib = estimated_weight_bytes / 1_073_741_824.0;
+        let fixed = weight_gib + (model.estimate_memory_gb(quant, 0) - estimated_weight_gib);
         let kv_per_token = model.kv_cache_gb(4096, llmfit_core::models::KvQuant::Fp16) / 4096.0;
         let configured = options
             .get(aileron_runtime::llama_options::CONTEXT)

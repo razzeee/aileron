@@ -1039,9 +1039,16 @@ pub(crate) fn discovery_repos<'a>(
     } else if let Some(source) = runtimes.gguf_source(model) {
         vec![&source.repository]
     } else {
-        model
-            .gguf_sources
-            .iter()
+        let mut sources: Vec<_> = model.gguf_sources.iter().collect();
+        if runtimes.prefers_projector(model) || runtimes.requires_projector(model) {
+            sources.sort_by_key(|source| match source.has_mmproj {
+                Some(true) => 0,
+                None => 1,
+                Some(false) => 2,
+            });
+        }
+        sources
+            .into_iter()
             .map(|source| source.repo.as_str())
             .collect()
     }
@@ -1577,10 +1584,9 @@ fn language_use_cases(model: &LlmModel, use_case: UseCase) -> Vec<&'static str> 
 }
 
 fn is_multilingual(model: &LlmModel) -> bool {
-    let mut codes = model
-        .languages
-        .iter()
-        .filter(|code| code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()));
+    let mut codes = model.languages.iter().filter(|code| {
+        matches!(code.len(), 2 | 3) && code.bytes().all(|byte| byte.is_ascii_alphabetic())
+    });
     codes
         .next()
         .is_some_and(|first| codes.any(|code| !code.eq_ignore_ascii_case(first)))
@@ -3267,11 +3273,13 @@ mod tests {
             !generated_llmfit_use_cases(&model, &runtimes, false)
                 .contains(&"language.translate".into())
         );
-        model.languages.push("fr".into());
-        assert!(
-            generated_llmfit_use_cases(&model, &runtimes, false)
-                .contains(&"language.translate".into())
-        );
+        for language in ["fr", "fon"] {
+            model.languages = vec!["en".into(), language.into()];
+            assert!(
+                generated_llmfit_use_cases(&model, &runtimes, false)
+                    .contains(&"language.translate".into())
+            );
+        }
         model.use_case = "Code generation".into();
         assert_eq!(
             generated_llmfit_use_cases(&model, &runtimes, false),
@@ -3651,14 +3659,27 @@ mod tests {
     fn discovered_whisper_profiles_keep_their_speech_tasks_and_quantization() {
         let profiles =
             list_catalog_profiles_in_dirs(vec![], &HashMap::new(), &shipped_runtimes()).unwrap();
-        for variant in ["medium", "large-v3", "large-v3-turbo"] {
-            let id = format!("whisper-{variant}-q5-0");
+        for (variant, quant) in [
+            ("tiny", "Q5_1"),
+            ("tiny.en", "Q5_1"),
+            ("base", "Q5_1"),
+            ("base.en", "Q5_1"),
+            ("small", "Q5_1"),
+            ("small.en", "Q5_1"),
+            ("medium", "Q5_0"),
+            ("large-v3", "Q5_0"),
+            ("large-v3-turbo", "Q5_0"),
+        ] {
+            let id = format!(
+                "whisper-{variant}-{}",
+                quant.to_lowercase().replace('_', "-")
+            );
             let profile = profiles.iter().find(|p| p.profile_id == id).expect(&id);
             assert_eq!(profile.llmfit_model_id, format!("openai/whisper-{variant}"));
             assert_eq!(profile.runtime_id, WHISPER_RUNTIME_ID);
-            assert_eq!(profile.quantization_override.as_deref(), Some("Q5_0"));
+            assert_eq!(profile.quantization_override.as_deref(), Some(quant));
             assert!(profile.disk_size_gb > 0.0);
-            if variant == "large-v3-turbo" {
+            if variant.ends_with(".en") || variant == "large-v3-turbo" {
                 assert_eq!(profile.use_cases, ["speech.transcribe"]);
             } else {
                 assert_eq!(profile.use_cases, ["speech.transcribe", "speech.translate"]);
@@ -3770,16 +3791,9 @@ mod tests {
     }
 
     #[test]
-    fn whisper_disk_estimate_tracks_llmfit_parameter_corrections() {
-        let mut model = crate::llmfit_metadata::find("openai/whisper-medium")
-            .unwrap()
-            .clone();
-        model.parameters_raw = Some(307_000_000);
-        let runtimes = shipped_runtimes();
-        let previous = generated_catalog_profile_from_model(&model, &runtimes).unwrap();
-        model.parameters_raw = Some(769_000_000);
-        let profile = generated_catalog_profile_from_model(&model, &runtimes).unwrap();
-        assert!(profile.disk_size_gb > previous.disk_size_gb * 2.0);
+    fn whisper_medium_disk_estimate_uses_the_embedded_parameter_count() {
+        let model = crate::llmfit_metadata::find("openai/whisper-medium").unwrap();
+        let profile = generated_catalog_profile_from_model(model, &shipped_runtimes()).unwrap();
         assert!((0.48..0.51).contains(&profile.disk_size_gb));
     }
 

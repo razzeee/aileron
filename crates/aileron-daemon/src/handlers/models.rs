@@ -6251,6 +6251,37 @@ mod tests {
     }
 
     #[test]
+    fn vision_discovery_prioritizes_projector_hints_without_excluding_sources() {
+        let runtimes = manifests::RuntimeManifestStore::default();
+        let mut model = crate::llmfit_metadata::find("Qwen/Qwen3-VL-2B-Instruct")
+            .unwrap()
+            .clone();
+        let source = &model.gguf_sources[0];
+        model.gguf_sources = [
+            ("text", Some(false)),
+            ("unknown", None),
+            ("first", Some(true)),
+            ("second", Some(true)),
+        ]
+        .map(|(repo, has_mmproj)| {
+            let mut source = source.clone();
+            source.repo = repo.into();
+            source.has_mmproj = has_mmproj;
+            source
+        })
+        .into();
+        assert_eq!(
+            discovery_repos(&model, &runtimes),
+            ["first", "second", "unknown", "text"]
+        );
+        model.capabilities.clear();
+        assert_eq!(
+            discovery_repos(&model, &runtimes),
+            ["text", "unknown", "first", "second"]
+        );
+    }
+
+    #[test]
     fn text_discovery_skips_projectors_even_when_present() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("runtimes");
@@ -6404,6 +6435,70 @@ mod tests {
     }
 
     #[test]
+    fn artifact_fit_replaces_estimated_weights_in_gib() {
+        let model = crate::llmfit_metadata::find("meta-llama/Llama-3.2-3B-Instruct").unwrap();
+        let quant = "Q4_K_M";
+        let context = 2048;
+        let system = cpu_only_system_specs();
+        let options = HashMap::from([("N_CTX".into(), context.to_string())]);
+        let companion_bytes = 1 << 29;
+        let estimated_bytes = model.estimate_disk_gb(quant) * 1_000_000_000.0;
+        let overhead_and_cache =
+            0.5 + model.kv_cache_gb(context, llmfit_core::models::KvQuant::Fp16);
+
+        for (bytes, expected_bytes) in [
+            (Some(2 << 30), (2_u64 << 30) as f64),
+            (None, estimated_bytes + companion_bytes as f64),
+        ] {
+            let download = manifests::GgufDownload {
+                quant: Some(quant.into()),
+                bytes,
+                known_companion_bytes: companion_bytes,
+                ..Default::default()
+            };
+            let fit = crate::llmfit_metadata::ArtifactFit::estimate(
+                model,
+                &download,
+                &system,
+                crate::hardware::Variant::Cpu,
+                &options,
+            )
+            .unwrap();
+            let expected = expected_bytes / 1_073_741_824.0 + overhead_and_cache;
+            assert!(
+                (fit.memory_required_gb - expected).abs() < 1e-9,
+                "expected {expected} GiB, got {} GiB for {bytes:?}",
+                fit.memory_required_gb
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_speed_uses_the_download_quant_only_when_llmfit_can_price_it() {
+        let model = crate::llmfit_metadata::find("meta-llama/Llama-3.2-3B-Instruct").unwrap();
+        let system = cpu_only_system_specs();
+        let options = HashMap::from([("N_CTX".into(), "2048".into())]);
+        let speed = |quant: &str| {
+            let download = manifests::GgufDownload {
+                quant: Some(quant.into()),
+                bytes: Some(2 << 30),
+                ..Default::default()
+            };
+            crate::llmfit_metadata::ArtifactFit::estimate(
+                model,
+                &download,
+                &system,
+                crate::hardware::Variant::Cpu,
+                &options,
+            )
+            .unwrap()
+            .estimated_tps
+        };
+        assert!(speed("UD-Q4_K_XL").is_some_and(|tps| tps > 0.0));
+        assert_eq!(speed("Q4_UNKNOWN"), None);
+    }
+
+    #[test]
     fn fixed_fit_only_budgets_memory_visible_to_the_selected_variant() {
         use crate::hardware::Variant;
         use llmfit_core::{GpuBackend, RunMode};
@@ -6458,8 +6553,8 @@ mod tests {
             .unwrap()
             .clone();
         let mut system = cpu_only_system_specs();
-        system.available_ram_gb = 52.0;
-        system.total_ram_gb = 52.0;
+        system.available_ram_gb = 42.0;
+        system.total_ram_gb = 42.0;
         model.use_case = "Chat".into();
         let fit = llmfit_core::ModelFit::analyze(&model, &system);
         assert_eq!(fit.score_components.quality, 100.0);
