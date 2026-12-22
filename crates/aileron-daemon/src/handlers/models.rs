@@ -25,9 +25,9 @@ use aileron_varlink::aileron_Models::{
     Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
     Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
     Call_RemoveRuntimeImage, Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo,
-    FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo, RuntimeImage,
-    RuntimeImageCleanupError, RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore,
-    VarlinkInterface,
+    FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo,
+    RuntimeDependency, RuntimeImage, RuntimeImageCleanupError, RuntimeManifestInfo,
+    UseCaseConflict, UseCaseFitScore, VarlinkInterface,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -110,6 +110,10 @@ impl VarlinkInterface for ModelsHandler {
     fn list(&self, call: &mut dyn Call_List) -> varlink::Result<()> {
         self.rt.block_on(async {
             let updates = model_update_catalog().ok();
+            let (user_store, system_store) = {
+                let pool = self.state.2.lock().await;
+                (pool.oci_store.clone(), pool.system_oci_store.clone())
+            };
             let guard = self.state.0.lock().await;
             let mut assignments = HashMap::<String, Vec<String>>::new();
             for &use_case in manifests::SUPPORTED_USE_CASES {
@@ -134,7 +138,19 @@ impl VarlinkInterface for ModelsHandler {
                     } else {
                         profile.runtime_images.clone()
                     };
+                    let candidates = guard
+                        .runtimes
+                        .local_candidates_for_profile(profile, guard.variant);
                     ProfileInfo {
+                        runtime_missing: Some(
+                            !candidates.is_empty()
+                                && crate::container::first_installed_candidate(
+                                    &candidates,
+                                    &user_store,
+                                    &system_store,
+                                )
+                                .is_none(),
+                        ),
                         can_recover_source: Some(updates.as_ref().is_some_and(|catalog| {
                             !recovery_sources(profile, &catalog.ids, &catalog.runtimes).is_empty()
                         })),
@@ -350,6 +366,7 @@ impl VarlinkInterface for ModelsHandler {
         call: &mut dyn Call_RemoveRuntimeImage,
         image_id: String,
         confirm_fallback: Option<bool>,
+        confirm_impact: Option<Vec<RuntimeDependency>>,
     ) -> varlink::Result<()> {
         let result = self.rt.block_on(async {
             let _removal = RUNTIME_REMOVAL.lock().await;
@@ -358,7 +375,9 @@ impl VarlinkInterface for ModelsHandler {
                 .into_iter()
                 .find(|i| i.image_id == image_id || i.image_ref == image_id)
                 .context("Aileron runtime image not found")?;
-            let mode = if confirm_fallback == Some(true) {
+            let mode = if let Some(impact) = confirm_impact {
+                RemovalMode::ConfirmedProfiles(impact)
+            } else if confirm_fallback == Some(true) {
                 RemovalMode::ConfirmedFallback
             } else {
                 RemovalMode::UnusedOnly
@@ -369,6 +388,55 @@ impl VarlinkInterface for ModelsHandler {
         match result {
             Ok(()) => call.reply(),
             Err(e) => call.reply_runtime_image_removal_failed(image_id, e.to_string()),
+        }
+    }
+
+    fn reinstall_runtime(
+        &self,
+        call: &mut dyn aileron_varlink::aileron_Models::Call_ReinstallRuntime,
+        profile_id: String,
+    ) -> varlink::Result<()> {
+        let result: anyhow::Result<()> = self.rt.block_on(async {
+            let refs = {
+                let pool = self.state.2.lock().await;
+                let guard = self.state.0.lock().await;
+                let profile = guard
+                    .profiles
+                    .get(&profile_id)
+                    .context("Profile not found")?;
+                let local = guard
+                    .runtimes
+                    .local_candidates_for_profile(profile, guard.variant);
+                if crate::container::first_installed_candidate(
+                    &local,
+                    &pool.oci_store,
+                    &pool.system_oci_store,
+                )
+                .is_some()
+                {
+                    return Ok(());
+                }
+                let candidates = if profile.runtime_image_source == RuntimeImageSource::Recorded {
+                    local
+                } else {
+                    guard
+                        .runtimes
+                        .candidates_for_profile(profile, guard.variant)
+                };
+                anyhow::ensure!(
+                    !candidates.is_empty(),
+                    "No compatible runtime for this profile"
+                );
+                candidates
+                    .into_iter()
+                    .map(|c| c.image_ref)
+                    .collect::<Vec<_>>()
+            };
+            pull_runtime_image_candidates(&self.state, &refs, None).await
+        });
+        match result {
+            Ok(()) => call.reply(),
+            Err(error) => call.reply_install_failed(profile_id, error.to_string()),
         }
     }
 
@@ -1378,14 +1446,16 @@ struct RuntimeImageUsage {
 #[derive(Debug, Default)]
 struct ImageReferences {
     profiles: Vec<String>,
-    protected: bool,
+    kind: UsageKind,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum UsageKind {
+    #[default]
     Unused,
     Fallback,
-    Protected,
+    Preferred,
+    Busy,
 }
 
 struct ImageUsage {
@@ -1394,12 +1464,12 @@ struct ImageUsage {
 }
 
 impl RuntimeImageUsage {
-    fn record(&mut self, image_ref: &str, profile: Option<&str>, protected: bool) {
+    fn record(&mut self, image_ref: &str, profile: Option<&str>, kind: UsageKind) {
         let entry = self
             .by_store_key
             .entry(crate::container::store_key(image_ref))
             .or_default();
-        entry.protected |= protected;
+        entry.kind = entry.kind.max(kind);
         if let Some(profile) = profile {
             entry.profiles.push(profile.to_owned());
         }
@@ -1415,11 +1485,7 @@ impl RuntimeImageUsage {
             .chain(std::iter::once(image.image_id.clone()))
         {
             if let Some(entry) = self.by_store_key.get(&key) {
-                kind = kind.max(if entry.protected || image.source != "user" {
-                    UsageKind::Protected
-                } else {
-                    UsageKind::Fallback
-                });
+                kind = kind.max(entry.kind);
                 profiles.extend(entry.profiles.iter().cloned());
             }
         }
@@ -1465,7 +1531,9 @@ fn runtime_image_usage(
     pool: &crate::container::ContainerPool,
 ) -> RuntimeImageUsage {
     let mut usage = RuntimeImageUsage::default();
-    pool.visit_reserved_images(|profile, image| usage.record(image, Some(profile), true));
+    pool.visit_reserved_images(|profile, image| {
+        usage.record(image, Some(profile), UsageKind::Busy)
+    });
     for profile in guard.profiles.all() {
         let candidates = guard
             .runtimes
@@ -1480,18 +1548,27 @@ fn runtime_image_usage(
             usage.record(
                 &candidate.image_ref,
                 Some(&profile.profile_id),
-                preferred.is_none_or(|image_ref| image_ref == &candidate.image_ref),
+                if guard.installing_profiles.contains_key(&profile.profile_id) {
+                    UsageKind::Busy
+                } else if preferred.is_none_or(|image_ref| image_ref == &candidate.image_ref) {
+                    UsageKind::Preferred
+                } else {
+                    UsageKind::Fallback
+                },
             );
         }
     }
     for (profile_id, install) in &guard.installing_profiles {
         for image_ref in &install.runtime_refs {
-            usage.record(image_ref, Some(profile_id), true);
+            usage.record(image_ref, Some(profile_id), UsageKind::Busy);
         }
     }
-    for key in guard.runtime_downloads.keys() {
+    for (key, download) in &guard.runtime_downloads {
+        for image_ref in &download.runtime_refs {
+            usage.record(image_ref, None, UsageKind::Busy);
+        }
         if let Some(image_ref) = key.strip_prefix("runtime:") {
-            usage.record(image_ref, None, true);
+            usage.record(image_ref, None, UsageKind::Busy);
         }
     }
     usage
@@ -1582,8 +1659,12 @@ fn build_aileron_runtime_images(
                 variant: image.variant,
                 size_bytes: image.size_bytes,
                 in_use: usage.kind != UsageKind::Unused,
+                removal_impact: (usage.kind == UsageKind::Preferred && image.source == "user")
+                    .then(|| runtime_dependencies(state, &usage.profiles)),
                 used_by_profiles: usage.profiles,
-                removable_fallback: Some(usage.kind == UsageKind::Fallback),
+                removable_fallback: Some(
+                    usage.kind == UsageKind::Fallback && image.source == "user",
+                ),
                 update_available: update.available,
                 update_status: update.status,
                 source: image.source,
@@ -1975,8 +2056,29 @@ fn directory_size_bytes(path: &Path) -> std::io::Result<u64> {
     Ok(total)
 }
 
-#[derive(PartialEq)]
+fn runtime_dependencies(
+    guard: &crate::state::Inner,
+    profiles: &[String],
+) -> Vec<RuntimeDependency> {
+    profiles
+        .iter()
+        .map(|id| RuntimeDependency {
+            profile_id: id.clone(),
+            tasks: manifests::SUPPORTED_USE_CASES
+                .iter()
+                .copied()
+                .filter(|task| {
+                    super::inference::assigned_profile_id_for_use_case(guard, task).as_ref()
+                        == Some(id)
+                })
+                .map(str::to_owned)
+                .collect(),
+        })
+        .collect()
+}
+
 enum RemovalMode {
+    ConfirmedProfiles(Vec<RuntimeDependency>),
     ConfirmedFallback,
     UnusedOnly,
 }
@@ -2004,24 +2106,36 @@ async fn remove_aileron_runtime_image(
     }
     {
         let pool = state.2.lock().await;
-        let check_usage = |usage: RuntimeImageUsage| -> anyhow::Result<()> {
-            let usage = usage.classify(image);
-            if usage.kind == UsageKind::Protected
-                || (usage.kind == UsageKind::Fallback && mode == RemovalMode::UnusedOnly)
-            {
+        let guard = state.0.lock().await;
+        let check_usage = || -> anyhow::Result<()> {
+            let usage = runtime_image_usage(&guard, &pool).classify(image);
+            let allowed = match (&mode, usage.kind) {
+                (_, UsageKind::Unused) | (RemovalMode::ConfirmedFallback, UsageKind::Fallback) => {
+                    true
+                }
+                (RemovalMode::ConfirmedProfiles(confirmed), UsageKind::Preferred) => {
+                    let current = runtime_dependencies(&guard, &usage.profiles);
+                    current.len() == confirmed.len()
+                        && current
+                            .iter()
+                            .zip(confirmed)
+                            .all(|(a, b)| a.profile_id == b.profile_id && a.tasks == b.tasks)
+                }
+                _ => false,
+            };
+            if !allowed {
                 anyhow::bail!("runtime image is in use: {}", image.image_ref);
             }
             Ok(())
         };
-        let guard = state.0.lock().await;
         crate::profiles::sync_profile_directories()?;
-        check_usage(runtime_image_usage(&guard, &pool))?;
+        check_usage()?;
         if activation_journal(store, &image.image_id).try_exists()? {
             {
                 let _guard = blob_cache::lock();
                 activation::recover(store, &image.image_id)?;
             }
-            check_usage(runtime_image_usage(&guard, &pool))?;
+            check_usage()?;
         }
         std::fs::rename(store.join("rootfs").join(&image.image_id), &retired)?;
     }
@@ -2094,6 +2208,15 @@ async fn start_runtime_image_update(state: &SharedState, image_ref: &str) -> any
             .context("no catalog update for this runtime image")?
     };
     begin_runtime_download(state, &target, None).await?;
+    if target != image.image_ref {
+        let mut guard = state.0.lock().await;
+        if let Some(download) = guard
+            .runtime_downloads
+            .get_mut(&runtime_download_key(&target))
+        {
+            download.runtime_refs.push(image.image_ref.clone());
+        }
+    }
 
     let state = state.clone();
     tokio::spawn(async move {
@@ -7169,7 +7292,7 @@ mod tests {
     #[test]
     fn usage_matches_declared_runtime_image_refs() {
         let mut usage = RuntimeImageUsage::default();
-        usage.record("example/asr:vulkan", Some("whisper"), false);
+        usage.record("example/asr:vulkan", Some("whisper"), UsageKind::Fallback);
         let cpu = StoredRuntimeImage {
             image_id: "cpu".to_string(),
             image_ref: "example/asr:cpu".to_string(),
@@ -7193,8 +7316,10 @@ mod tests {
 
         assert_eq!(usage.classify(&cpu).kind, UsageKind::Unused);
         assert_eq!(usage.classify(&vulkan).kind, UsageKind::Fallback);
-        usage.record("example/asr_vulkan", Some("whisper"), true);
-        assert_eq!(usage.classify(&vulkan).kind, UsageKind::Protected);
+        usage.record("example/asr_vulkan", Some("whisper"), UsageKind::Preferred);
+        assert_eq!(usage.classify(&vulkan).kind, UsageKind::Preferred);
+        usage.record("example/asr:vulkan", Some("whisper"), UsageKind::Busy);
+        assert_eq!(usage.classify(&vulkan).kind, UsageKind::Busy);
         let without_metadata = StoredRuntimeImage {
             image_id: crate::container::store_key(&vulkan.image_ref),
             image_ref: String::new(),
@@ -7202,7 +7327,7 @@ mod tests {
             ..vulkan
         };
         let protected = usage.classify(&without_metadata);
-        assert_eq!(protected.kind, UsageKind::Protected);
+        assert_eq!(protected.kind, UsageKind::Busy);
         assert_eq!(protected.profiles, ["whisper"]);
     }
 

@@ -1,7 +1,7 @@
 use super::active_installs::ActiveInstalls;
 use std::rc::Rc;
 
-use aileron_varlink::aileron_Models::OciRuntimeImage;
+use aileron_varlink::aileron_Models::{OciRuntimeImage, RuntimeDependency};
 use gtk4::prelude::*;
 use gtk4::{Label, ListBox};
 use libadwaita::prelude::*;
@@ -163,15 +163,19 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                     RuntimeKey::Message("empty"),
                     RuntimeItem::Message(
                         "No runtime images installed".into(),
-                        "Aileron downloads the runtime a profile needs when you install it.".into(),
+                        "Install a profile to download its runtime, or reinstall a missing runtime from Installed Profiles.".into(),
                     ),
                 ));
             }
-            let has_pending_update_check = images.iter().any(|image| {
+            let pending = images.iter().any(|image| {
                 matches!(
                     image.update_status.as_str(),
                     "checking for updates" | "updating"
-                )
+                ) || (image.source == "user"
+                    && image.in_use
+                    && image.removable_fallback != Some(true)
+                    && image.removal_impact.is_none()
+                    && list_box.rows.list.is_mapped())
             });
             let active_runtime_downloads = installs.runtime_downloads();
             for image in images {
@@ -186,10 +190,7 @@ fn render_runtime_images(list_box: &Rc<RuntimeView>, result: Result<RuntimeList,
                     RuntimeItem::Image(image, active_download.map(|d| d.status.clone())),
                 ));
             }
-            if runtime_list_should_refresh(
-                has_pending_update_check,
-                !active_runtime_downloads.is_empty(),
-            ) {
+            if runtime_list_should_refresh(pending, !active_runtime_downloads.is_empty()) {
                 refresh_runtime_images_after_pending_work(list_box);
             } else if list_box.rows.list.root().is_some() {
                 let _ = list_box
@@ -250,8 +251,29 @@ enum RuntimeRow {
         profiles: ActionRow,
         update: libadwaita::ButtonRow,
         remove: libadwaita::ButtonRow,
-        fallback: Rc<std::cell::Cell<bool>>,
+        removal: Rc<std::cell::RefCell<Removal>>,
     },
+}
+#[derive(Clone)]
+enum Removal {
+    Unused,
+    Fallback,
+    Profiles(Vec<RuntimeDependency>),
+    Busy,
+}
+
+impl Removal {
+    fn for_image(image: &OciRuntimeImage) -> Self {
+        if !image.in_use {
+            Self::Unused
+        } else if image.removable_fallback == Some(true) {
+            Self::Fallback
+        } else if let Some(impact) = &image.removal_impact {
+            Self::Profiles(impact.clone())
+        } else {
+            Self::Busy
+        }
+    }
 }
 impl RuntimeView {
     fn apply(self: &Rc<Self>, items: Vec<(RuntimeKey, RuntimeItem)>) {
@@ -276,11 +298,13 @@ impl RuntimeView {
                         profiles,
                         update,
                         remove,
-                        fallback,
+                        removal,
                     },
                     RuntimeItem::Image(image, download),
                 ) => {
-                    fallback.set(image.removable_fallback == Some(true));
+                    let mode = Removal::for_image(image);
+                    let busy = matches!(mode, Removal::Busy);
+                    removal.replace(mode);
                     row.set_subtitle(&runtime_metadata(image, download.as_deref()));
                     size.set_label(&super::installed_size(image.size_bytes));
                     profiles.set_visible(!image.used_by_profiles.is_empty());
@@ -296,9 +320,18 @@ impl RuntimeView {
                         update.set_title(label);
                     }
                     update.set_sensitive(!updating);
-                    remove
-                        .set_visible((!image.in_use || fallback.get()) && image.source != "system");
-                    remove.set_sensitive(!updating);
+                    remove.set_visible(image.source == "user");
+                    remove.set_sensitive(!updating && !busy);
+                    remove.set_title(if busy && !updating {
+                        "Runtime Busy"
+                    } else {
+                        "Remove Runtime…"
+                    });
+                    remove.set_tooltip_text(
+                        busy.then_some(
+                            "Wait until the runtime is no longer running or installing.",
+                        ),
+                    );
                 }
                 _ => unreachable!("runtime row key changed kind"),
             },
@@ -356,19 +389,21 @@ fn create_image_row(
         }
     });
     let remove = libadwaita::ButtonRow::builder()
-        .title("Remove Image…")
+        .title("Remove Runtime…")
         .build();
     remove.add_css_class("destructive-action");
     let weak = Rc::downgrade(list_box);
     let id = image.image_id.clone();
-    let fallback = Rc::new(std::cell::Cell::new(false));
-    let current_fallback = fallback.clone();
+    let removal = Rc::new(std::cell::RefCell::new(Removal::Busy));
+    let current = removal.clone();
+    let name = image_title(image);
     remove.connect_activated(move |btn| {
         if let Some(view) = weak.upgrade() {
             confirm_remove_runtime_image(
                 &view,
                 &id,
-                current_fallback.get(),
+                &name,
+                current.borrow().clone(),
                 btn.root().and_downcast::<gtk4::Window>().as_ref(),
             );
         }
@@ -383,7 +418,7 @@ fn create_image_row(
             profiles,
             update,
             remove,
-            fallback,
+            removal,
         },
     )
 }
@@ -395,7 +430,7 @@ fn runtime_metadata(image: &OciRuntimeImage, active_download: Option<&str>) -> S
         let purpose = if removable_fallback {
             "fallback for"
         } else {
-            "in use by"
+            "used by"
         };
         let noun = if count == 1 { "profile" } else { "profiles" };
         format!("{purpose} {count} {noun}")
@@ -545,7 +580,7 @@ fn confirm_prune_unused_runtime_images(list_box: &Rc<RuntimeView>, window: Optio
     dialog.present(window);
 }
 
-fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, fallback: bool) {
+fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, mode: Removal) {
     append_message(list_box, "Removing runtime image");
 
     let list_box = list_box.clone();
@@ -558,8 +593,14 @@ fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, fallback: bo
                 .map_err(|e| e.to_string())
                 .and_then(|conn| {
                     let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                    let fallback = matches!(mode, Removal::Fallback).then_some(true);
+                    let impact = if let Removal::Profiles(profiles) = mode {
+                        Some(profiles)
+                    } else {
+                        None
+                    };
                     client
-                        .remove_runtime_image(image_id, fallback.then_some(true))
+                        .remove_runtime_image(image_id, fallback, impact)
                         .call()
                         .map(|_| ())
                         .map_err(|e| e.to_string())
@@ -572,7 +613,13 @@ fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, fallback: bo
         match result {
             Ok(()) => refresh_runtime_images(&list_box),
             Err(e) => {
-                append_message(&list_box, &format!("Remove failed: {e}"));
+                refresh_runtime_images(&list_box);
+                let dialog = AlertDialog::builder().heading("Could Not Remove Runtime")
+                    .body(if e.contains("runtime image is in use") {
+                        "The runtime is busy or its profiles have changed. Check the list and try again."
+                    } else { &e }).build();
+                dialog.add_response("ok", "OK");
+                dialog.present(Some(&list_box.rows.list));
             }
         }
     });
@@ -581,17 +628,55 @@ fn remove_runtime_image(list_box: &Rc<RuntimeView>, image_id: &str, fallback: bo
 fn confirm_remove_runtime_image(
     list_box: &Rc<RuntimeView>,
     image_id: &str,
-    fallback: bool,
+    name: &str,
+    mode: Removal,
     window: Option<&gtk4::Window>,
 ) {
-    let dialog = AlertDialog::builder()
-        .heading("Remove runtime image?")
-        .body(if fallback {
+    let body = match &mode {
+        Removal::Busy => return,
+        Removal::Fallback => {
             "The preferred runtime remains installed. If it fails to start, Aileron will no longer be able to try this fallback."
-        } else {
-            "This removes the selected runtime image from local storage."
-        })
+        }
+        Removal::Unused => "This removes the selected runtime image from local storage.",
+        Removal::Profiles(_) => {
+            "Model files and assignments will stay on this computer. Profiles without another runtime will stop working until you reinstall the runtime in Installed Profiles."
+        }
+    };
+    let dialog = AlertDialog::builder()
+        .heading(format!("Remove {name}?"))
+        .body(body)
         .build();
+    if let Removal::Profiles(profiles) = &mode {
+        let group = PreferencesGroup::builder()
+            .title("Affected Profiles")
+            .build();
+        for profile in profiles {
+            let tasks = profile
+                .tasks
+                .iter()
+                .map(|task| super::models_page::task_name(task))
+                .collect::<Vec<_>>()
+                .join(", ");
+            group.add(
+                &ActionRow::builder()
+                    .use_markup(false)
+                    .title(&profile.profile_id)
+                    .subtitle(if tasks.is_empty() {
+                        "No assigned tasks"
+                    } else {
+                        &tasks
+                    })
+                    .build(),
+            );
+        }
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(240)
+            .child(&group)
+            .build();
+        dialog.set_extra_child(Some(&scroll));
+    }
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("remove", "Remove");
     dialog.set_response_appearance("remove", libadwaita::ResponseAppearance::Destructive);
@@ -601,7 +686,7 @@ fn confirm_remove_runtime_image(
     let image_id = image_id.to_string();
     dialog.connect_response(None, move |_, response| {
         if response == "remove" {
-            remove_runtime_image(&list_box, &image_id, fallback);
+            remove_runtime_image(&list_box, &image_id, mode.clone());
         }
     });
     dialog.present(window);
@@ -653,6 +738,7 @@ mod tests {
         OciRuntimeImage {
             image_id: "runtime".to_string(),
             removable_fallback: None,
+            removal_impact: None,
             image_ref: "ghcr.io/example/runtime:cpu".to_string(),
             runtime_id: "llm-vision-whisper".to_string(),
             variant: "cpu".to_string(),
@@ -663,6 +749,20 @@ mod tests {
             update_status: "installed: update not checked".to_string(),
             source: "user".to_string(),
         }
+    }
+
+    #[test]
+    fn preferred_runtime_requires_an_impact_preview() {
+        let mut image = unchecked_image();
+        assert!(matches!(Removal::for_image(&image), Removal::Busy));
+        image.removal_impact = Some(vec![RuntimeDependency {
+            profile_id: "profile".into(),
+            tasks: vec!["language.translate".into()],
+        }]);
+        assert!(matches!(Removal::for_image(&image), Removal::Profiles(_)));
+        image.removal_impact = None;
+        image.removable_fallback = Some(true);
+        assert!(matches!(Removal::for_image(&image), Removal::Fallback));
     }
 
     #[test]
@@ -712,6 +812,7 @@ mod tests {
     fn shows_update_action_when_update_is_available() {
         let image = OciRuntimeImage {
             removable_fallback: None,
+            removal_impact: None,
             image_id: "runtime".to_string(),
             image_ref: "ghcr.io/example/runtime:cpu".to_string(),
             runtime_id: "llm-vision-whisper".to_string(),

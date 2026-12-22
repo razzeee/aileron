@@ -435,6 +435,7 @@ mod tests {
         ProfileInfo {
             can_check_updates: None,
             can_recover_source: None,
+            runtime_missing: None,
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             runtime_id: "runtime".to_string(),
@@ -454,11 +455,13 @@ mod tests {
 
     #[test]
     fn ready_task_count_requires_assignment_and_profile_support() {
-        let profiles = vec![profile(
+        let mut profiles = vec![profile(
             &["speech.transcribe"],
             &["speech.transcribe", "speech.translate"],
         )];
 
+        assert_eq!(ready_task_count(&profiles), 1);
+        profiles[0].runtime_missing = Some(true);
         assert_eq!(ready_task_count(&profiles), 1);
     }
 
