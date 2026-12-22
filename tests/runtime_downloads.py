@@ -896,6 +896,28 @@ exec "$REAL_SKOPEO" "$@"
         finally:
             journal.unlink(missing_ok=True)
             entry.parent.chmod(original_mode)
+        impact = metadata.get("removal_impact")
+        assert impact and sorted(p["profile_id"] for p in impact) == sorted(metadata["used_by_profiles"])
+        assert any(p["tasks"] for p in impact)
+        assert "error" in request("RemoveRuntimeImage", image_id=metadata["image_id"],
+                                  confirm_impact=impact[:-1])
+        stale = [dict(p, tasks=[]) for p in impact]
+        assert "error" in request("RemoveRuntimeImage", image_id=metadata["image_id"],
+                                  confirm_impact=stale)
+        assert entry.exists()
+        saved_profiles = {p: p.read_bytes() for p in (data / "profiles").glob("*.json")}
+        assignments = (data / "assignments.json").read_bytes()
+        call("RemoveRuntimeImage", image_id=metadata["image_id"], confirm_impact=impact)
+        assert not entry.exists()
+        def missing():
+            return {p["profile_id"] for p in call("List")["profiles"] if p["runtime_missing"]}
+        assert set(metadata["used_by_profiles"]) <= missing()
+        call("ReinstallRuntime", profile_id=legacy_id)
+        assert entry.exists() and missing().isdisjoint(metadata["used_by_profiles"])
+        assert all(p.read_bytes() == contents for p, contents in saved_profiles.items())
+        assert (legacy_dir / legacy_filename).read_bytes() == contents
+        assert (data / "assignments.json").read_bytes() == assignments
+        Registry.transfers.clear()
         for new_base, version in [(base, b"v2"), (("lib/base", b"patched"), b"v2")]:
             before = set(initial)
             initial = publish("llama-cpp", [new_base, engine, ("entrypoint", version)])
@@ -1070,8 +1092,13 @@ exec "$REAL_SKOPEO" "$@"
         pause = root / "pause-copy"
         pause.touch()
         try:
+            snapshot = next(i for i in call("ListRuntimeImages")["images"] if i["image_ref"] == image_ref)
+            assert snapshot["removal_impact"]
             call("UpdateRuntimeImage", image_ref=image_ref)
             wait_for((root / "copy-paused").exists)
+            assert "error" in request("RemoveRuntimeImage", image_id=snapshot["image_id"],
+                                      confirm_impact=snapshot["removal_impact"])
+            assert entry.is_file()
             (abandoned,) = (store / "tmp").glob("oci-layout-*")
             staged_blob = abandoned / "blobs/sha256" / cached_engine.name
             assert staged_blob.samefile(cached_engine)

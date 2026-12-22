@@ -1611,7 +1611,14 @@ fn render_readiness_list(
             .iter()
             .find(|profile| profile.assigned_use_cases.iter().any(|uc| uc == use_case))
         {
-            let row = task_row(use_case, "Assigned");
+            let row = task_row(
+                use_case,
+                if profile.runtime_missing == Some(true) {
+                    "Runtime missing"
+                } else {
+                    "Assigned"
+                },
+            );
             let better = better_catalog_candidate(&catalog, &profile.profile_id, use_case);
             if let Some(candidate) = better {
                 let hint = better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
@@ -1843,6 +1850,9 @@ fn show_assigned_task(
         show_profile_details(row.root().and_downcast::<gtk4::Window>().as_ref(), &details);
     });
     group.add(&row);
+    if current.runtime_missing == Some(true) {
+        group.add(&reinstall_runtime_row(current, lists, Some(&dialog)));
+    }
     page.add(&group);
 
     let (installed, available) = task_alternatives(task, &current.profile_id, profiles, catalog);
@@ -2108,6 +2118,9 @@ fn current_task_detail(
     catalog: &[aileron_varlink::aileron_Models::CatalogProfileInfo],
     use_case: &str,
 ) -> String {
+    if profile.runtime_missing == Some(true) {
+        return format!("{} · Runtime missing", profile.runtime_id);
+    }
     catalog
         .iter()
         .find(|candidate| candidate.profile_id == profile.profile_id)
@@ -2509,6 +2522,45 @@ fn assign_tasks(
     });
 }
 
+fn reinstall_runtime_row(
+    profile: &ProfileInfo,
+    lists: &ModelLists,
+    dialog: Option<&libadwaita::Dialog>,
+) -> libadwaita::ButtonRow {
+    let button = libadwaita::ButtonRow::builder()
+        .title("Reinstall Runtime")
+        .build();
+    let id = profile.profile_id.clone();
+    let lists = lists.clone();
+    let dialog = dialog.map(|d| d.downgrade());
+    button.connect_activated(move |button| {
+        let window = button.root().and_downcast();
+        button.set_sensitive(false);
+        button.set_title("Reinstalling Runtime…");
+        if let Some(dialog) = dialog.as_ref().and_then(|d| d.upgrade()) {
+            dialog.close();
+        }
+        let id = id.clone();
+        run_profile_install(
+            None,
+            lists.clone(),
+            window,
+            "Runtime reinstalled",
+            move || {
+                use aileron_varlink::aileron_Models::VarlinkClientInterface;
+                let conn = aileron_ipc::client::connect().map_err(|e| e.to_string())?;
+                let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
+                client
+                    .reinstall_runtime(id)
+                    .call()
+                    .map_err(|e| e.to_string())?;
+                Ok((Vec::new(), Vec::new()))
+            },
+        );
+    });
+    button
+}
+
 fn refresh_model_list(lists: &ModelLists) {
     let groups = &lists.profiles;
     while let Some(child) = groups.first_child() {
@@ -2553,7 +2605,10 @@ fn refresh_model_list(lists: &ModelLists) {
                 row.set_use_markup(false);
                 row.set_title(&model.profile_id);
                 let mut summary = Vec::new();
-                if let Some(task) = model.assigned_use_cases.first() {
+                if model.runtime_missing == Some(true) {
+                    summary.push("Runtime missing".into());
+                    row.add_row(&reinstall_runtime_row(model, lists, None));
+                } else if let Some(task) = model.assigned_use_cases.first() {
                     summary.push(profile_availability(task));
                 }
                 summary.extend([
@@ -3448,6 +3503,7 @@ mod tests {
         aileron_varlink::aileron_Models::ProfileInfo {
             can_check_updates: None,
             can_recover_source: None,
+            runtime_missing: None,
             profile_id: profile_id.to_string(),
             model_id: profile_id.to_string(),
             runtime_id: "llm-vision-whisper".to_string(),
