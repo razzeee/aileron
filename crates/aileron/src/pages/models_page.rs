@@ -1707,26 +1707,19 @@ fn render_readiness_list(
             });
             let row = readiness_row(
                 use_case,
-                if profile.installing {
-                    "Installing"
-                } else {
-                    "Missing"
-                },
+                status,
                 Some(&profile.profile_id),
                 &detail,
                 Some(button),
                 None,
                 Some(&profile.recommendation_reason),
             );
-            rows.push((
-                readiness_sort_key(if profile.installing {
-                    "Installing"
-                } else {
-                    "Missing"
-                }),
-                use_case,
-                row,
+            row.set_subtitle(&format!(
+                "{} · {}",
+                profile.profile_id,
+                format_size(profile.disk_size_gb)
             ));
+            rows.push((readiness_sort_key(status), use_case, row));
         } else {
             let row = readiness_row(
                 use_case,
@@ -2023,7 +2016,6 @@ fn readiness_row(
         use_case,
         match status {
             "Installed" => "Profile installed",
-            "Missing" if profile.is_some() => "Not installed",
             "Missing" => "Unavailable",
             other => other,
         },
@@ -2031,7 +2023,8 @@ fn readiness_row(
     let details = PreferencesGroup::builder()
         .title(match status {
             "Installed" => "Installed Profile",
-            _ => "Recommended Profile",
+            "Recommended" => "Recommended Profile",
+            _ => "Profile",
         })
         .build();
     let recommendation = ActionRow::builder()
@@ -2054,7 +2047,7 @@ fn readiness_row(
     page.add(&details);
     if let Some(reason) = tooltip.filter(|s| !s.trim().is_empty()) {
         let explanation = PreferencesGroup::builder()
-            .title("About This Recommendation")
+            .title("About This Profile")
             .build();
         let text = Label::builder()
             .label(reason)
@@ -2336,14 +2329,12 @@ fn candidate_rank(
     profile: &aileron_varlink::aileron_Models::CatalogProfileInfo,
     assigned: &HashSet<&str>,
     use_case: &str,
-) -> u8 {
-    if profile
+) -> (u8, bool, bool) {
+    let overlaps = profile
         .use_cases
         .iter()
-        .any(|use_case| assigned.contains(use_case.as_str()))
-    {
-        10
-    } else if profile.recommended {
+        .any(|use_case| assigned.contains(use_case.as_str()));
+    let rank = if profile.recommended {
         0
     } else if matches!(use_case, "speech.transcribe" | "speech.translate")
         && profile.fit_level == "fits_minimum"
@@ -2356,9 +2347,31 @@ fn candidate_rank(
         }
     } else if profile.fit_level == "fits_minimum" {
         1
+    } else if profile.fit_level == "too_large" {
+        6
     } else {
-        2
-    }
+        5
+    };
+    let prefer_text = matches!(
+        use_case,
+        "language.summarize" | "language.rephrase" | "language.extract" | "language.analyze"
+    );
+    let text_instruct = || {
+        let name = profile.llmfit_model_id.to_ascii_lowercase();
+        ["-instruct", "-chat", "-it"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+            && !profile
+                .capabilities
+                .iter()
+                .flatten()
+                .any(|c| c == "vision" || c == "audio")
+            && profile
+                .use_cases
+                .iter()
+                .any(|task| task == "language.summarize")
+    };
+    (rank, prefer_text && !text_instruct(), overlaps)
 }
 
 fn best_missing_candidate<'a>(
@@ -2911,6 +2924,53 @@ mod tests {
         );
 
         assert_eq!(extract_varlink_reason(&message), Some(reason.as_str()));
+    }
+
+    #[test]
+    fn writing_tasks_prefer_text_instruction_models_within_a_fit_level() {
+        let task = "language.summarize";
+        let mut text = catalog_profile("text", "balanced", 2.0);
+        text.llmfit_model_id = "Qwen/Qwen2.5-3B-Instruct".into();
+        text.use_cases = vec![task.into()];
+        text.fit_score = 82.0;
+        let mut ocr = text.clone();
+        ocr.profile_id = "ocr".into();
+        ocr.capabilities = Some(vec!["vision".into()]);
+        ocr.fit_score = 85.0;
+        let catalog = [ocr, text];
+        assert_eq!(
+            best_missing_candidate(&catalog, &HashSet::new(), task)
+                .unwrap()
+                .profile_id,
+            "text"
+        );
+    }
+
+    #[test]
+    fn missing_task_prefers_a_fit_even_when_another_task_is_assigned() {
+        let task = "language.summarize";
+        let mut fitting = catalog_profile("fits", "balanced", 3.0);
+        fitting.use_cases = vec![task.into(), "language.analyze".into()];
+        let mut unknown = catalog_profile("unknown", "balanced", 1.0);
+        unknown.use_cases = vec![task.into()];
+        unknown.fit_level = "unknown".into();
+        let mut large = unknown.clone();
+        large.fit_level = "too_large".into();
+        large.profile_id = "large".into();
+        let catalog = [large, unknown, fitting];
+        let assigned = HashSet::from(["language.analyze"]);
+        assert_eq!(
+            best_missing_candidate(&catalog, &assigned, task)
+                .unwrap()
+                .profile_id,
+            "fits"
+        );
+        assert_eq!(
+            best_missing_candidate(&catalog[..2], &assigned, task)
+                .unwrap()
+                .profile_id,
+            "unknown"
+        );
     }
 
     #[test]

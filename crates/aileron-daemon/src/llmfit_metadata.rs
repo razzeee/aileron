@@ -40,7 +40,77 @@ pub fn detect_system(memory_limit: &str) -> SystemSpecs {
     if let Ok(bytes) = crate::container::parse_memory_limit(memory_limit) {
         system.available_ram_gb = system.available_ram_gb.min(bytes as f64 / 1_073_741_824.0);
     }
+    detect_amd_apu(&mut system, std::path::Path::new("/sys"));
     system
+}
+
+fn detect_amd_apu(system: &mut SystemSpecs, sys: &std::path::Path) {
+    use llmfit_core::GpuBackend;
+    let [gpu] = system.gpus.as_mut_slice() else {
+        return;
+    };
+    if gpu.count != 1
+        || !matches!(gpu.backend, GpuBackend::Vulkan | GpuBackend::Rocm)
+        || !gpu.name.to_ascii_lowercase().contains("radeon")
+    {
+        return;
+    }
+    let Some(free) = amd_shared_memory(sys) else {
+        return;
+    };
+    let budget = free.min(system.available_ram_gb);
+    gpu.backend = GpuBackend::Rocm;
+    gpu.unified_memory = true;
+    gpu.vram_gb = Some(budget);
+    gpu.free_vram_gb = Some(budget);
+    gpu.free_vram_per_card_gb = vec![budget];
+    system.backend = gpu.backend;
+    system.unified_memory = true;
+    system.gpu_vram_gb = gpu.vram_gb;
+    system.total_gpu_vram_gb = gpu.vram_gb;
+    system.gpu_available_gb = gpu.free_vram_gb;
+}
+
+fn amd_shared_memory(sys: &std::path::Path) -> Option<f64> {
+    use std::fs;
+    let mut devices = fs::read_dir(sys.join("class/drm"))
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("renderD"));
+    let device = devices.next()?.path();
+    if devices.next().is_some() {
+        return None;
+    }
+    let minor = device.file_name()?.to_str()?.strip_prefix("renderD")?;
+    let read = |name: &str| {
+        fs::read_to_string(device.join("device").join(name))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let total = read("mem_info_gtt_total")?;
+    if total <= read("mem_info_vram_total")? {
+        return None;
+    }
+    let nodes = fs::read_dir(sys.join("class/kfd/kfd/topology/nodes")).ok()?;
+    let integrated = nodes.flatten().any(|node| {
+        let Ok(props) = fs::read_to_string(node.path().join("properties")) else {
+            return false;
+        };
+        let has = |line: &str| props.lines().any(|prop| prop == line);
+        has("vendor_id 4098")
+            && has(&format!("drm_render_minor {minor}"))
+            && fs::read_to_string(node.path().join("mem_banks/0/properties")).is_ok_and(|bank| {
+                bank.lines()
+                    .any(|line| line == format!("size_in_bytes {total}"))
+            })
+    });
+    if !integrated {
+        return None;
+    }
+    let free = total.checked_sub(read("mem_info_gtt_used")?)?;
+    Some(free as f64 / 1_073_741_824.0)
 }
 
 pub fn fit_score(model: &LlmModel, system: &SystemSpecs) -> f64 {
@@ -111,6 +181,35 @@ fn canonical_slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_memory_requires_a_matching_integrated_amd_node() {
+        let sys = tempfile::tempdir().unwrap();
+        let device = sys.path().join("class/drm/renderD128/device");
+        let node = sys.path().join("class/kfd/kfd/topology/nodes/1");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::create_dir_all(node.join("mem_banks/0")).unwrap();
+        std::fs::write(device.join("mem_info_vram_total"), "536870912\n").unwrap();
+        std::fs::write(device.join("mem_info_gtt_total"), "16106127360\n").unwrap();
+        std::fs::write(device.join("mem_info_gtt_used"), "2147483648\n").unwrap();
+        for (minor, bank, expected) in [
+            (128, 16106127360, Some(13.0)),
+            (129, 16106127360, None),
+            (128, 4294967296u64, None),
+        ] {
+            std::fs::write(
+                node.join("properties"),
+                format!("vendor_id 4098\ndrm_render_minor {minor}\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                node.join("mem_banks/0/properties"),
+                format!("size_in_bytes {bank}\n"),
+            )
+            .unwrap();
+            assert_eq!(amd_shared_memory(sys.path()), expected);
+        }
+    }
 
     #[test]
     fn finds_metadata_by_name() {
