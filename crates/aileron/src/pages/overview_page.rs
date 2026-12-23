@@ -68,6 +68,7 @@ pub struct OverviewSummary {
 struct ProfileCounts {
     installed: usize,
     assigned_tasks: usize,
+    missing_runtime: bool,
 }
 
 impl SimpleComponent for OverviewPage {
@@ -144,9 +145,17 @@ impl SimpleComponent for OverviewPage {
                 "Assign Tasks",
                 "tasks",
             ),
-            Some(ProfileCounts { assigned_tasks, .. }) => (
+            Some(ProfileCounts {
+                assigned_tasks,
+                missing_runtime,
+                ..
+            }) => (
                 format!("{assigned_tasks} of {} Tasks Assigned", USE_CASES.len()),
-                "Apps can request these tasks using the models you chose for this computer.",
+                if missing_runtime {
+                    "Open tasks marked “Runtime missing” to reinstall their runtimes."
+                } else {
+                    "Apps can request these tasks using the models you chose for this computer."
+                },
                 "Manage Tasks",
                 "tasks",
             ),
@@ -324,10 +333,7 @@ fn load_summary() -> OverviewSummary {
             let mut client = aileron_varlink::aileron_Models::VarlinkClient::new(conn);
             match client.list().call() {
                 Ok(reply) => {
-                    summary.profiles = Some(ProfileCounts {
-                        installed: reply.profiles.len(),
-                        assigned_tasks: ready_task_count(&reply.profiles),
-                    });
+                    summary.profiles = Some(profile_counts(&reply.profiles));
                 }
                 Err(e) => summary.errors.push(format!("Profiles unavailable: {e}")),
             }
@@ -382,22 +388,22 @@ fn load_summary() -> OverviewSummary {
     summary
 }
 
-fn ready_task_count(profiles: &[aileron_varlink::aileron_Models::ProfileInfo]) -> usize {
-    USE_CASES
-        .iter()
-        .filter(|use_case| {
-            profiles.iter().any(|profile| {
-                profile
-                    .use_cases
-                    .iter()
-                    .any(|supported| supported == **use_case)
-                    && profile
-                        .assigned_use_cases
-                        .iter()
-                        .any(|assigned| assigned == **use_case)
-            })
-        })
-        .count()
+fn profile_counts(profiles: &[aileron_varlink::aileron_Models::ProfileInfo]) -> ProfileCounts {
+    let mut counts = ProfileCounts {
+        installed: profiles.len(),
+        assigned_tasks: 0,
+        missing_runtime: false,
+    };
+    for &task in USE_CASES {
+        if let Some(profile) = profiles.iter().find(|p| {
+            p.use_cases.iter().any(|supported| supported == task)
+                && p.assigned_use_cases.iter().any(|assigned| assigned == task)
+        }) {
+            counts.assigned_tasks += 1;
+            counts.missing_runtime |= profile.runtime_missing == Some(true);
+        }
+    }
+    counts
 }
 
 fn append_detail(list: &ListBox, title: &str, subtitle: &str) {
@@ -460,9 +466,13 @@ mod tests {
             &["speech.transcribe", "speech.translate"],
         )];
 
-        assert_eq!(ready_task_count(&profiles), 1);
+        assert_eq!(profile_counts(&profiles).assigned_tasks, 1);
+        assert!(!profile_counts(&profiles).missing_runtime);
         profiles[0].runtime_missing = Some(true);
-        assert_eq!(ready_task_count(&profiles), 1);
+        assert_eq!(profile_counts(&profiles).assigned_tasks, 1);
+        assert!(profile_counts(&profiles).missing_runtime);
+        profiles[0].assigned_use_cases.remove(0);
+        assert!(!profile_counts(&profiles).missing_runtime);
     }
 
     #[hegel::test]
@@ -495,7 +505,7 @@ mod tests {
             .count();
 
         assert_eq!(
-            ready_task_count(&[profile(&supported_refs, &assigned_refs)]),
+            profile_counts(&[profile(&supported_refs, &assigned_refs)]).assigned_tasks,
             expected
         );
     }
