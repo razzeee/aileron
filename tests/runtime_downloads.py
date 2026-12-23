@@ -189,6 +189,15 @@ def check_shared_weights(root, registry, request, call):
     assert preview["reclaimable_bytes"] == 0
     preview = call("PreviewProfileRemoval", profile_ids=["first", "packaged"])
     assert preview["reclaimable_bytes"] == len(updated)
+    saved = packaged.parent.with_name("saved-package")
+    packaged.parent.rename(saved)
+    try:
+        packaged.parent.symlink_to(installed("packaged").parent, target_is_directory=True)
+        preview = call("PreviewProfileRemoval", profile_ids=["first", "packaged"])
+        assert preview["reclaimable_bytes"] == 0
+    finally:
+        packaged.parent.unlink(missing_ok=True)
+        saved.rename(packaged.parent)
     call("DeleteProfile", profile_id="packaged", force=True)
     assert installed("first").read_bytes() == updated
     call("DeleteProfile", profile_id="first", force=True)
@@ -914,6 +923,14 @@ exec "$REAL_SKOPEO" "$@"
         assert set(metadata["used_by_profiles"]) <= missing()
         call("ReinstallRuntime", profile_id=legacy_id)
         assert entry.exists() and missing().isdisjoint(metadata["used_by_profiles"])
+        journal.write_text(json.dumps({
+            "new_rootfs_inode": entry.parent.stat().st_ino,
+            "old_metadata_inode": None,
+            "had_rootfs": False,
+        }))
+        assert legacy_id in missing()
+        call("ReinstallRuntime", profile_id=legacy_id)
+        assert not journal.exists() and legacy_id not in missing()
         assert all(p.read_bytes() == contents for p, contents in saved_profiles.items())
         assert (legacy_dir / legacy_filename).read_bytes() == contents
         assert (data / "assignments.json").read_bytes() == assignments

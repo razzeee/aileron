@@ -83,6 +83,9 @@ impl VarlinkInterface for ModelsHandler {
                 }
                 if available && profile_ids.contains(id) {
                     selected.push(profile.artifact_path.clone());
+                    if let Some(system) = guard.profiles.system_profile(id) {
+                        kept.push(system.artifact_path.clone());
+                    }
                 } else {
                     kept.push(profile.artifact_path.clone());
                 }
@@ -432,7 +435,26 @@ impl VarlinkInterface for ModelsHandler {
                     .map(|c| c.image_ref)
                     .collect::<Vec<_>>()
             };
-            pull_runtime_image_candidates(&self.state, &refs, None).await
+            pull_runtime_image_candidates(&self.state, &refs, None).await?;
+            let pool = self.state.2.lock().await;
+            let guard = self.state.0.lock().await;
+            let profile = guard
+                .profiles
+                .get(&profile_id)
+                .context("Profile not found")?;
+            let candidates = guard
+                .runtimes
+                .local_candidates_for_profile(profile, guard.variant);
+            anyhow::ensure!(
+                crate::container::first_installed_candidate(
+                    &candidates,
+                    &pool.oci_store,
+                    &pool.system_oci_store,
+                )
+                .is_some(),
+                "No installed runtime for this profile"
+            );
+            Ok(())
         });
         match result {
             Ok(()) => call.reply(),
@@ -1544,11 +1566,16 @@ fn runtime_image_usage(
             &pool.system_oci_store,
         )
         .map(|c| &c.image_ref);
+        let busy = guard.installing_profiles.contains_key(&profile.profile_id)
+            || guard
+                .sessions
+                .values()
+                .any(|session| session.profile_id == profile.profile_id);
         for candidate in &candidates {
             usage.record(
                 &candidate.image_ref,
                 Some(&profile.profile_id),
-                if guard.installing_profiles.contains_key(&profile.profile_id) {
+                if busy {
                     UsageKind::Busy
                 } else if preferred.is_none_or(|image_ref| image_ref == &candidate.image_ref) {
                     UsageKind::Preferred
@@ -3429,9 +3456,26 @@ async fn pull_runtime_image(
     image_ref: &str,
     owner_profile_id: Option<&str>,
 ) -> anyhow::Result<()> {
-    let store = oci_store_for_state(state).await;
-    if crate::container::runtime_rootfs_path(&store, image_ref).is_some() {
+    let (store, system) = {
+        let pool = state.2.lock().await;
+        (pool.oci_store.clone(), pool.system_oci_store.clone())
+    };
+    if crate::container::runtime_image_installed(&store, &system, image_ref) {
         return Ok(());
+    }
+    let key = crate::container::store_key(image_ref);
+    if activation_journal(&store, &key).try_exists()? {
+        let user = store.clone();
+        tokio::task::spawn_blocking(move || {
+            let lock = activation::pull_lock(&user)?;
+            lock.lock()?;
+            let _guard = blob_cache::lock();
+            activation::recover(&user, &key)
+        })
+        .await??;
+        if crate::container::runtime_image_installed(&store, &system, image_ref) {
+            return Ok(());
+        }
     }
 
     if image_ref.starts_with("localhost/") {
@@ -5585,6 +5629,56 @@ mod tests {
             Default::default(),
             Default::default(),
         )
+    }
+
+    #[tokio::test]
+    async fn open_session_protects_runtime_before_first_request() {
+        let state = install_test_state();
+        let dir = tempfile::tempdir().unwrap();
+        let image = "localhost/runtime:cpu";
+        let key = crate::container::store_key(image);
+        let mut profile = profile_with_runtime_and_use_cases("llama-cpp", &["language.summarize"]);
+        profile.runtime_image_source = RuntimeImageSource::Recorded;
+        profile.runtime_images.push(crate::profiles::RuntimeImage {
+            variant: "cpu".into(),
+            image_ref: image.into(),
+        });
+        std::fs::write(
+            dir.path().join("profile.json"),
+            serde_json::to_vec(&profile).unwrap(),
+        )
+        .unwrap();
+        let mut pool = state.2.lock().await;
+        pool.oci_store = dir.path().join("user");
+        pool.system_oci_store = dir.path().join("system");
+        std::fs::create_dir_all(pool.oci_store.join("rootfs").join(&key)).unwrap();
+        let mut guard = state.0.lock().await;
+        guard.profiles =
+            crate::profiles::ProfileStore::load_from_dirs(dir.path(), &[], dir.path()).unwrap();
+        guard.sessions.insert(
+            "cold".into(),
+            crate::state::Session {
+                session_id: "cold".into(),
+                app_id: "app".into(),
+                use_case: "language.summarize".into(),
+                profile_id: profile.profile_id,
+                started_at: chrono::Utc::now(),
+                instructions: String::new(),
+                cancellation: Default::default(),
+                prompt_grants: Default::default(),
+                numbered_requests: Default::default(),
+                tools: Default::default(),
+            },
+        );
+        assert_eq!(
+            runtime_image_usage(&guard, &pool).by_store_key[&key].kind,
+            UsageKind::Busy
+        );
+        guard.remove_session("cold");
+        assert_eq!(
+            runtime_image_usage(&guard, &pool).by_store_key[&key].kind,
+            UsageKind::Preferred
+        );
     }
 
     #[tokio::test]
