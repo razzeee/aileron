@@ -152,7 +152,11 @@ impl ProfileStore {
     pub fn get(&self, profile_id: &str) -> Option<&Profile> {
         self.profiles
             .get(profile_id)
-            .or_else(|| self.system_profiles.get(profile_id))
+            .or_else(|| self.system_profile(profile_id))
+    }
+
+    pub(crate) fn system_profile(&self, profile_id: &str) -> Option<&Profile> {
+        self.system_profiles.get(profile_id)
     }
 
     pub(crate) fn record_discovery_repo(&mut self, id: &str, repo: String) -> Result<()> {
