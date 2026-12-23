@@ -44,6 +44,7 @@ pub(super) struct Updates {
     checks: RefCell<Checks>,
     pub(super) installing: RefCell<HashSet<String>>,
     checking: Cell<bool>,
+    refresh_queued: Cell<bool>,
     generation: RefreshGeneration,
 }
 
@@ -67,6 +68,7 @@ impl Updates {
             checks: RefCell::default(),
             installing: RefCell::default(),
             checking: Cell::new(false),
+            refresh_queued: Cell::new(false),
             generation: RefreshGeneration::default(),
         })
     }
@@ -221,6 +223,7 @@ fn load(manual: bool) -> Result<Inventory, String> {
 pub(super) fn refresh(lists: &ModelLists, manual: bool) {
     let state = &lists.updates;
     if state.checking.get() {
+        state.refresh_queued.set(true);
         return;
     }
     let Some(check) = state.check.upgrade() else {
@@ -238,7 +241,7 @@ pub(super) fn refresh(lists: &ModelLists, manual: bool) {
     let lists = lists.clone();
     glib::spawn_future_local(async move {
         let state = &lists.updates;
-        let result = gio::spawn_blocking(move || load(manual)).await;
+        let mut result = gio::spawn_blocking(move || load(manual)).await;
         if !state.generation.is_current(generation) {
             return;
         }
@@ -249,6 +252,16 @@ pub(super) fn refresh(lists: &ModelLists, manual: bool) {
             return;
         };
         content.set_sensitive(true);
+        if manual && let Ok(Ok(inventory)) = &mut result {
+            *state.checks.borrow_mut() = std::mem::take(&mut inventory.results);
+            if lists.profiles.is_mapped() {
+                refresh_model_list(&lists);
+            }
+        }
+        if state.refresh_queued.replace(false) {
+            refresh(&lists, false);
+            return;
+        }
         while let Some(child) = content.first_child() {
             content.remove(&child);
         }
@@ -267,12 +280,6 @@ pub(super) fn refresh(lists: &ModelLists, manual: bool) {
             }
             return;
         };
-        if manual {
-            *state.checks.borrow_mut() = inventory.results;
-            if lists.profiles.is_mapped() {
-                refresh_model_list(&lists);
-            }
-        }
         let pending = inventory
             .profiles
             .iter()
