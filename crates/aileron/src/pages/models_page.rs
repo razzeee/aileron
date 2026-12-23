@@ -1694,8 +1694,7 @@ fn render_readiness_list(
             } else {
                 fit_label(&profile.fit_level, profile.recommended)
             };
-            let detail = task_catalog_metadata(profile, use_case, status);
-            let button = Button::with_label("Install");
+            let button = Button::with_label(&install_label(profile));
             button.set_valign(gtk4::Align::Center);
             button.set_sensitive(!profile.installing);
             let profile_id = profile.profile_id.clone();
@@ -1705,15 +1704,8 @@ fn render_readiness_list(
                 let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                 install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
             });
-            let row = readiness_row(
-                use_case,
-                status,
-                Some(&profile.profile_id),
-                &detail,
-                Some(button),
-                None,
-                Some(&profile.recommendation_reason),
-            );
+            let row = task_row(use_case, status);
+            attach_recommendation(&row, profile, use_case, button);
             row.set_subtitle(&format!(
                 "{} · {}",
                 profile.profile_id,
@@ -2003,6 +1995,159 @@ fn alternative_row(
     row
 }
 
+fn install_label(profile: &CatalogProfileInfo) -> String {
+    if profile.installing {
+        "Installing…".into()
+    } else if profile.disk_size_gb * 1024.0 >= 0.5 {
+        format!("Install ({})", format_size(profile.disk_size_gb))
+    } else {
+        "Install".into()
+    }
+}
+
+fn recommendation_name(profile: &CatalogProfileInfo) -> String {
+    let id = profile
+        .llmfit_model_id
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or_default();
+    if id.is_empty() {
+        return profile.profile_id.clone();
+    }
+    id.split('-')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            if word.starts_with(|c: char| c.is_ascii_digit()) {
+                return word.to_ascii_uppercase();
+            }
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_lowercase() => {
+                    format!("{}{}", c.to_ascii_uppercase(), chars.as_str())
+                }
+                _ => word.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn attach_recommendation(
+    row: &ActionRow,
+    profile: &CatalogProfileInfo,
+    task: &str,
+    button: Button,
+) {
+    let page = PreferencesPage::new();
+    let heading = PreferencesGroup::new();
+    let identity = Box::new(Orientation::Vertical, 4);
+    identity.append(
+        &Label::builder()
+            .label(recommendation_name(profile))
+            .css_classes(["title-2"])
+            .wrap(true)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .justify(gtk4::Justification::Center)
+            .build(),
+    );
+    if let Some(provider) = profile.llmfit_provider.as_deref().filter(|s| !s.is_empty()) {
+        let publisher = Label::new(Some(provider));
+        publisher.add_css_class("dim-label");
+        publisher.set_wrap(true);
+        identity.append(&publisher);
+    }
+    heading.add(&identity);
+    page.add(&heading);
+
+    let group = PreferencesGroup::new();
+    let status = fit_label(&profile.fit_level, profile.recommended);
+    let fit = ActionRow::builder().title(status).use_markup(false).build();
+    let (icon, style) = match profile.fit_level.as_str() {
+        "recommended" => ("object-select-symbolic", "success"),
+        "too_large" => ("dialog-warning-symbolic", "error"),
+        "fits_minimum" => ("dialog-information-symbolic", "warning"),
+        _ => ("dialog-question-symbolic", "dim-label"),
+    };
+    let symbol = gtk4::Image::from_icon_name(icon);
+    symbol.add_css_class(style);
+    fit.add_prefix(&symbol);
+    if let Some(score) = fit_score_label(task_fit_score(profile, task)) {
+        let value = Label::new(Some(&score));
+        value.add_css_class("heading");
+        fit.add_suffix(&value);
+    }
+    group.add(&fit);
+    let estimate = profile
+        .memory_required_gb
+        .zip(profile.memory_available_gb)
+        .filter(|(required, available)| *required > 0.0 && *available > 0.0);
+    if let Some((required, available)) = estimate {
+        let memory = Box::new(Orientation::Vertical, 8);
+        memory.set_margin_top(12);
+        memory.set_margin_bottom(14);
+        memory.set_margin_start(14);
+        memory.set_margin_end(14);
+        let labels = Box::new(Orientation::Horizontal, 8);
+        let title = Label::builder()
+            .label("Memory estimate")
+            .hexpand(true)
+            .xalign(0.0)
+            .wrap(true)
+            .build();
+        labels.append(&title);
+        let amount = format!("{required:.1} of {available:.1} GiB");
+        let value = Label::new(Some(&amount));
+        value.add_css_class("dim-label");
+        labels.append(&value);
+        memory.append(&labels);
+        let bar = gtk4::ProgressBar::builder()
+            .fraction((required / available).min(1.0))
+            .build();
+        memory.append(&bar);
+        group.add(
+            &gtk4::ListBoxRow::builder()
+                .activatable(false)
+                .selectable(false)
+                .child(&memory)
+                .build(),
+        );
+    } else if !profile.recommendation_reason.is_empty() {
+        fit.set_subtitle(&profile.recommendation_reason);
+    }
+    let technical = libadwaita::ExpanderRow::builder()
+        .title("Technical Details")
+        .build();
+    let details = ActionRow::builder()
+        .use_markup(false)
+        .title(&profile.profile_id)
+        .build();
+    details.set_subtitle(&task_memory_requirements(profile).join("\n"));
+    technical.add_row(&details);
+    if estimate.is_some() && !profile.recommendation_reason.is_empty() {
+        technical.add_row(
+            &ActionRow::builder()
+                .use_markup(false)
+                .title("Estimate")
+                .subtitle(&profile.recommendation_reason)
+                .build(),
+        );
+    }
+    group.add(&technical);
+    page.add(&group);
+    let dialog = attach_task_dialog(row, task, &page, Some(button));
+    let expanded_height = if estimate.is_some() { 620 } else { 460 };
+    technical.connect_expanded_notify(glib::clone!(
+        #[weak]
+        dialog,
+        move |expander| dialog.set_content_height(if expander.is_expanded() {
+            expanded_height
+        } else {
+            420
+        })
+    ));
+}
+
 fn readiness_row(
     use_case: &str,
     status: &str,
@@ -2023,7 +2168,6 @@ fn readiness_row(
     let details = PreferencesGroup::builder()
         .title(match status {
             "Installed" => "Installed Profile",
-            "Recommended" => "Recommended Profile",
             _ => "Profile",
         })
         .build();
@@ -2058,9 +2202,19 @@ fn readiness_row(
         explanation.add(&text);
         page.add(&explanation);
     }
+    attach_task_dialog(&row, use_case, &page, button);
+    row
+}
+
+fn attach_task_dialog(
+    row: &ActionRow,
+    use_case: &str,
+    page: &PreferencesPage,
+    button: Option<Button>,
+) -> libadwaita::Dialog {
     let toolbar = libadwaita::ToolbarView::new();
     toolbar.add_top_bar(&libadwaita::HeaderBar::new());
-    toolbar.set_content(Some(&page));
+    toolbar.set_content(Some(page));
     let dialog = libadwaita::Dialog::builder()
         .title(task_name(use_case))
         .content_width(460)
@@ -2082,8 +2236,12 @@ fn readiness_row(
         ));
         toolbar.add_bottom_bar(&button);
     }
-    row.connect_activated(move |row| dialog.present(Some(row)));
-    row
+    row.connect_activated(glib::clone!(
+        #[strong]
+        dialog,
+        move |row| dialog.present(Some(row))
+    ));
+    dialog
 }
 
 pub(super) fn task_name(task: &str) -> &str {
@@ -2238,13 +2396,19 @@ fn task_catalog_metadata(
         parts.push(format!("Fit {score}"));
     }
     parts.push(format_size(profile.disk_size_gb));
+    parts.extend(task_memory_requirements(profile));
+    parts.join(" · ")
+}
+
+fn task_memory_requirements(profile: &CatalogProfileInfo) -> Vec<String> {
+    let mut parts = Vec::new();
     if let Some(memory) = task_memory_label(profile) {
         parts.push(memory);
     }
     if profile.min_vram_gb > 0.0 {
         parts.push(format!("{:.1} GB VRAM target", profile.min_vram_gb));
     }
-    parts.join(" · ")
+    parts
 }
 
 fn task_memory_label(
@@ -2989,6 +3153,19 @@ mod tests {
     fn fit_score_label_is_neutral() {
         assert_eq!(fit_score_label(86.2).as_deref(), Some("86/100"));
         assert_eq!(fit_score_label(0.0), None);
+    }
+
+    #[test]
+    fn recommendation_separates_model_name_and_download_size() {
+        let mut profile = catalog_profile("local-model", "small", 2.1);
+        assert_eq!(recommendation_name(&profile), "local-model");
+        profile.llmfit_model_id = "microsoft/phi-3-mini-4k-instruct".into();
+        assert_eq!(recommendation_name(&profile), "Phi 3 Mini 4K Instruct");
+        assert_eq!(install_label(&profile), "Install (2.1 GiB)");
+        profile.disk_size_gb = 0.0;
+        assert_eq!(install_label(&profile), "Install");
+        profile.installing = true;
+        assert_eq!(install_label(&profile), "Installing…");
     }
 
     #[test]
