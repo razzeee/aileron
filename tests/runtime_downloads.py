@@ -51,7 +51,7 @@ class Registry(BaseHTTPRequestHandler):
             self.send_header("Location", self.redirects[self.path])
             self.end_headers()
             return
-        if self.path == "/held.gguf":
+        if self.path in ("/held.gguf", "/hub/example/model/resolve/main/held.gguf"):
             self.weight_requested.set()
             assert self.release_weight.wait(15)
             data, mime = b"held weight", "application/octet-stream"
@@ -229,6 +229,14 @@ def check_shared_model_installs(root, registry, request, call):
         return Path(json.loads((profiles / f"{profile_id}.json").read_text())["artifact_path"])
 
     offline = "http://127.0.0.1:1/unreachable"
+    mirrored = b"weights from a content-addressed mirror"
+    key = hashlib.sha256(mirrored).hexdigest()
+    Registry.blobs[key] = mirrored
+    directory = install("mirrored", mirrored, offline, model_id="publisher/mirrored")
+    assert (directory / "model.gguf").read_bytes() == mirrored
+    assert key in Registry.transfers
+    call("DeleteProfile", profile_id="mirrored", force=True)
+    (models / "mirrored.json").unlink()
     partial_name = "-".join(hashlib.sha256(value).hexdigest() for value in
                             (base.name.encode(), b"model.gguf", original))
     partial = base.with_name(f".aileron-{partial_name}.part")
@@ -692,6 +700,7 @@ exec "$REAL_SKOPEO" "$@"
         HOME=str(root),
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         REAL_SKOPEO=shutil.which("skopeo"),
+        AILERON_DOWNLOAD_SOURCES=f"http://{registry}/objects/{{sha256}},http://{registry}/hub/{{hf_path}}",
         XDG_CONFIG_HOME=str(config.parent),
         XDG_CACHE_HOME=str(root / "xdg-cache"),
         AILERON_VARIANT="cpu",
@@ -769,6 +778,7 @@ exec "$REAL_SKOPEO" "$@"
             Registry.transfers.clear()
 
         held_digest = hashlib.sha256(b"held weight").hexdigest()
+        Registry.blobs[held_digest] = b"bad content"
         held_dir = data / "models" / ("llama-cpp-held-" + held_digest[:12])
         held_dir.mkdir()
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -776,7 +786,7 @@ exec "$REAL_SKOPEO" "$@"
                 call,
                 "InstallUrlProfile",
                 runtime_id="llama-cpp",
-                url=f"http://{registry}/held.gguf",
+                url="https://huggingface.co/example/model/resolve/main/held.gguf",
                 sha256=held_digest,
                 mmproj_url="",
                 mmproj_sha256="",
@@ -784,6 +794,8 @@ exec "$REAL_SKOPEO" "$@"
             )
             try:
                 assert Registry.weight_requested.wait(15)
+                assert held_digest in Registry.transfers
+                del Registry.blobs[held_digest]
                 orphan = data / "models/publisher/old-orphan"
                 orphan.mkdir()
                 (orphan / "weights").write_bytes(b"old")
