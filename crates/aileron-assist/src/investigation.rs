@@ -1,4 +1,5 @@
 use crate::{
+    boot::{self, Protected},
     history::{self, Snapshot},
     services::Report,
     terminal::Console,
@@ -150,24 +151,49 @@ impl<'a> Investigation<'a> {
         if out.stopped() {
             return writeln!(out, "Check stopped.");
         }
-        match &entries {
-            Ok(lines) => {
-                for line in lines.lines() {
-                    writeln!(out, "  | {}", text(line))?;
-                }
-                writeln!(
-                    out,
-                    "Next: Compare the first visible error with the failed units."
-                )?;
-                writeln!(
-                    out,
-                    "Earlier entries may be missing. Timing alone cannot prove a cause."
-                )?;
+        let entries = match entries {
+            Ok(entries) => entries,
+            Err(reason) => {
+                writeln!(out, "Journal unavailable: {}", text(&reason))?;
+                let scope = match category {
+                    Category::BootErrors => Protected::Errors,
+                    Category::UnitJournal(name) => Protected::Service(name),
+                };
+                let id = crate::report::current_boot()
+                    .unwrap_or_default()
+                    .replace('-', "");
+                let Some(entries) = boot::protected(&id, scope, input, out)? else {
+                    if !self.evidence.iter().any(|(scope, _)| *scope == category) {
+                        self.evidence.push((category, Err(reason)));
+                    }
+                    return Ok(());
+                };
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        format!(
+                            "{} {}",
+                            entry.time,
+                            entry.message.replace(['\r', '\n'], " ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
             }
-            Err(reason) => writeln!(out, "Journal unavailable: {}", text(reason))?,
+        };
+        for line in entries.lines() {
+            writeln!(out, "  | {}", text(line))?;
         }
+        writeln!(
+            out,
+            "Next: Compare the first visible error with the failed units."
+        )?;
+        writeln!(
+            out,
+            "Earlier entries may be missing. Timing alone cannot prove a cause."
+        )?;
         self.evidence.retain(|(scope, _)| *scope != category);
-        self.evidence.push((category, entries));
+        self.evidence.push((category, Ok(entries)));
         Ok(())
     }
 }

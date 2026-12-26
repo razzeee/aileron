@@ -90,6 +90,15 @@ with tempfile.TemporaryDirectory() as directory:
                 raise AssertionError('check still running')
             except ProcessLookupError:
                 pass
+            os.rename(slow, slow + '.saved')
+            with open(slow, 'w') as script:
+                script.write('#!/bin/sh\necho "Permission denied" >&2\nexit 1\n')
+            os.chmod(slow, 0o700)
+            os.write(master, b'log\r')
+            expect(b'Request system authorization')
+            os.write(master, b'\x1b')
+            expect(b'Declined')
+            os.replace(slow + '.saved', slow)
             os.write(master, b'export\r')
             expect(b'Include these excerpts?')
             os.write(master, b'n\r')
