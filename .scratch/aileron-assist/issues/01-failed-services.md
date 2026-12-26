@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] An ordinary user can run both commands offline without GTK, a session bus, a GPU or a model. Neither command starts inference.
-- [ ] Show the target, boot identity where available, failed units and relevant dependencies. Distinguish an observed failure from a suspected cause.
-- [ ] Bound check time and output. Explain missing tools, inaccessible services and timeouts. Escape control sequences before display.
-- [ ] Exercise both commands with healthy, failed display manager and inaccessible service manager fixtures. Verify the last case never reports a healthy system.
+- [x] An ordinary user can run both commands offline without GTK, a session bus, a GPU or a model. Neither command starts inference.
+- [x] Show the target, boot identity where available, failed units and relevant dependencies. Distinguish an observed failure from a suspected cause.
+- [x] Bound check time and output. Explain missing tools, inaccessible services and timeouts. Escape control sequences before display.
+- [x] Exercise both commands with healthy, failed display manager and inaccessible service manager fixtures. Verify the last case never reports a healthy system.

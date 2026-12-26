@@ -4,9 +4,10 @@
 
 **Blocked by:** 08: Compare two boots
 
-**Status:** ready-for-agent
+**Status:** verification-pending
 
-- [ ] Explain the target, boot, scope and reason. Require separate authorization even when the user has approved the journal category.
-- [ ] Restrict the privileged helper to validated, bounded reads. Never elevate the assistant or model. Reject arbitrary commands, paths and unauthorized scope changes.
-- [ ] Preserve the investigation on refusal, failed authentication or unavailable authorization services. Never collect credentials in the assistant.
-- [ ] Test rejected inputs and denial without privileges. Verify approved and rejected reads in a disposable text login, including that unrelated records remain inaccessible.
+- [x] Explain the target, boot, scope and reason. Require separate authorization even when the user has approved the journal category.
+- [x] Restrict the privileged helper to validated, bounded reads. Never elevate the assistant or model. Reject arbitrary commands, paths and unauthorized scope changes.
+- [x] Preserve the investigation on refusal, failed authentication or unavailable authorization services. Never collect credentials in the assistant.
+- [x] Test rejected inputs and denial without privileges.
+- [ ] In a disposable text login, approve and deny journal reads through polkit. Verify that an approved read excludes unrelated records.

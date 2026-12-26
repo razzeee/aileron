@@ -4,8 +4,8 @@
 
 **Blocked by:** 08: Compare two boots
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Distinguish booted, pending and previous deployments using local evidence. Associate a deployment with a historical boot only when supported by the records.
-- [ ] Explain the scope, risks and expected outcome of selecting an earlier deployment. Never change the boot selection.
-- [ ] Test a pending update, a known earlier deployment, unavailable history and no rollback candidate. Keep ordinary boot checks usable when deployment metadata is absent.
+- [x] Distinguish booted, pending and previous deployments using local evidence. Associate a deployment with a historical boot only when supported by the records.
+- [x] Explain the scope, risks and expected outcome of selecting an earlier deployment. Never change the boot selection.
+- [x] Test a pending update, a known earlier deployment, unavailable history and no rollback candidate. Keep ordinary boot checks usable when deployment metadata is absent.
