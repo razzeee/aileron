@@ -8,7 +8,8 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
 DESTDIR="$stage" PREFIX=/usr sh crates/aileron/install.sh target/release/aileron
-install -m755 target/release/aileronctl target/release/aileron-daemon "$stage/usr/bin/"
+install -m755 target/release/aileronctl target/release/aileron-assist target/release/aileron-daemon "$stage/usr/bin/"
+install -m644 crates/aileron-assist/io.github.razzeee.aileron.Assist.desktop "$stage/usr/share/applications/"
 install -Dm644 systemd/aileron-daemon.service "$stage/usr/lib/systemd/user/aileron-daemon.service"
 mkdir -p "$stage/usr/share/aileron"
 cp -r manifests "$stage/usr/share/aileron/"

@@ -1,6 +1,8 @@
+mod analyze;
 mod baseline;
 mod command;
 mod investigation;
+mod portal;
 mod services;
 mod storage;
 
@@ -24,6 +26,11 @@ fn text(value: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "analyze"
+    {
+        return analyze::run(rest);
+    }
     if let [command, action] = args.as_slice()
         && command == "baseline"
         && let Some(action @ ("save" | "compare" | "remove")) = action.to_str()
@@ -34,7 +41,7 @@ fn main() -> ExitCode {
     let storage_only = args == ["check", "storage"];
     if !args.is_empty() && args != ["check", "services"] && !storage_only && question.is_none() {
         eprintln!(
-            "Usage: aileron-assist [check services | check storage | baseline save|compare|remove | [--] QUESTION]"
+            "Usage: aileron-assist [check services | check storage | analyze [QUESTION] | baseline save|compare|remove | [--] QUESTION]"
         );
         return ExitCode::from(2);
     }

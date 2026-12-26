@@ -204,11 +204,17 @@ jobs:
       - &portal-binaries
         name: Build real stack binaries
         run: |
-          cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl
+          cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl -p aileron-assist
+          cargo build --locked -p aileron-runtime --example partial_stream
           cargo build --locked -p aileron-portal-client --example terminal_consent
 
       - name: Offline task assignments and public availability
         run: unshare --net python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --tasks-only
+
+      - name: Analyze stdin through the private portal
+        run: >
+          python3 tests/portal/ci_cgroups.py
+          python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --assist-only
 
       - name: Real portal, daemon and stub lifecycle
         run: >

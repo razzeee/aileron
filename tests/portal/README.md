@@ -7,9 +7,11 @@ for its runtime fixtures. The CI dependency list is in
 
 ```sh
 python3 tests/portal/build_frontend.py /tmp/aileron-test-build
-cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl
+cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl -p aileron-assist
+cargo build --locked -p aileron-runtime --example partial_stream
 cargo build --locked -p aileron-portal-client --example terminal_consent
 python3 tests/portal/run_frontend.py /tmp/aileron-test-build/build
+python3 tests/portal/stack.py /tmp/aileron-test-build/build --assist-only
 python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
 

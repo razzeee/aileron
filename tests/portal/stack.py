@@ -91,6 +91,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--assist-only", action="store_true", help="check stdin analysis through the portal")
     parser.add_argument("--tasks-only", action="store_true",
                         help="check aileronctl task assignments and public availability")
     parser.add_argument("--latency-json", type=Path, metavar="FILE",
@@ -239,6 +240,17 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        if args.assist_only:
+            applications = Path(env["XDG_DATA_HOME"]) / "applications"
+            applications.mkdir(exist_ok=True)
+            shutil.copy(source.parent / "crates/aileron-assist/io.github.razzeee.aileron.Assist.desktop", applications)
+            env["PATH"] = f"{binaries}:{env['PATH']}"
+            del assignments["language.analyze"]
+            partial = runtime_rootfs("aileron_partial_ci")
+            copy_trusted_executable(binaries / "examples/partial_stream", partial, "entrypoint")
+            fixture = dict(profile, profile_id="ci-partial", use_cases=["language.analyze"],
+                           runtime_images=[dict(variant="cpu", image_ref="aileron/partial:ci")])
+            (data / "profiles/ci-partial.json").write_text(json.dumps(fixture))
         if args.tasks_only:
             from task_assignments import prepare
             prepare(env, data, profile)
@@ -355,6 +367,10 @@ def main():
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "experimental.Language1")
+            if args.assist_only:
+                from analyze import check
+                check(binaries, env, management, wait_for)
+                return
             if args.tasks_only:
                 from task_assignments import check
                 check(binaries, env, interface, data)
