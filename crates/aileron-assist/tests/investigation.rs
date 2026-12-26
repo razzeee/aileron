@@ -201,11 +201,19 @@ fn compare_previous_failure_with_the_working_boot_despite_healthy_live_services(
 
 #[test]
 fn incomplete_history_does_not_hide_failures_or_imply_success() {
-    let output = session(&["check", "boot"], "y\n-2\ny\n", "healthy", 3);
+    let output = session(&["check", "boot"], "y\n-2\ny\nn\n", "healthy", 3);
+    assert!(output.contains("protected"), "{output}");
+    assert!(output.contains("Declined"));
+    assert_eq!(output.matches("READ ").count(), 3);
     assert!(output.contains("firmware error"));
     assert!(output.contains("Permission denied"));
     assert!(output.contains("check services"));
-    let output = session(&["check", "boot", "--previous"], "y\n-2\ny\n", "healthy", 1);
+    let output = session(
+        &["check", "boot", "--previous"],
+        "y\n-2\ny\nn\n",
+        "healthy",
+        1,
+    );
     assert!(output.contains("gdm.service"));
     assert!(output.contains("Permission denied"));
     assert!(!output.contains("only in the affected"));
@@ -227,6 +235,35 @@ fn guided_comparison_can_skip_consecutive_failed_boots() {
     assert!(output.contains("Failed again"), "{output}");
     assert!(output.contains("unrelated error"));
     assert!(!output.contains("--boot=cccccccccccccccccccccccccccccccc"));
+}
+
+#[test]
+fn restricted_history_requires_a_known_boot_for_authorization() {
+    let id = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let output = session(&["check", "boot", "--boot", id], "y\ny\nn\n", "denied", 3);
+    assert!(output.contains(id), "{output}");
+    assert!(output.contains("Request system authorization"));
+    assert!(output.contains("Declined"));
+    let output = session(&["check", "boot", "--previous"], "y\n", "denied", 3);
+    assert!(!output.contains("Request system authorization"));
+}
+
+#[test]
+fn protected_access_is_never_remembered() {
+    let output = session(&[], "log\ny\nn\nlog\nn\ns\nq\n", "denied", 3);
+    assert_eq!(output.matches("READ ").count(), 2, "{output}");
+    assert_eq!(
+        output.matches("Request system authorization").count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(
+        output
+            .matches("Allow this read for this investigation")
+            .count(),
+        1
+    );
+    assert!(output.contains("Local guide v1: Startup stalled"));
 }
 
 #[test]

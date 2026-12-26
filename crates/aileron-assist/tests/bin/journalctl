@@ -1,5 +1,9 @@
 #!/bin/sh
 printf 'READ %s\n' "$*" >> "$READS"
+if [ "$FIXTURE" = denied ]; then
+    printf 'Permission denied\n' >&2
+    exit 1
+fi
 case "$*" in
     *--list-boots*)
         printf 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n'

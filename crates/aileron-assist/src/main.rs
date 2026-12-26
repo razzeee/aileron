@@ -7,6 +7,7 @@ mod history;
 mod investigation;
 mod portal;
 mod report;
+mod scope;
 mod services;
 mod storage;
 mod terminal;
