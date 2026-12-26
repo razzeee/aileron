@@ -282,7 +282,7 @@ fn total_progress(active: &[InstallStatus]) -> Option<f64> {
         copied += pulled;
         total += size;
     }
-    (total > 0.0).then(|| copied / total)
+    (total > 0.0).then_some(copied / total)
 }
 
 fn build_list() -> ListBox {
