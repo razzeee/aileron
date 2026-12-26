@@ -44,6 +44,7 @@ jobs:
       - name: cargo check (core crates only)
         run: >
           cargo check --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
@@ -54,6 +55,7 @@ jobs:
       - name: cargo test (core crates only)
         run: >
           cargo test --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
@@ -64,6 +66,7 @@ jobs:
       - name: cargo clippy (core crates only)
         run: >
           cargo clippy --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc

@@ -1,0 +1,16 @@
+#!/bin/sh
+case "$FIXTURE:$1" in
+    healthy:list-units) exit 0 ;;
+    slow:list-units) exec /bin/sleep 4 ;;
+    denied:list-units)
+        printf 'Failed to connect to bus: \033[31mPermission denied\033[0m\n' >&2
+        exit 1 ;;
+    large:show) printf '%100000s' x >&2; exit 1 ;;
+    desktop:list-units|large:list-units)
+        printf '%s\n' 'gdm.service loaded failed failed GNOME Display Manager' \
+                      'dbus.service loaded failed failed D-Bus System Message Bus' ;;
+    desktop:show)
+        printf '%s\n' Id=gdm.service 'Requires=dbus.service sysinit.target' '' \
+                      Id=dbus.service Requires=sysinit.target ;;
+    *) exit 2 ;;
+esac
