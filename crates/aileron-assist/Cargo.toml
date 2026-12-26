@@ -6,7 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aileron-ipc.workspace = true
 aileron-portal-client = { path = "../aileron-portal-client" }
+aileron-varlink.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

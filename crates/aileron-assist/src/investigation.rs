@@ -204,6 +204,7 @@ pub fn run(
     report: Option<&Report>,
     assessment: &crate::report::Assessment,
     earlier: &[Snapshot],
+    no_ai: bool,
 ) -> io::Result<()> {
     let mut category = earlier.last().map_or(Category::BootErrors, Snapshot::check);
     if let Some(question) = initial {
@@ -214,6 +215,7 @@ pub fn run(
     }
     let mut input = io::stdin().lock();
     let mut investigation = Investigation::default();
+    let mut chat = crate::followup::Chat::default();
     if let Some(report) = report {
         for (i, unit) in report.failed.iter().enumerate() {
             writeln!(out, "{}. {}", i + 1, text(&unit.name))?;
@@ -221,6 +223,16 @@ pub fn run(
     }
     writeln!(out, "Symptoms: b. Black screen   s. Startup stalled")?;
     writeln!(out, "Type boot to compare two boots.")?;
+    if !no_ai {
+        writeln!(
+            out,
+            "Type ask QUESTION for a plain explanation or detail QUESTION for technical detail."
+        )?;
+        writeln!(
+            out,
+            "Review what the local model will receive before each answer."
+        )?;
+    }
     writeln!(
         out,
         "Type log to review the suggested journal check before allowing it."
@@ -232,6 +244,14 @@ pub fn run(
         let question = match answer.as_str() {
             "q" | "quit" => break,
             "" => continue,
+            value if value.starts_with("ask ") || value.starts_with("detail ") => {
+                if no_ai {
+                    writeln!(out, "AI disabled. Type a question for the local guide.")?;
+                    continue;
+                }
+                chat.ask(&mut input, out, value, &assessment.checks, &investigation)?;
+                continue;
+            }
             "export" => {
                 if let Err(error) = crate::export::save(&mut input, out, report, &investigation) {
                     writeln!(out, "Cannot export report: {error}")?;

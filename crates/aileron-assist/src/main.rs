@@ -3,10 +3,12 @@ mod baseline;
 mod boot;
 mod command;
 mod export;
+mod followup;
 mod graphics;
 mod history;
 mod investigation;
 mod portal;
+mod prepare;
 mod report;
 mod scope;
 mod services;
@@ -103,12 +105,15 @@ fn main() -> ExitCode {
         return export::run();
     }
     let mut options = Options::default();
-    let args = if args.first().is_some_and(|arg| arg == "--full-screen") {
-        options.full_screen = true;
-        &args[1..]
-    } else {
-        &args[..]
-    };
+    let mut args = args.as_slice();
+    while let Some((flag, rest)) = args.split_first() {
+        match flag.to_str() {
+            Some("--full-screen") => options.full_screen = true,
+            Some("--no-ai") => options.no_ai = true,
+            _ => break,
+        }
+        args = rest;
+    }
     if let Some(question) = investigation::question(args) {
         return assess(options, "services", Some(question), &[])
             .unwrap_or_else(report::write_error);
@@ -129,6 +134,8 @@ fn main() -> ExitCode {
         ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None, &[]),
         ["check", "boot", rest @ ..] => boot::run(rest, options),
         ["check", "graphics"] => graphics::run(options),
+        ["prepare"] => prepare::run(options, false),
+        ["prepare", "--test-cpu"] if !options.no_ai => prepare::run(options, true),
         _ => return report::usage(),
     }
     .unwrap_or_else(report::write_error)
@@ -168,6 +175,7 @@ fn assess(
             result.as_ref().ok(),
             &assessment,
             earlier,
+            options.no_ai,
         )?;
     }
     Ok(assessment.status())

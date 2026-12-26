@@ -1,0 +1,3 @@
+#!/bin/sh
+[ "$FIXTURE" = atomic ] || exit 1
+printf '%s\n' '{"deployments":[{"booted":true},{"booted":false,"version":"42"}]}'

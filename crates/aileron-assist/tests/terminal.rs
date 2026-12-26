@@ -50,6 +50,12 @@ with tempfile.TemporaryDirectory() as directory:
     with subprocess.Popen([sys.argv[2], '--full-screen'], stdin=slave, stdout=slave, env=env) as child:
         try:
             expect(b'1. gdm.service')
+            os.write(master, b'ask Why?\r')
+            expect(b'Model input')
+            os.write(master, b'1\r')
+            expect(b'y to send')
+            os.write(master, b'\x1b')
+            expect(b'q to quit')
             os.write(master, b'2\r')
             expect(b'dbus.service failed')
             os.write(master, b'log\r')
