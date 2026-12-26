@@ -1,0 +1,342 @@
+use crate::{command, investigation::prompt, report, text};
+use chrono::DateTime;
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    io::{self, BufRead, IsTerminal, Write},
+    process::{Command, ExitCode},
+    time::{Duration, Instant},
+};
+
+const START_FAILED: &str = "be02cf6855d2428ba40df7e9d022f03d";
+const UNIT_FAILED: &str = "d9b373ed55a64feb8242e02dbe79a49c";
+
+pub struct Entry {
+    pub time: DateTime<chrono::Utc>,
+    pub message: String,
+    pub failed_unit: Option<String>,
+}
+
+pub struct Boot {
+    pub offset: i32,
+    pub id: String,
+    pub dates: String,
+}
+
+impl Boot {
+    pub fn entries(&self, matches: &[&str]) -> Result<Vec<Entry>, String> {
+        let scope = format!("--boot={}", self.id);
+        let mut args = vec![
+            &scope[..],
+            "--output=json",
+            "--output-fields=MESSAGE,_PID,MESSAGE_ID,UNIT,_BOOT_ID",
+        ];
+        for field in matches {
+            if *field != "+" && (field.starts_with('-') || !field.contains('=')) {
+                return Err("Invalid journal filter.".into());
+            }
+            args.push(field);
+        }
+        let mut entries = Vec::new();
+        for line in journal(&args)?.lines() {
+            let row: Value = serde_json::from_str(line).map_err(|_| "Invalid journal record.")?;
+            if row["_BOOT_ID"] != self.id || entries.len() == 20 {
+                return Err("Journal returned records outside the selected scope.".into());
+            }
+            let time = row["__REALTIME_TIMESTAMP"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .and_then(DateTime::from_timestamp_micros)
+                .ok_or("Missing journal timestamp.")?;
+            let message = row["MESSAGE"]
+                .as_str()
+                .ok_or("Missing or oversized journal message.")?
+                .to_owned();
+            let failed_unit = if row["_PID"] == "1"
+                && matches!(row["MESSAGE_ID"].as_str(), Some(START_FAILED | UNIT_FAILED))
+            {
+                Some(
+                    row["UNIT"]
+                        .as_str()
+                        .ok_or("Missing failed unit name.")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            entries.push(Entry {
+                time,
+                message,
+                failed_unit,
+            });
+        }
+        if entries.is_empty() {
+            return Err("No matching entries visible. Records may have expired or access may be restricted.".into());
+        }
+        Ok(entries)
+    }
+
+    pub fn failures(&self) -> Result<Vec<Entry>, String> {
+        self.entries(&[
+            "PRIORITY=0",
+            "PRIORITY=1",
+            "PRIORITY=2",
+            "PRIORITY=3",
+            "+",
+            "_PID=1",
+            &format!("MESSAGE_ID={START_FAILED}"),
+            &format!("MESSAGE_ID={UNIT_FAILED}"),
+        ])
+    }
+
+    fn label(&self) -> String {
+        format!("{} {} {}", self.offset, self.id, text(&self.dates))
+    }
+
+    pub fn select<'a>(boots: &'a [Self], selector: &str) -> Option<&'a Self> {
+        if valid_id(selector) {
+            return boots
+                .iter()
+                .find(|boot| boot.id.eq_ignore_ascii_case(selector));
+        }
+        let offset = selector.parse::<i32>().ok()?;
+        boots.iter().find(|boot| boot.offset == offset)
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn journal(args: &[&str]) -> Result<String, String> {
+    let output = command::run(
+        Command::new("journalctl")
+            .args(["--system", "--no-pager", "--utc", "--lines=20"])
+            .args(args)
+            .env("LC_ALL", "C")
+            .env("SYSTEMD_COLORS", "0"),
+        Instant::now() + Duration::from_secs(2),
+    )
+    .map_err(|e| e.to_string())?;
+    if !output.status.success() || !output.stderr.is_empty() {
+        return Err(format!(
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    String::from_utf8(output.stdout).map_err(|_| "Invalid journal text.".into())
+}
+
+pub fn records() -> Result<Vec<Boot>, String> {
+    let mut boots = Vec::new();
+    for line in journal(&["--list-boots"])?.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(index) = fields.next() else { continue };
+        if index == "IDX" {
+            continue;
+        }
+        let offset = index.parse().map_err(|_| "Invalid boot index.")?;
+        let id = fields
+            .next()
+            .filter(|id| valid_id(id))
+            .ok_or("Invalid boot ID.")?;
+        let dates = fields.collect::<Vec<_>>().join(" ");
+        if dates.is_empty() || boots.len() == 20 {
+            return Err("Invalid boot history.".into());
+        }
+        boots.push(Boot {
+            offset,
+            id: id.into(),
+            dates,
+        });
+    }
+    Ok(boots)
+}
+
+fn approve(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<bool> {
+    let reply = prompt(input, out, "Allow this journal read? [y/N]")?;
+    Ok(matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")))
+}
+
+fn incomplete(out: &mut impl Write, reason: &str) -> io::Result<ExitCode> {
+    writeln!(
+        out,
+        "{reason}\nNext: Run aileron-assist check services for live failures."
+    )?;
+    Ok(ExitCode::from(3))
+}
+
+pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
+    let selector = match args {
+        [] => Some("0"),
+        ["--previous"] => Some("-1"),
+        ["--boot", value] => {
+            Some(*value).filter(|s| valid_id(s) || s.parse::<i32>().is_ok_and(|n| n <= 0))
+        }
+        _ => None,
+    };
+    let Some(selector) = selector else {
+        eprintln!("Usage: aileron-assist check boot [--previous | --boot ID|OFFSET]");
+        return Ok(ExitCode::from(2));
+    };
+    let mut out = io::stdout().lock();
+    if options.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        let id = match selector {
+            "0" => report::current_boot(),
+            id if valid_id(id) => Some(id.to_owned()),
+            _ => None,
+        };
+        return report::write_for_boot(
+            &mut out,
+            vec![report::Check::skipped(
+                "boot",
+                "Journal access requires interactive approval. Run aileron-assist check services for live failures.",
+            )],
+            options.json,
+            options.ai(),
+            id,
+        ).map(|assessment| assessment.status());
+    }
+    compare(Some(selector), &mut io::stdin().lock(), &mut out)
+}
+
+pub fn compare(
+    selector: Option<&str>,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> io::Result<ExitCode> {
+    writeln!(
+        out,
+        "Local journal: list dates and IDs for up to 20 recent boots to select a comparison."
+    )?;
+    if !approve(input, out)? {
+        return incomplete(out, "Declined. No journal read.");
+    }
+    let boots = match records() {
+        Ok(boots) => boots,
+        Err(e) => return incomplete(out, &format!("Boot history unavailable: {}", text(&e))),
+    };
+    for boot in &boots {
+        writeln!(out, "{}", boot.label())?;
+    }
+    let answer;
+    let selector = if let Some(value) = selector {
+        value
+    } else {
+        answer = prompt(
+            input,
+            out,
+            "Which boot was affected? Enter its offset or ID:",
+        )?
+        .unwrap_or_default();
+        &answer
+    };
+    let Some(affected) = Boot::select(&boots, selector) else {
+        return incomplete(
+            out,
+            "Boot unavailable. Older records may have expired or the journal may not be persistent.",
+        );
+    };
+    writeln!(out, "Affected: {}", affected.label())?;
+    let reply = prompt(input, out, "Which boot last worked? Enter its offset or ID, or press Enter to check only the affected boot:")?.unwrap_or_default();
+    let working = if reply.is_empty() {
+        None
+    } else {
+        let Some(boot) = Boot::select(&boots, &reply).filter(|b| b.id != affected.id) else {
+            return incomplete(out, "Choose a different listed boot.");
+        };
+        writeln!(out, "Working: {}", boot.label())?;
+        Some(boot)
+    };
+    writeln!(
+        out,
+        "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private."
+    )?;
+    if !approve(input, out)? {
+        return incomplete(out, "Declined. No journal entries read.");
+    }
+    let failures = show(out, "Affected", affected)?;
+    let mut missing = failures.as_ref().is_none_or(|f| f.partial);
+    if let Some(boot) = working {
+        let previous = show(out, "Working", boot)?;
+        missing |= previous.as_ref().is_none_or(|f| f.partial);
+        if let (Some(current), Some(working)) = (&failures, &previous) {
+            let (units, before) = (&current.units, &working.units);
+            for unit in units.difference(before) {
+                writeln!(
+                    out,
+                    "Failure seen only in the affected excerpt: {}",
+                    text(unit)
+                )?;
+            }
+            for unit in units.intersection(before) {
+                writeln!(out, "Failure seen in both excerpts: {}", text(unit))?;
+            }
+            for unit in before.difference(units) {
+                writeln!(
+                    out,
+                    "Failure seen only in the working excerpt: {}",
+                    text(unit)
+                )?;
+            }
+        }
+    }
+    writeln!(
+        out,
+        "Earlier records may be missing. Timing alone cannot prove a cause."
+    )?;
+    if missing {
+        writeln!(
+            out,
+            "Incomplete journal coverage. Next: Run aileron-assist check services for live failures."
+        )?;
+    }
+    Ok(if failures.is_some_and(|f| !f.units.is_empty()) {
+        ExitCode::FAILURE
+    } else if missing {
+        ExitCode::from(3)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+struct Excerpt {
+    units: BTreeSet<String>,
+    partial: bool,
+}
+
+fn show(out: &mut impl Write, role: &str, boot: &Boot) -> io::Result<Option<Excerpt>> {
+    writeln!(out, "{role} journal: {}", boot.label())?;
+    let entries = match boot.failures() {
+        Ok(entries) => entries,
+        Err(reason) => {
+            writeln!(out, "Journal unavailable: {}", text(&reason))?;
+            return Ok(None);
+        }
+    };
+    let mut units = BTreeSet::new();
+    let partial = entries.len() == 20;
+    if partial {
+        writeln!(
+            out,
+            "Reached the 20-entry limit. This excerpt may be partial."
+        )?;
+    }
+    for entry in entries {
+        if let Some(unit) = entry.failed_unit {
+            let label = if units.is_empty() {
+                "Earliest observed unit failure"
+            } else {
+                "Unit failure"
+            };
+            writeln!(out, "{label}: {}", text(&unit))?;
+            units.insert(unit);
+        }
+        writeln!(out, "  | {} {}", entry.time, text(&entry.message))?;
+    }
+    if units.is_empty() {
+        writeln!(out, "No systemd unit failures identified in this excerpt.")?;
+    }
+    Ok(Some(Excerpt { units, partial }))
+}

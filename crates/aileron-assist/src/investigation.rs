@@ -190,6 +190,7 @@ pub fn run(
         }
     }
     writeln!(out, "Symptoms: b. Black screen   s. Startup stalled")?;
+    writeln!(out, "Type boot to compare two boots.")?;
     writeln!(
         out,
         "Type log to review the suggested journal check before allowing it."
@@ -211,6 +212,10 @@ pub fn run(
             "save" => {
                 let snapshot = Snapshot::capture(assessment, report, category, &investigation);
                 history::save(&mut input, out, earlier, snapshot)?;
+                continue;
+            }
+            "boot" => {
+                let _ = crate::boot::compare(None, &mut input, out)?;
                 continue;
             }
             "log" => {

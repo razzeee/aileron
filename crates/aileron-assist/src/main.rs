@@ -1,5 +1,6 @@
 mod analyze;
 mod baseline;
+mod boot;
 mod command;
 mod export;
 mod history;
@@ -63,6 +64,18 @@ struct Options {
     no_ai: bool,
 }
 
+impl Options {
+    fn ai(&self) -> &'static str {
+        if self.no_ai {
+            "disabled"
+        } else if self.json {
+            ai_availability()
+        } else {
+            "unknown"
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["history"] || args == ["resume"] {
@@ -103,6 +116,7 @@ fn main() -> ExitCode {
     match command.as_slice() {
         [] => assess(options, "default", None, &[]),
         ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None, &[]),
+        ["check", "boot", rest @ ..] => boot::run(rest, options),
         _ => return report::usage(),
     }
     .unwrap_or_else(report::write_error)
@@ -131,13 +145,7 @@ fn assess(
     if name != "services" {
         checks.push(storage::check(&result));
     }
-    let ai = if options.no_ai {
-        "disabled"
-    } else if options.json {
-        ai_availability()
-    } else {
-        "unknown"
-    };
+    let ai = options.ai();
     let mut out = io::stdout().lock();
     let assessment = report::write(&mut out, checks, options.json, ai)?;
     if (name == "default" || question.is_some()) && !options.json {

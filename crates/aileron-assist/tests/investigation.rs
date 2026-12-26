@@ -88,6 +88,10 @@ fn export_writes_only_the_confirmed_preview() {
 }
 
 fn conversation(args: &[&str], replies: &str) -> String {
+    session(args, replies, "desktop", i32::from(args != ["export"]))
+}
+
+fn session(args: &[&str], replies: &str, fixture: &str, status: i32) -> String {
     let result = Command::new("python3")
         .arg("-c")
         .arg(
@@ -96,11 +100,11 @@ import os, subprocess, sys, tempfile
 master, slave = os.openpty()
 with tempfile.TemporaryDirectory() as directory:
     reads = directory + '/reads'
-    env = dict(PATH=sys.argv[1], FIXTURE='desktop', READS=reads)
-    with subprocess.Popen(sys.argv[3:], stdin=slave, stdout=slave, env=env) as child:
+    env = dict(PATH=sys.argv[1], FIXTURE=sys.argv[3], READS=reads)
+    with subprocess.Popen(sys.argv[5:], stdin=slave, stdout=slave, env=env) as child:
         os.write(master, sys.argv[2].encode())
         try:
-            assert child.wait(timeout=5) == (0 if sys.argv[4:] == ['export'] else 1)
+            assert child.wait(timeout=5) == int(sys.argv[4])
         finally:
             child.kill()
     os.close(slave)
@@ -118,6 +122,8 @@ with tempfile.TemporaryDirectory() as directory:
         )
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin"))
         .arg(replies)
+        .arg(fixture)
+        .arg(status.to_string())
         .arg(env!("CARGO_BIN_EXE_aileron-assist"))
         .args(args)
         .output()
@@ -131,6 +137,96 @@ fn json_never_starts_a_conversation_on_a_terminal() {
     let output = conversation(&["--json", "--full"], "");
     let report: serde_json::Value = serde_json::from_str(&output).unwrap();
     assert_eq!(report["checks"][0]["outcome"], "failure");
+}
+
+#[test]
+fn json_skips_historical_journal_without_claiming_the_live_boot() {
+    let output = assist()
+        .args(["check", "boot", "--previous", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["boot_id"].is_null());
+    assert_eq!(report["checks"][0]["outcome"], "skipped");
+}
+
+#[test]
+fn boot_history_requires_approval() {
+    let output = session(&["check", "boot"], "n\n", "healthy", 3);
+    assert!(output.contains("Declined"));
+    assert!(!output.contains("READ "));
+    assert!(output.contains("check services"));
+    let result = assist()
+        .args(["check", "boot", "--previous"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("[y/N]"));
+}
+
+#[test]
+fn select_dates_before_allowing_entries() {
+    let output = session(
+        &[
+            "check",
+            "boot",
+            "--boot",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ],
+        "y\n-3\nn\n",
+        "healthy",
+        3,
+    );
+    assert!(output.find("2026-12-02").unwrap() < output.find("worked").unwrap());
+    assert!(output.contains("Affected: -2 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert!(output.contains("Working: -3 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert_eq!(output.matches("READ ").count(), 1);
+    assert!(output.contains("Declined"));
+}
+
+#[test]
+fn compare_previous_failure_with_the_working_boot_despite_healthy_live_services() {
+    let output = session(&["check", "boot", "--previous"], "y\n-3\ny\n", "healthy", 1);
+    let reads: Vec<_> = output.lines().filter(|l| l.starts_with("READ ")).collect();
+    assert_eq!(reads.len(), 3);
+    assert!(reads[1].contains("--boot=cccccccccccccccccccccccccccccccc"));
+    assert!(reads[2].contains("--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    assert!(reads.iter().all(|l| l.contains("--lines=20")));
+    assert!(output.contains("driver error"));
+    assert!(output.contains("unrelated error"));
+    assert!(output.contains("Failure seen only in the affected excerpt: gdm.service"));
+    assert!(output.contains("cause"));
+}
+
+#[test]
+fn incomplete_history_does_not_hide_failures_or_imply_success() {
+    let output = session(&["check", "boot"], "y\n-2\ny\n", "healthy", 3);
+    assert!(output.contains("firmware error"));
+    assert!(output.contains("Permission denied"));
+    assert!(output.contains("check services"));
+    let output = session(&["check", "boot", "--previous"], "y\n-2\ny\n", "healthy", 1);
+    assert!(output.contains("gdm.service"));
+    assert!(output.contains("Permission denied"));
+    assert!(!output.contains("only in the affected"));
+    let missing = session(&["check", "boot", "--previous"], "y\n", "volatile", 3);
+    assert!(missing.contains("persistent"));
+    assert_eq!(missing.matches("READ ").count(), 1);
+}
+
+#[test]
+fn capped_journal_warns_about_missing_earlier_failures() {
+    let output = session(&["check", "boot"], "y\n\ny\n", "partial", 3);
+    assert!(output.contains("20-entry limit"));
+    assert!(output.contains("check services"));
+}
+
+#[test]
+fn guided_comparison_can_skip_consecutive_failed_boots() {
+    let output = conversation(&["black screen"], "boot\ny\n-2\n-3\ny\nq\n");
+    assert!(output.contains("Failed again"), "{output}");
+    assert!(output.contains("unrelated error"));
+    assert!(!output.contains("--boot=cccccccccccccccccccccccccccccccc"));
 }
 
 #[test]

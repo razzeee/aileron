@@ -8,7 +8,7 @@ use std::{
 
 pub fn usage() -> ExitCode {
     eprintln!(
-        "Usage: aileron-assist [check services|storage|all] [--full] [--json] [--no-ai]\n       aileron-assist analyze [--preview] [--exclude LINE] [QUESTION]\n       aileron-assist baseline save|compare|remove\n       aileron-assist history|resume|export\n       aileron-assist [--] QUESTION"
+        "Usage: aileron-assist [check services|storage|all] [--full] [--json] [--no-ai]\n       aileron-assist check boot [--previous | --boot ID|OFFSET] [--json] [--no-ai]\n       aileron-assist analyze [--preview] [--exclude LINE] [QUESTION]\n       aileron-assist baseline save|compare|remove\n       aileron-assist history|resume|export\n       aileron-assist [--] QUESTION"
     );
     ExitCode::from(2)
 }
@@ -192,11 +192,25 @@ pub fn write(
     json: bool,
     ai_availability: &'static str,
 ) -> io::Result<Assessment> {
+    write_for_boot(out, checks, json, ai_availability, current_boot())
+}
+
+pub fn current_boot() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|id| id.trim().to_owned())
+}
+
+pub fn write_for_boot(
+    out: impl Write,
+    checks: Vec<Check>,
+    json: bool,
+    ai_availability: &'static str,
+    boot_id: Option<String>,
+) -> io::Result<Assessment> {
     let assessment = Assessment {
         target: "local system",
-        boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
-            .ok()
-            .map(|id| id.trim().to_owned()),
+        boot_id,
         ai_availability,
         checks,
     };
