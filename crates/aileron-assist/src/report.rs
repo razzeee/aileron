@@ -8,7 +8,7 @@ use std::{
 
 pub fn usage() -> ExitCode {
     eprintln!(
-        "Usage: aileron-assist [check services|storage|graphics|all] [--full] [--json] [--no-ai]\n       aileron-assist check boot [--previous | --boot ID|OFFSET] [--json] [--no-ai]\n       aileron-assist analyze [--preview] [--exclude LINE] [QUESTION]\n       aileron-assist baseline save|compare|remove\n       aileron-assist history|resume|export\n       aileron-assist [--full-screen] [[--] QUESTION]"
+        "Usage: aileron-assist [check services|storage|graphics|all] [--full] [--json] [--no-ai]\n       aileron-assist check boot [--previous | --boot ID|OFFSET] [--full] [--json] [--no-ai]\n       aileron-assist analyze [--preview] [--exclude LINE] [QUESTION]\n       aileron-assist baseline save|compare|remove\n       aileron-assist history|resume|export\n       aileron-assist [--full-screen] [[--] QUESTION]"
     );
     ExitCode::from(2)
 }

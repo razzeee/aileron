@@ -6,6 +6,7 @@ mod export;
 mod graphics;
 mod history;
 mod investigation;
+mod packages;
 mod portal;
 mod report;
 mod services;

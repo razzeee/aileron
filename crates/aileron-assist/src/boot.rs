@@ -193,7 +193,7 @@ pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
         _ => None,
     };
     let Some(selector) = selector else {
-        eprintln!("Usage: aileron-assist check boot [--previous | --boot ID|OFFSET]");
+        eprintln!("Usage: aileron-assist check boot [--previous | --boot ID|OFFSET] [--full]");
         return Ok(ExitCode::from(2));
     };
     let mut out = Console::plain();
@@ -203,22 +203,30 @@ pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
             id if valid_id(id) => Some(id.to_owned()),
             _ => None,
         };
-        return report::write_for_boot(
-            &mut out,
-            vec![report::Check::skipped(
-                "boot",
-                "Journal access requires interactive approval. Run aileron-assist check services for live failures.",
-            )],
-            options.json,
-            options.ai(),
-            id,
-        ).map(|assessment| assessment.status());
+        let mut checks = vec![report::Check::skipped(
+            "boot",
+            "Journal access requires interactive approval. Run aileron-assist check services for live failures.",
+        )];
+        if options.full {
+            checks.push(report::Check::skipped(
+                "packages",
+                "Local DNF5 history requires interactive approval.",
+            ));
+        }
+        return report::write_for_boot(&mut out, checks, options.json, options.ai(), id)
+            .map(|assessment| assessment.status());
     }
-    compare(Some(selector), &mut io::stdin().lock(), &mut out)
+    compare(
+        Some(selector),
+        options.full,
+        &mut io::stdin().lock(),
+        &mut out,
+    )
 }
 
 pub fn compare(
     selector: Option<&str>,
+    full: bool,
     input: &mut impl BufRead,
     out: &mut Console,
 ) -> io::Result<ExitCode> {
@@ -227,16 +235,16 @@ pub fn compare(
         input,
         out,
         "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private.",
-        compare_failures,
+        |input, out, affected, working| compare_failures(input, out, affected, working, full),
     )
 }
 
-pub fn with_boots(
+pub fn with_boots<R: BufRead>(
     selector: Option<&str>,
-    input: &mut impl BufRead,
+    input: &mut R,
     out: &mut Console,
     scope: &str,
-    check: impl FnOnce(&mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
+    check: impl FnOnce(&mut R, &mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
 ) -> io::Result<ExitCode> {
     writeln!(
         out,
@@ -283,13 +291,15 @@ pub fn with_boots(
     if !approve(input, out)? {
         return incomplete(out, "Declined. No journal entries read.");
     }
-    check(out, affected, working)
+    check(input, out, affected, working)
 }
 
 fn compare_failures(
+    input: &mut impl BufRead,
     out: &mut Console,
     affected: &Boot,
     working: Option<&Boot>,
+    full: bool,
 ) -> io::Result<ExitCode> {
     let failures = show(out, "Affected", affected)?;
     if out.stopped() {
@@ -333,6 +343,16 @@ fn compare_failures(
             "Incomplete journal coverage. Next: Run aileron-assist check services for live failures."
         )?;
     }
+    if full && let Some(excerpt) = &failures {
+        missing |= !crate::packages::compare(
+            input,
+            out,
+            working,
+            affected,
+            excerpt.event,
+            &excerpt.units,
+        )?;
+    }
     Ok(if failures.is_some_and(|f| !f.units.is_empty()) {
         ExitCode::FAILURE
     } else if missing {
@@ -343,6 +363,7 @@ fn compare_failures(
 }
 
 struct Excerpt {
+    event: DateTime<chrono::Utc>,
     units: BTreeSet<String>,
     partial: bool,
 }
@@ -365,6 +386,11 @@ fn show(out: &mut Console, role: &str, boot: &Boot) -> io::Result<Option<Excerpt
             "Reached the 20-entry limit. This excerpt may be partial."
         )?;
     }
+    let event = entries
+        .iter()
+        .find(|e| e.failed_unit.is_some())
+        .unwrap_or(&entries[0])
+        .time;
     for entry in entries {
         if let Some(unit) = entry.failed_unit {
             let label = if units.is_empty() {
@@ -380,5 +406,9 @@ fn show(out: &mut Console, role: &str, boot: &Boot) -> io::Result<Option<Excerpt
     if units.is_empty() {
         writeln!(out, "No systemd unit failures identified in this excerpt.")?;
     }
-    Ok(Some(Excerpt { units, partial }))
+    Ok(Some(Excerpt {
+        units,
+        partial,
+        event,
+    }))
 }
