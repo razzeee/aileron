@@ -1,3 +1,4 @@
+mod baseline;
 mod command;
 mod services;
 
@@ -21,8 +22,14 @@ fn text(value: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action] = args.as_slice()
+        && command == "baseline"
+        && let Some(action @ ("save" | "compare" | "remove")) = action.to_str()
+    {
+        return baseline::run(action);
+    }
     if !args.is_empty() && args != ["check", "services"] {
-        eprintln!("Usage: aileron-assist [check services]");
+        eprintln!("Usage: aileron-assist [check services | baseline save|compare|remove]");
         return ExitCode::from(2);
     }
 
