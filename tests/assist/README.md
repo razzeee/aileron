@@ -5,6 +5,36 @@ prevents GDM from starting. Keep the hypervisor console open. Do not mount host
 directories or use a personal login. Discard each clone after collecting the
 results. Never run Assist as root.
 
+## Run a disposable guest with QEMU
+
+On a Linux host with KVM, QEMU, `qemu-img` and `flock`, set `ASSIST_VM_DIR`
+to a private directory outside the checkout. Allow space for a 100 GiB disk
+per variant plus writes to the snapshots. Run one guest at a time. Use a
+verified Fedora release ISO. The launcher checks KVM and available memory
+before boot. It uses standard VGA and never shares host directories.
+
+```bash
+export ASSIST_VM_DIR="$HOME/assist-guests"
+vm() { bash tests/assist/vm.sh workstation "$@"; }
+vm install /path/to/verified-workstation.iso
+```
+
+Repeat with `silverblue` and its ISO. If using SSH, supply an existing TAP
+interface on the isolated test switch through `ASSIST_TAP` during setup
+and SSH runs. The launcher never configures the host network. Omit this
+variable for console runs. The setup and first-use boots have internet
+access for installation. The ready boots have no internet adapter.
+
+1. Follow the guest setup below. After poweroff, run `vm snapshot first-use`.
+2. Use `vm run first-use` for disposable authorization tests. Use `vm setup`
+   to boot the persistent working copy and prepare the failure. Run it again
+   after a poweroff if setup is incomplete.
+3. After injecting the failure and powering off, run `vm snapshot ready`.
+4. Run `vm run ready` once per recovery scenario. Reboot inside the guest
+   to keep the investigation across boots. Copy evidence out before shutdown.
+   The launcher discards the run's overlay when QEMU exits. It refuses to
+   replace snapshots. Keep the entire disk chain together.
+
 ## Prepare two guests
 
 Use the Fedora 44 x86_64 Workstation and Silverblue release ISOs with newer
@@ -168,14 +198,20 @@ Check that `tester` sees system journal records with
 success and exit 0.
 
 **Workstation.** Install a newer kernel. Verify two distinct releases and
-matching GRUB entries. This drop-in allows only the running release to start
-GDM. Keep it in place through verification.
+matching GRUB entries.
 
 ```bash
 sudo dnf5 upgrade kernel kernel-core kernel-modules
 rpm -q kernel-core
 sudo grubby --info=ALL
 dnf5 history info last
+```
+
+The drop-in allows only the running release to start GDM. Keep it in place
+through verification. In a `vm.sh` guest run `bash tests/assist/inject-failure.sh`.
+For a manually provisioned disposable guest use the following drop-in instead.
+
+```bash
 sudo mkdir -p /etc/systemd/system/gdm.service.d
 printf '[Service]\nRestart=no\nExecStartPre=/usr/bin/grep -Fxq %s /proc/sys/kernel/osrelease\n' \
     "$(uname -r)" | sudo tee /etc/systemd/system/gdm.service.d/recovery.conf
@@ -184,8 +220,9 @@ printf '[Service]\nRestart=no\nExecStartPre=/usr/bin/grep -Fxq %s /proc/sys/kern
 **Silverblue.** Run `sudo rpm-ostree upgrade` and `rpm-ostree status -v`.
 Require a distinct pending checksum and the working deployment. Boot the new
 entry once with `systemd.unit=multi-user.target` as above. Verify its booted
-checksum and the previous entry against W. Only in this new deployment's
-`/etc`, run:
+checksum and the previous entry against W. In a `vm.sh` guest run
+`bash ~/aileron/tests/assist/inject-failure.sh`. For a manually provisioned
+disposable guest use this equivalent drop-in only in the new deployment:
 
 ```bash
 sudo mkdir -p /etc/systemd/system/gdm.service.d
