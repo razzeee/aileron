@@ -1,3 +1,4 @@
+mod baseline;
 mod command;
 mod investigation;
 mod report;
@@ -45,6 +46,12 @@ struct Options {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [command, action] = args.as_slice()
+        && command == "baseline"
+        && let Some(action @ ("save" | "compare" | "remove")) = action.to_str()
+    {
+        return baseline::run(action);
+    }
     let mut options = Options::default();
     if let Some(question) = investigation::question(&args) {
         return assess(options, true, Some(question)).unwrap_or_else(report::write_error);
