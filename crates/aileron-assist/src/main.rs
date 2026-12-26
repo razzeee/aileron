@@ -1,4 +1,5 @@
 mod command;
+mod investigation;
 mod services;
 
 use std::{
@@ -21,12 +22,13 @@ fn text(value: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if !args.is_empty() && args != ["check", "services"] {
-        eprintln!("Usage: aileron-assist [check services]");
+    let question = investigation::question(&args);
+    if !args.is_empty() && args != ["check", "services"] && question.is_none() {
+        eprintln!("Usage: aileron-assist [check services | [--] QUESTION]");
         return ExitCode::from(2);
     }
 
-    assess(io::stdout().lock()).unwrap_or_else(|error| {
+    assess(io::stdout().lock(), question, args.is_empty()).unwrap_or_else(|error| {
         if error.kind() != io::ErrorKind::BrokenPipe {
             eprintln!("Cannot write assessment: {error}");
         }
@@ -34,11 +36,12 @@ fn main() -> ExitCode {
     })
 }
 
-fn assess(mut out: impl Write) -> io::Result<ExitCode> {
+fn assess(mut out: impl Write, question: Option<&str>, default: bool) -> io::Result<ExitCode> {
     let boot =
         fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_else(|_| "unknown".into());
     writeln!(out, "Target: local system\nBoot: {}", text(boot.trim()))?;
-    Ok(match services::check() {
+    let result = services::check();
+    let status = match &result {
         Ok(report) if report.failed.is_empty() && report.gaps.is_empty() => {
             writeln!(out, "No failed system units.")?;
             ExitCode::SUCCESS
@@ -62,8 +65,8 @@ fn assess(mut out: impl Write) -> io::Result<ExitCode> {
                     }
                 }
             }
-            for reason in report.gaps {
-                writeln!(out, "Incomplete: {}", text(&reason))?;
+            for reason in &report.gaps {
+                writeln!(out, "Incomplete: {}", text(reason))?;
             }
             if report.failed.is_empty() {
                 ExitCode::from(3)
@@ -72,8 +75,12 @@ fn assess(mut out: impl Write) -> io::Result<ExitCode> {
             }
         }
         Err(reason) => {
-            writeln!(out, "System services unavailable: {}", text(&reason))?;
+            writeln!(out, "System services unavailable: {}", text(reason))?;
             ExitCode::from(3)
         }
-    })
+    };
+    if default || question.is_some() {
+        investigation::run(&mut out, question, result.as_ref().ok())?;
+    }
+    Ok(status)
 }
