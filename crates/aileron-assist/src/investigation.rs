@@ -124,13 +124,20 @@ pub struct Investigation<'a> {
     pub evidence: Vec<(Category<'a>, Result<String, String>)>,
 }
 
+pub enum Inspection {
+    Declined,
+    Stopped,
+    Unavailable,
+    Entries(String),
+}
+
 impl<'a> Investigation<'a> {
     pub fn inspect(
         &mut self,
         category: Category<'a>,
         input: &mut impl BufRead,
         out: &mut Console,
-    ) -> io::Result<()> {
+    ) -> io::Result<Inspection> {
         writeln!(
             out,
             "Journal: local system, current boot.\nLast 20 visible {}.",
@@ -143,13 +150,15 @@ impl<'a> Investigation<'a> {
             )?;
             let reply = out.ask(input, "Allow this read for this investigation? [y/N]")?;
             if !matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")) {
-                return writeln!(out, "Declined. No journal read.");
+                writeln!(out, "Declined. No journal read.")?;
+                return Ok(Inspection::Declined);
             }
             self.approvals.push(category);
         }
         let entries = category.read(out);
         if out.stopped() {
-            return writeln!(out, "Check stopped.");
+            writeln!(out, "Check stopped.")?;
+            return Ok(Inspection::Stopped);
         }
         let entries = match entries {
             Ok(entries) => entries,
@@ -166,7 +175,7 @@ impl<'a> Investigation<'a> {
                     if !self.evidence.iter().any(|(scope, _)| *scope == category) {
                         self.evidence.push((category, Err(reason)));
                     }
-                    return Ok(());
+                    return Ok(Inspection::Unavailable);
                 };
                 entries
                     .into_iter()
@@ -193,8 +202,8 @@ impl<'a> Investigation<'a> {
             "Earlier entries may be missing. Timing alone cannot prove a cause."
         )?;
         self.evidence.retain(|(scope, _)| *scope != category);
-        self.evidence.push((category, Ok(entries)));
-        Ok(())
+        self.evidence.push((category, Ok(entries.clone())));
+        Ok(Inspection::Entries(entries))
     }
 }
 
@@ -245,6 +254,10 @@ pub fn run(
         )?;
         writeln!(
             out,
+            "Type guide QUESTION to let the model suggest the current journal check."
+        )?;
+        writeln!(
+            out,
             "Review what the local model will receive before each answer."
         )?;
     }
@@ -259,12 +272,23 @@ pub fn run(
         let question = match answer.as_str() {
             "q" | "quit" => break,
             "" => continue,
-            value if value.starts_with("ask ") || value.starts_with("detail ") => {
+            value
+                if value.starts_with("ask ")
+                    || value.starts_with("detail ")
+                    || value.starts_with("guide ") =>
+            {
                 if no_ai {
                     writeln!(out, "AI disabled. Type a question for the local guide.")?;
                     continue;
                 }
-                chat.ask(&mut input, out, value, &assessment.checks, &investigation)?;
+                chat.ask(
+                    &mut input,
+                    out,
+                    value,
+                    &assessment.checks,
+                    &mut investigation,
+                    category,
+                )?;
                 continue;
             }
             "export" => {

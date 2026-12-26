@@ -78,12 +78,26 @@ pub fn analyze(prompt: &str) -> Result<()> {
     )
 }
 
-#[tokio::main(flavor = "current_thread")]
-pub async fn request(
+pub fn request(
     instructions: &str,
     prompt: &str,
     out: &mut crate::terminal::Console,
     history: Option<&mut String>,
+) -> Result<()> {
+    with_session(
+        instructions,
+        out,
+        history.is_some(),
+        async |session, out| answer(session, prompt, out, history).await,
+    )
+}
+
+#[tokio::main(flavor = "current_thread")]
+pub async fn with_session(
+    instructions: &str,
+    out: &mut crate::terminal::Console,
+    interactive: bool,
+    run: impl AsyncFnOnce(&Session, &mut crate::terminal::Console) -> Result<()>,
 ) -> Result<()> {
     let interrupt = out.interrupt();
     tokio::pin!(interrupt);
@@ -92,11 +106,10 @@ pub async fn request(
         result = timeout(Duration::from_secs(15), open(instructions)) =>
             result.with_context(|| format!("Portal timed out. Check access with: aileronctl permissions show {APP_ID} language.generate"))??,
     };
-    let interactive = history.is_some();
     let result = tokio::select! {
         _ = interrupt => Err(anyhow::anyhow!("Cancelled")),
         _ = tokio::time::sleep(Duration::from_secs(120)), if interactive => Err(anyhow::anyhow!("Answer timed out")),
-        result = answer(&session, prompt, out, history) => result,
+        result = run(&session, out) => result,
     };
     let _ = timeout(Duration::from_secs(2), session.close()).await;
     result

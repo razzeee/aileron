@@ -6,9 +6,9 @@ import termios
 from pathlib import Path
 
 
-def investigate(binaries, env, replies, *args, on_partial=None):
+def investigate(binaries, env, replies, *args, on_partial=None, fixture="desktop"):
     fixtures = Path(__file__).resolve().parents[2] / "crates/aileron-assist/tests/bin"
-    env = dict(env, PATH=str(fixtures), FIXTURE="desktop", READS=os.devnull)
+    env = dict(env, PATH=str(fixtures), FIXTURE=fixture, READS=os.devnull)
     master, slave = os.openpty()
     termios.tcsetwinsize(slave, (24, 80))
     with os.fdopen(master, "rb", buffering=0) as terminal, os.fdopen(slave, "wb") as console:
@@ -32,7 +32,7 @@ def investigate(binaries, env, replies, *args, on_partial=None):
                     expect(b"Answer incomplete: Cancelled")
                     os.write(master, b"s\rq\r")
                 expect(b"Local guide v1: Startup stalled")
-                assert child.wait(timeout=5) == 1, output
+                assert child.wait(timeout=5) == (3 if fixture == "denied" else 1), output
                 return output.decode()
             finally:
                 child.kill()
@@ -63,6 +63,8 @@ def check(binaries, env, management, wait_for):
     permission(False)
     denied_chat = investigate(binaries, env, "ask Why?\ny\ns\nq\n")
     assert "Answer incomplete" in denied_chat and "permissions grant" in denied_chat, denied_chat
+    denied_guide = investigate(binaries, env, "guide Why?\ny\ns\nq\n")
+    assert denied_guide.count("permissions grant") == 1 and "Allow this read" not in denied_guide, denied_guide
     readiness = prepare("--test-cpu", expected=3)
     assert "Assist permission denied" in readiness and "CPU inference not tested" in readiness, readiness
     denied = run()
@@ -72,6 +74,30 @@ def check(binaries, env, management, wait_for):
     missing = run()
     assert missing.returncode == 3 and "no profile" in missing.stderr.lower(), missing
     management("aileron.Models.AssignUseCase", profile_id="ci-partial", use_case="language.analyze")
+    direct = investigate(binaries, env, "guide Answer directly\ny\ns\nq\n")
+    assert "No check needed." in direct and "Allow this read" not in direct, direct
+    approved = investigate(binaries, env, "log\ny\nguide Why?\n4\ny\ny\ns\nq\n", "black screen")
+    assert approved.count("Allow this read") == 1, approved
+    received = approved.split("Received ")[-1]
+    assert '"id":"first"' in received and "Startup failed" in received and "Permission denied" not in received, approved
+    withheld = investigate(binaries, env, "guide Why?\ny\ny\nn\ns\nq\n")
+    assert '"content":"Sharing declined."' in withheld, withheld
+    for question in ("Unknown", "Expand"):
+        invalid = investigate(binaries, env, f"guide {question}\ny\ns\nq\n")
+        assert "Allow this read" not in invalid and "Invalid check refused." in invalid, invalid
+    batch = investigate(binaries, env, "guide Batch\ny\ns\nq\n")
+    assert "Allow this read" not in batch and batch.count("Invalid check refused.") == 2, batch
+    refused = investigate(binaries, env, "guide Why?\ny\nn\ns\nq\n")
+    assert "Received" in refused and "Read declined." in refused and "Startup failed" not in refused, refused
+    guarded = investigate(binaries, env, "guide Why?\ny\ny\nn\ns\nq\n", fixture="denied")
+    assert "Request system authorization" in guarded and "Declined. No protected read." in guarded, guarded
+    assert '"content":"Journal unavailable."' in guarded and '"id":"first"' in guarded, guarded
+    repeated = investigate(binaries, env, "guide Repeat\ny\nn\ns\nq\n")
+    assert repeated.count("Allow this read") == 1 and "Only one check" in repeated, repeated
+    stopped = investigate(binaries, env, "guide Stop\ny\nn\ns\nq\n",
+                          on_partial=lambda child, master: child.send_signal(signal.SIGINT))
+    assert "Answer incomplete: Cancelled" in stopped, stopped
+    wait_for(lambda: not management("aileron.Sessions.ListActive")["sessions"])
     with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as child:
         try:
@@ -122,6 +148,11 @@ def check(binaries, env, management, wait_for):
     offline = investigate(binaries, env, "ask Why?\ny\ns\nq\n", "--no-ai")
     assert "AI disabled" in offline and "Ctrl+C cancels." not in offline, offline
     print("PASS: Assist reviews evidence and continues after denial and text-only answers")
+    guided = investigate(binaries, env, "guide Why?\ny\ny\ny\ns\nq\n", "black screen")
+    assert "Last 20 visible journal entries for gdm.service" in guided, guided
+    preview = guided.split("Model check result:")[-1]
+    assert "Startup failed" in preview and "secret123" not in preview, guided
+    assert "Only the last exchange" in preview, guided
     readiness = prepare()
     assert "ci-stub (user)" in readiness and "CPU inference not tested" in readiness, readiness
     missing = prepare("--test-cpu", expected=3, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
