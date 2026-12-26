@@ -9,6 +9,7 @@ mod history;
 mod investigation;
 mod packages;
 mod portal;
+mod prepare;
 mod report;
 mod services;
 mod storage;
@@ -133,6 +134,8 @@ fn main() -> ExitCode {
         ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None, &[]),
         ["check", "boot", rest @ ..] => boot::run(rest, options),
         ["check", "graphics"] => graphics::run(options),
+        ["prepare"] => prepare::run(options, false),
+        ["prepare", "--test-cpu"] if !options.no_ai => prepare::run(options, true),
         _ => return report::usage(),
     }
     .unwrap_or_else(report::write_error)
