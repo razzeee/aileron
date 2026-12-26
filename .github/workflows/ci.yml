@@ -200,7 +200,9 @@ jobs:
 
       - &portal-binaries
         name: Build real stack binaries
-        run: cargo build --locked -p aileron-daemon -p aileron-runtime
+        run: |
+          cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl
+          cargo build --locked -p aileron-portal-client --example terminal_consent
 
       - name: Real portal, daemon and stub lifecycle
         run: >

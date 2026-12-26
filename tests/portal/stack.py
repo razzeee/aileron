@@ -297,6 +297,30 @@ def main():
                 }
             )
         )
+        terminal_id = "org.aileron.TerminalTest"
+        probe = binaries / "examples/terminal_consent"
+        applications = Path(env["XDG_DATA_HOME"]) / "applications"
+        applications.mkdir(exist_ok=True)
+        (applications / f"{terminal_id}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Stack Test\nExec={probe}\n"
+        )
+
+        def permission(action, expected, target=app_id):
+            result = subprocess.run(
+                [binaries / "aileronctl", "permissions", action, target, "language.generate"],
+                env=env, timeout=10, text=True, stdout=subprocess.PIPE, check=True,
+            )
+            assert result.stdout.splitlines()[0] == f"{target} language.generate {expected}", result
+
+        def check_consent(allowed):
+            result = subprocess.run([probe], env=env, timeout=15, text=True, capture_output=True)
+            if allowed:
+                assert result.returncode == 0, result
+            else:
+                assert result.returncode == 1, result
+                assert f"aileronctl permissions show {terminal_id} language.generate" in result.stderr, result
+            wait_for(lambda: management("aileron.Sessions.ListActive")["sessions"] == [])
+
         # No <standard_session_servicedirs/>: even accidental activation stays isolated.
         bus_path = root / "bus"
         config = root / "bus.conf"
@@ -359,6 +383,17 @@ def main():
                 session.session_interface.Close(timeout=5)
                 args.latency_json.write_text(json.dumps(samples) + "\n")
                 return
+            permission("show", "unset", terminal_id)
+            check_consent(False)
+            permission("show", "unset", terminal_id)
+            permission("revoke", "denied", terminal_id)
+            check_consent(False)
+            permission("grant", "allowed", terminal_id)
+            check_consent(True)
+            permission("show", "allowed", terminal_id)
+            check_consent(True)
+            print("PASS: terminal consent persists for the registered host app only")
+
             for task in [*generation_tasks, "language.classify"]:
                 denied = create_session(bus, task.replace(".", "_"), task=task)
                 assert denied is not None and denied.response == 2, denied
@@ -368,12 +403,8 @@ def main():
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
             )
 
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=True,
-            )
+            permission("grant", "allowed")
+
             def classify(token, questions):
                 created = create_session(bus, token, task="language.classify")
                 assert created.response == 0, created
@@ -878,12 +909,7 @@ def main():
                     xdp.wait_for(lambda: len(accepted) == len(pending) or errors)
                     assert not errors and accepted[-1] == request.handle
                 xdp.wait_for(lambda: runtime_has_input(pid))
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=False,
-            )
+            permission("revoke", "denied")
             if args.check_cancellation:
                 exited = select.poll()
                 exited.register(revoke_fd, select.POLLIN)
@@ -914,12 +940,7 @@ def main():
                 for events in [tokens, *guided_events.values()]:
                     assert not any(str(event[0]) == request.handle for event in events)
 
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=True,
-            )
+            permission("grant", "allowed")
             for revoked in revoked_sessions:
                 request = xdp.Request(bus, interface)
                 response = request.call(
