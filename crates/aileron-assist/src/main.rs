@@ -1,6 +1,7 @@
 mod baseline;
 mod command;
 mod export;
+mod history;
 mod investigation;
 mod report;
 mod services;
@@ -8,7 +9,21 @@ mod storage;
 
 use aileron_portal_client::{Client, ModelPortal};
 use report::text;
-use std::{env, io, process::ExitCode, time::Duration};
+use std::{env, io, path::PathBuf, process::ExitCode, time::Duration};
+
+fn state_directory() -> io::Result<PathBuf> {
+    env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/state"))
+        })
+        .map(|path| path.join("aileron-assist"))
+        .ok_or_else(|| io::Error::other("Set XDG_STATE_HOME or HOME to an absolute path."))
+}
 
 fn ai_availability() -> &'static str {
     if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && env::var_os("XDG_RUNTIME_DIR").is_none()
@@ -48,6 +63,12 @@ struct Options {
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["history"] || args == ["resume"] {
+        return history::run(args == ["resume"]).unwrap_or_else(|error| {
+            eprintln!("Cannot open history: {}", text(&error.to_string()));
+            ExitCode::from(3)
+        });
+    }
     if let [command, action] = args.as_slice()
         && command == "baseline"
         && let Some(action @ ("save" | "compare" | "remove")) = action.to_str()
@@ -59,7 +80,8 @@ fn main() -> ExitCode {
     }
     let mut options = Options::default();
     if let Some(question) = investigation::question(&args) {
-        return assess(options, "services", Some(question)).unwrap_or_else(report::write_error);
+        return assess(options, "services", Some(question), &[])
+            .unwrap_or_else(report::write_error);
     }
     let mut command = Vec::new();
     for arg in &args {
@@ -72,14 +94,19 @@ fn main() -> ExitCode {
         }
     }
     match command.as_slice() {
-        [] => assess(options, "default", None),
-        ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None),
+        [] => assess(options, "default", None, &[]),
+        ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None, &[]),
         _ => return report::usage(),
     }
     .unwrap_or_else(report::write_error)
 }
 
-fn assess(options: Options, name: &str, question: Option<&str>) -> io::Result<ExitCode> {
+fn assess(
+    options: Options,
+    name: &str,
+    question: Option<&str>,
+    earlier: &[history::Snapshot],
+) -> io::Result<ExitCode> {
     let result = services::check();
     let mut checks = Vec::new();
     if name != "storage" {
@@ -105,9 +132,15 @@ fn assess(options: Options, name: &str, question: Option<&str>) -> io::Result<Ex
         "unknown"
     };
     let mut out = io::stdout().lock();
-    let status = report::write(&mut out, checks, options.json, ai)?;
+    let assessment = report::write(&mut out, checks, options.json, ai)?;
     if (name == "default" || question.is_some()) && !options.json {
-        investigation::run(&mut out, question, result.as_ref().ok())?;
+        investigation::run(
+            &mut out,
+            question,
+            result.as_ref().ok(),
+            &assessment,
+            earlier,
+        )?;
     }
-    Ok(status)
+    Ok(assessment.status())
 }

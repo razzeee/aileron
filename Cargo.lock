@@ -46,6 +46,7 @@ name = "aileron-assist"
 version = "0.1.0"
 dependencies = [
  "aileron-portal-client",
+ "chrono",
  "serde",
  "serde_json",
  "tokio",

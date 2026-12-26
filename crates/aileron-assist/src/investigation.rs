@@ -1,4 +1,8 @@
-use crate::{services::Report, text};
+use crate::{
+    history::{self, Snapshot},
+    services::Report,
+    text,
+};
 use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Read, Write},
@@ -95,6 +99,23 @@ impl Category<'_> {
     }
 }
 
+pub fn journal_excerpts(entries: &str) -> impl Iterator<Item = (usize, &'static str)> + '_ {
+    entries.lines().enumerate().filter_map(|(line, entry)| {
+        [
+            "Startup failed",
+            "Permission denied",
+            "No space left on device",
+            "Connection refused",
+            "Timed out",
+            "Failed to start",
+            "Out of memory",
+        ]
+        .into_iter()
+        .find(|phrase| entry.contains(phrase))
+        .map(|phrase| (line + 1, phrase))
+    })
+}
+
 #[derive(Default)]
 pub struct Investigation<'a> {
     approvals: Vec<Category<'a>>,
@@ -147,8 +168,14 @@ impl<'a> Investigation<'a> {
     }
 }
 
-pub fn run(out: &mut impl Write, initial: Option<&str>, report: Option<&Report>) -> io::Result<()> {
-    let mut category = Category::BootErrors;
+pub fn run(
+    out: &mut impl Write,
+    initial: Option<&str>,
+    report: Option<&Report>,
+    assessment: &crate::report::Assessment,
+    earlier: &[Snapshot],
+) -> io::Result<()> {
+    let mut category = earlier.last().map_or(Category::BootErrors, Snapshot::check);
     if let Some(question) = initial {
         category = guide(out, question, report)?;
     }
@@ -170,7 +197,7 @@ pub fn run(out: &mut impl Write, initial: Option<&str>, report: Option<&Report>)
     while let Some(answer) = prompt(
         &mut input,
         out,
-        "Finding number, symptom, question, log, export or q to quit:",
+        "Finding number, symptom, question, log, save, export or q to quit:",
     )? {
         let question = match answer.as_str() {
             "q" | "quit" => break,
@@ -179,6 +206,11 @@ pub fn run(out: &mut impl Write, initial: Option<&str>, report: Option<&Report>)
                 if let Err(error) = crate::export::save(&mut input, out, report, &investigation) {
                     writeln!(out, "Cannot export report: {error}")?;
                 }
+                continue;
+            }
+            "save" => {
+                let snapshot = Snapshot::capture(assessment, report, category, &investigation);
+                history::save(&mut input, out, earlier, snapshot)?;
                 continue;
             }
             "log" => {

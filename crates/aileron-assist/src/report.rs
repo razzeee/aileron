@@ -8,7 +8,7 @@ use std::{
 
 pub fn usage() -> ExitCode {
     eprintln!(
-        "Usage: aileron-assist [check services|storage|all] [--full] [--json] [--no-ai]\n       aileron-assist baseline save|compare|remove\n       aileron-assist export\n       aileron-assist [--] QUESTION"
+        "Usage: aileron-assist [check services|storage|all] [--full] [--json] [--no-ai]\n       aileron-assist baseline save|compare|remove\n       aileron-assist history|resume|export\n       aileron-assist [--] QUESTION"
     );
     ExitCode::from(2)
 }
@@ -129,11 +129,11 @@ pub fn services(result: &Result<services::Report, String>) -> Check {
 }
 
 #[derive(Serialize)]
-struct Assessment {
-    target: &'static str,
-    boot_id: Option<String>,
+pub struct Assessment {
+    pub target: &'static str,
+    pub boot_id: Option<String>,
     ai_availability: &'static str,
-    checks: Vec<Check>,
+    pub checks: Vec<Check>,
 }
 
 impl Assessment {
@@ -171,7 +171,7 @@ impl Assessment {
         Ok(())
     }
 
-    fn status(&self) -> ExitCode {
+    pub fn status(&self) -> ExitCode {
         if self.checks.iter().any(|c| c.outcome == Outcome::Failure) {
             ExitCode::FAILURE
         } else if self
@@ -191,7 +191,7 @@ pub fn write(
     checks: Vec<Check>,
     json: bool,
     ai_availability: &'static str,
-) -> io::Result<ExitCode> {
+) -> io::Result<Assessment> {
     let assessment = Assessment {
         target: "local system",
         boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -201,7 +201,7 @@ pub fn write(
         checks,
     };
     assessment.render(out, json)?;
-    Ok(assessment.status())
+    Ok(assessment)
 }
 
 pub fn write_error(error: io::Error) -> ExitCode {

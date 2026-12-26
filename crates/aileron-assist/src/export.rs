@@ -53,25 +53,11 @@ fn excerpts(
                 .map_or_else(|| "unit journal".into(), |i| format!("[{}]", i + 1)),
         };
         let mut candidate = String::new();
-        for (line, entry) in entries.lines().enumerate() {
-            if let Some(phrase) = [
-                "Startup failed",
-                "Permission denied",
-                "No space left on device",
-                "Connection refused",
-                "Timed out",
-                "Failed to start",
-                "Out of memory",
-            ]
-            .iter()
-            .find(|phrase| entry.contains(**phrase))
-            {
-                candidate.push_str(&format!(
-                    "[J{}:{}] {source} [redacted] {phrase} [redacted]\n",
-                    index + 1,
-                    line + 1
-                ));
-            }
+        for (line, phrase) in crate::investigation::journal_excerpts(entries) {
+            candidate.push_str(&format!(
+                "[J{}:{line}] {source} [redacted] {phrase} [redacted]\n",
+                index + 1
+            ));
         }
         if candidate.is_empty() {
             writeln!(

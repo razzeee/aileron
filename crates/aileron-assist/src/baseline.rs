@@ -1,25 +1,11 @@
 use std::{
-    env, fs,
+    fs,
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::ExitCode,
     time::{SystemTime, UNIX_EPOCH},
 };
-
-fn directory() -> io::Result<PathBuf> {
-    env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|path| path.join(".local/state"))
-        })
-        .map(|path| path.join("aileron-assist"))
-        .ok_or_else(|| io::Error::other("Set XDG_STATE_HOME or HOME to an absolute path."))
-}
 
 fn read(path: impl AsRef<Path>) -> io::Result<String> {
     let mut value = String::new();
@@ -54,7 +40,7 @@ pub fn run(action: &str) -> ExitCode {
 }
 
 fn execute(action: &str, mut out: impl Write) -> io::Result<()> {
-    let dir = directory()?;
+    let dir = crate::state_directory()?;
     let file = dir.join("baseline");
     if action == "save" {
         fs::DirBuilder::new()
