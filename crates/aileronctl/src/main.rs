@@ -3,6 +3,8 @@ use std::process::ExitCode;
 use aileron_varlink::models::{ErrorKind, VarlinkClient, VarlinkClientInterface};
 use clap::{Parser, Subcommand};
 
+mod resources;
+
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -12,6 +14,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Resources(resources::Command),
     /// Check the local Aileron setup without downloading or running a model.
     Doctor,
     /// Fetch Hugging Face metadata online and print a pinned model manifest as JSON.
@@ -20,6 +24,7 @@ enum Command {
 
 fn main() -> ExitCode {
     match Cli::parse().command {
+        Command::Resources(command) => command.run(),
         Command::ExportManifest { profile_id } => {
             let conn = match aileron_ipc::client::connect() {
                 Ok(conn) => conn,

@@ -112,6 +112,15 @@ method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
 method CountInstalledRuntimeImages() -> (count: int)
 
+type LocalRuntimeImage (
+    runtime_id: string,
+    variant: string,
+    image_ref: string,
+    source: string
+)
+
+method ListLocalRuntimeImages() -> (images: []LocalRuntimeImage)
+
 method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 
 method RefreshRuntimeUpdates() -> ()
