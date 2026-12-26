@@ -2,25 +2,48 @@ mod baseline;
 mod command;
 mod export;
 mod investigation;
+mod report;
 mod services;
 mod storage;
 
-use std::{
-    env, fs,
-    io::{self, Write},
-    process::ExitCode,
-};
+use aileron_portal_client::{Client, ModelPortal};
+use report::text;
+use std::{env, io, process::ExitCode, time::Duration};
 
-fn text(value: &str) -> String {
-    let mut safe = String::new();
-    for ch in value.chars() {
-        if ch.is_control() {
-            safe.extend(ch.escape_default());
-        } else {
-            safe.push(ch);
-        }
+fn ai_availability() -> &'static str {
+    if env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() && env::var_os("XDG_RUNTIME_DIR").is_none()
+    {
+        return "unavailable";
     }
-    safe
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return "unknown";
+    };
+    runtime.block_on(async {
+        let query = async {
+            let client = Client::connect().await?;
+            client
+                .register_host_app("io.github.razzeee.aileron.Assist")
+                .await?;
+            client
+                .get_use_case_availability(ModelPortal::Language, "language.analyze")
+                .await
+        };
+        match tokio::time::timeout(Duration::from_secs(2), query).await {
+            Ok(Ok(reply)) if reply.is_available => "available",
+            Ok(Ok(_)) => "unavailable",
+            _ => "unknown",
+        }
+    })
+}
+
+#[derive(Default)]
+struct Options {
+    json: bool,
+    full: bool,
+    no_ai: bool,
 }
 
 fn main() -> ExitCode {
@@ -34,81 +57,56 @@ fn main() -> ExitCode {
     if args == ["export"] {
         return export::run();
     }
-    let question = investigation::question(&args);
-    let storage_only = args == ["check", "storage"];
-    if !args.is_empty() && args != ["check", "services"] && !storage_only && question.is_none() {
-        eprintln!(
-            "Usage: aileron-assist [check services | check storage | baseline save|compare|remove | export | [--] QUESTION]"
-        );
-        return ExitCode::from(2);
+    let mut options = Options::default();
+    if let Some(question) = investigation::question(&args) {
+        return assess(options, "services", Some(question)).unwrap_or_else(report::write_error);
     }
-
-    assess(io::stdout().lock(), question, args.is_empty(), storage_only).unwrap_or_else(|error| {
-        if error.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("Cannot write assessment: {error}");
+    let mut command = Vec::new();
+    for arg in &args {
+        match arg.to_str() {
+            Some("--json") => options.json = true,
+            Some("--full") => options.full = true,
+            Some("--no-ai") => options.no_ai = true,
+            Some(word) => command.push(word),
+            None => return report::usage(),
         }
-        ExitCode::from(3)
-    })
+    }
+    match command.as_slice() {
+        [] => assess(options, "default", None),
+        ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None),
+        _ => return report::usage(),
+    }
+    .unwrap_or_else(report::write_error)
 }
 
-fn assess(
-    mut out: impl Write,
-    question: Option<&str>,
-    default: bool,
-    storage_only: bool,
-) -> io::Result<ExitCode> {
-    let boot =
-        fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_else(|_| "unknown".into());
-    writeln!(out, "Target: local system\nBoot: {}", text(boot.trim()))?;
+fn assess(options: Options, name: &str, question: Option<&str>) -> io::Result<ExitCode> {
     let result = services::check();
-    if storage_only {
-        return storage::check(out, &result);
+    let mut checks = Vec::new();
+    if name != "storage" {
+        checks.push(report::services(&result));
     }
-    let mut status = match &result {
-        Ok(report) if report.failed.is_empty() && report.gaps.is_empty() => {
-            writeln!(out, "No failed system units.")?;
-            ExitCode::SUCCESS
+    if options.full {
+        checks.push(report::manager(services::manager_state()));
+        if name != "storage" && result.as_ref().is_ok_and(|r| !r.failed.is_empty()) {
+            checks.push(report::Check::skipped(
+                "service-journal",
+                "Reading failed units' journal entries requires authorization.",
+            ));
         }
-        Ok(report) => {
-            for unit in &report.failed {
-                writeln!(out, "Failed: {}", text(&unit.name))?;
-                if let Some(names) = &unit.requires {
-                    if names.is_empty() {
-                        writeln!(out, "  Requires: none")?;
-                        continue;
-                    }
-                    writeln!(out, "  Requires: {}", text(names))?;
-                    if let Some(name) = report.failed_requirement(names) {
-                        writeln!(
-                            out,
-                            "  Possible cause for {}: {} also failed.",
-                            text(&unit.name),
-                            text(name)
-                        )?;
-                    }
-                }
-            }
-            for reason in &report.gaps {
-                writeln!(out, "Incomplete: {}", text(reason))?;
-            }
-            if report.failed.is_empty() {
-                ExitCode::from(3)
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Err(reason) => {
-            writeln!(out, "System services unavailable: {}", text(reason))?;
-            ExitCode::from(3)
-        }
+    }
+    if name != "services" {
+        checks.push(storage::check(&result));
+    }
+    let ai = if options.no_ai {
+        "disabled"
+    } else if options.json {
+        ai_availability()
+    } else {
+        "unknown"
     };
-    if default {
-        let storage = storage::check(&mut out, &result)?;
-        if status == ExitCode::SUCCESS || storage == ExitCode::FAILURE {
-            status = storage;
-        }
-    }
-    if default || question.is_some() {
+    let mut out = io::stdout().lock();
+    let status = report::write(&mut out, checks, options.json, ai)?;
+    if (name == "default" || question.is_some()) && !options.json {
         investigation::run(&mut out, question, result.as_ref().ok())?;
     }
     Ok(status)

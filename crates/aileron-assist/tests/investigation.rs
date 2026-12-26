@@ -127,6 +127,13 @@ with tempfile.TemporaryDirectory() as directory:
 }
 
 #[test]
+fn json_never_starts_a_conversation_on_a_terminal() {
+    let output = conversation(&["--json", "--full"], "");
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["checks"][0]["outcome"], "failure");
+}
+
+#[test]
 fn journal_approval_is_limited_to_the_selected_scope_and_conversation() {
     let output = conversation(&["black screen"], "log\ny\nlog\ns\nlog\nn\n2\nlog\ny\nq\n");
     assert_eq!(output.matches("[y/N]").count(), 3, "{output}");

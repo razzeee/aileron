@@ -1,6 +1,17 @@
 #!/bin/sh
 case "$FIXTURE:$1" in
-    healthy:list-units|unreadable:list-units|malformed:list-units) exit 0 ;;
+    desktop:show)
+        if [ "$5" = "--property=SystemState" ]; then
+            printf 'degraded\n'
+            exit 0
+        fi
+        printf '%s\n' Id=gdm.service 'Requires=dbus.service sysinit.target' '' \
+                      Id=dbus.service Requires=sysinit.target ;;
+    healthy:list-units|starting:list-units) exit 0 ;;
+    starting:show)
+        [ "$*" = "show --system --no-pager --no-ask-password --property=SystemState --value" ] || exit 2
+        printf 'starting\n' ;;
+    unreadable:list-units|malformed:list-units) exit 0 ;;
     full:list-units) printf 'gdm.service loaded failed failed GNOME Display Manager\n' ;;
     full:show) printf 'Id=gdm.service\nRequires=sysinit.target\n' ;;
     mount:list-units) printf 'srv-data.mount loaded failed failed Data\n' ;;
@@ -14,8 +25,5 @@ case "$FIXTURE:$1" in
     desktop:list-units|large:list-units)
         printf '%s\n' 'gdm.service loaded failed failed GNOME Display Manager' \
                       'dbus.service loaded failed failed D-Bus System Message Bus' ;;
-    desktop:show)
-        printf '%s\n' Id=gdm.service 'Requires=dbus.service sysinit.target' '' \
-                      Id=dbus.service Requires=sysinit.target ;;
     *) exit 2 ;;
 esac
