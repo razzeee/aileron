@@ -7,7 +7,8 @@ for its runtime fixtures. The CI dependency list is in
 
 ```sh
 python3 tests/portal/build_frontend.py /tmp/aileron-test-build
-cargo build --locked -p aileron-daemon -p aileron-runtime
+cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl
+cargo build --locked -p aileron-portal-client --example terminal_consent
 python3 tests/portal/run_frontend.py /tmp/aileron-test-build/build
 python3 tests/portal/stack.py /tmp/aileron-test-build/build --check-cancellation
 ```
@@ -24,6 +25,40 @@ copy of the weights (5.3 GiB). This exercises manifest installation, automatic a
 three decision types through the public portal. The test waits up to six minutes
 for a portal response in this mode. Set `XDP_DBUS_TIMEOUT` in milliseconds to
 change the client timeout. The daemon has a separate startup limit.
+
+## Terminal consent in a disposable login
+
+Use the binaries above with the patched portal enabled, a profile assigned to
+`language.analyze` and a fresh user account. Log in on a text console with the
+manager closed. Register the example by installing its desktop entry:
+
+```sh
+mkdir -p ~/.local/share/applications
+cat > ~/.local/share/applications/org.aileron.TerminalTest.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Stack Test
+Exec=$PWD/target/debug/examples/terminal_consent
+EOF
+```
+
+Run `target/debug/examples/terminal_consent` after each step. The example
+requests a session through the public portal and closes it without sending
+input. It waits up to ten seconds for a session.
+
+1. Run `target/debug/aileronctl permissions show org.aileron.TerminalTest language.generate`.
+   Expect `unset`. Without a working prompt, the example should fail and
+   print the inspection command. Check that the decision is still unset.
+2. Replace `show` with `revoke`. Expect `denied` and an access error.
+3. Replace `show` with `grant`. Expect `allowed` and a successful session.
+   Log out, log back in and repeat the example without granting again.
+4. Open and close the manager in a graphical login. Return to the console
+   and confirm the grant still works. Revoke it and confirm denial.
+
+Record any login, registration or service failures separately. A sandbox
+without the Language1 entitlement must still fail with `NotAllowed` even
+when the user has granted model access. The frontend suite tests this check
+separately from host application consent.
 
 ## Portal latency
 

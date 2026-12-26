@@ -169,6 +169,13 @@ impl Assignments {
         })
     }
 
+    pub fn unassign(&mut self, use_case: &str) -> Result<()> {
+        PendingProfileChange::recover(&crate::profiles::data_dir())?;
+        self.update(&Self::path(), |next| {
+            next.0.remove(use_case);
+        })
+    }
+
     pub(crate) fn with_profile_change(
         &mut self,
         dir: &Path,
