@@ -45,6 +45,73 @@ def run(args, answers=None):
 }
 
 #[test]
+fn restored_desktop_records_the_workaround_and_compares_the_affected_boot() {
+    sessions(
+        r#"
+import json
+run([], '1\nsave\ny\nq\n')
+path, = home.rglob('*.json')
+record = json.loads(path.read_text())
+record['snapshots'][0]['boot'] = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+path.write_text(json.dumps(record))
+env['FIXTURE'] = 'healthy'
+output = run(['resume'], 'y\ny\nn\nsave\ny\nq\n')
+assert 'Boot changed' in output, output
+assert 'No longer listed as failed: gdm.service' in output
+assert 'does not prove the cause' in output
+assert not reads.exists()
+saved, = set(home.rglob('*.json')) - {path}
+before, after = json.loads(saved.read_text())['snapshots']
+assert before == record['snapshots'][0]
+assert 'Symptom cleared.' in after['findings']
+assert 'Using a workaround.' in after['findings']
+assert 'No longer listed as failed: gdm.service' in after['findings']
+"#,
+    );
+}
+
+#[test]
+fn persistent_symptom_checks_the_saved_boot_even_after_several_reboots() {
+    sessions(
+        r#"
+import json
+run([], '1\nsave\ny\nq\n')
+path, = home.rglob('*.json')
+record = json.loads(path.read_text())
+record['snapshots'][0]['boot'] = 'b' * 32
+path.write_text(json.dumps(record))
+output = run(['resume'], 'n\nn\ny\ny\nq\n')
+assert 'Still failed: gdm.service' in output and 'Symptom still present' in output
+assert 'Affected boot journal' in output and 'Failed again' in output, output
+current, listing, previous = reads.read_text().splitlines()
+assert '--boot=0' in current and '--unit=gdm.service' in current
+assert '--list-boots' in listing
+assert '--boot=' + 'b' * 32 in previous and '_SYSTEMD_UNIT=gdm.service' in previous
+"#,
+    );
+}
+
+#[test]
+fn missing_earlier_evidence_leaves_the_comparison_open() {
+    sessions(
+        r#"
+import json
+run([], 'save\ny\nq\n')
+path, = home.rglob('*.json')
+record = json.loads(path.read_text())
+record['snapshots'][0].update(boot='e' * 32, findings=['System services unavailable.'])
+path.write_text(json.dumps(record))
+env['FIXTURE'] = 'healthy'
+output = run(['resume'], 'unsure\nunsure\ny\ny\nq\n')
+assert 'Earlier service state unknown' in output, output
+assert 'Journal comparison incomplete' in output
+assert 'Symptom status unknown' in output
+assert len(reads.read_text().splitlines()) == 2
+"#,
+    );
+}
+
+#[test]
 fn restart_preserves_findings_and_pending_checks_but_requires_fresh_consent() {
     sessions(
         r#"
@@ -56,7 +123,8 @@ assert not any(value in record.read_text() for value in ['hunter2', 'Dec 01', 's
 assert '[J1:2]' in record.read_text() and 'Permission denied' in record.read_text()
 assert 'gdm.service' in run(['history'])
 env['FIXTURE'] = 'healthy'
-output = run(['resume'], 'y\nlog\nn\nq\n')
+output = run(['resume'], 'y\nunsure\nn\nq\n')
+assert 'No reboot' in output, output
 assert output.index('Earlier observations') < output.index('Startup failed') < output.index('New observations')
 assert 'Pending:' in output and 'gdm.service' in output and 'No failed system units' in output
 assert 'original symptom gone' in output and 'Declined' in output
@@ -78,7 +146,7 @@ bad.chmod(0o600)
 listing = run(['history'])
 assert 'Skipped' in listing and listing.count('Saved at') == 2, listing
 assert listing.index('dbus.service') < listing.index('gdm.service')
-output = run(['resume'], '2\nn\nlog\ny\nsave\nn\ny\nq\n')
+output = run(['resume'], '2\nn\nn\nn\nlog\ny\nsave\nn\ny\nq\n')
 assert '--unit=gdm.service' in reads.read_text()
 assert 'Symptom still present' in output
 assert 'Startup failed' not in output.split('Private save preview')[-1]

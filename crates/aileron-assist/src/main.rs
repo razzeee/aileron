@@ -11,6 +11,7 @@ mod report;
 mod services;
 mod storage;
 mod terminal;
+mod verification;
 
 use aileron_portal_client::{Client, ModelPortal};
 use report::text;
