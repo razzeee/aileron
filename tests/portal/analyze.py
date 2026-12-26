@@ -50,12 +50,25 @@ def check(binaries, env, management, wait_for):
                    app_id="io.github.razzeee.aileron.Assist",
                    capability="language.generate", allowed=allowed)
 
+    def prepare(*args, expected=0, **overrides):
+        tools = Path(__file__).resolve().parents[2] / "crates/aileron-assist/tests/bin"
+        local = dict(env, PATH=f"{tools}:{env['PATH']}", FIXTURE="ready", READS=os.devnull)
+        local.update(overrides)
+        result = subprocess.run([binaries / "aileron-assist", "prepare", *args],
+                                env=local, text=True, capture_output=True, timeout=20)
+        assert result.returncode == expected, result
+        assert "Daemon: reachable." in result.stdout, result
+        return result.stdout
+
     permission(False)
     denied_chat = investigate(binaries, env, "ask Why?\ny\ns\nq\n")
     assert "Answer incomplete" in denied_chat and "permissions grant" in denied_chat, denied_chat
+    readiness = prepare("--test-cpu", expected=3)
+    assert "Assist permission denied" in readiness and "CPU inference not tested" in readiness, readiness
     denied = run()
     assert denied.returncode == 3 and "permissions grant" in denied.stderr, denied
     permission(True)
+    assert "language.analyze: unassigned" in prepare()
     missing = run()
     assert missing.returncode == 3 and "no profile" in missing.stderr.lower(), missing
     management("aileron.Models.AssignUseCase", profile_id="ci-partial", use_case="language.analyze")
@@ -109,3 +122,21 @@ def check(binaries, env, management, wait_for):
     offline = investigate(binaries, env, "ask Why?\ny\ns\nq\n", "--no-ai")
     assert "AI disabled" in offline and "Ctrl+C cancels." not in offline, offline
     print("PASS: Assist reviews evidence and continues after denial and text-only answers")
+    readiness = prepare()
+    assert "ci-stub (user)" in readiness and "CPU inference not tested" in readiness, readiness
+    missing = prepare("--test-cpu", expected=3, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
+    assert "CPU inference failed" in missing and "CPU inference succeeded" not in missing, missing
+    tested = prepare("--test-cpu")
+    assert "CPU inference succeeded" in tested, tested
+    wait_for(lambda: not management("aileron.Sessions.ListActive")["sessions"])
+    management("aileron.Models.AssignUseCase", profile_id="ci-gpu", use_case="language.analyze")
+    readiness = prepare("--test-cpu", expected=3)
+    assert "GPU-only" in readiness and "CPU inference not tested" in readiness, readiness
+    management("aileron.Models.AssignUseCase", profile_id="packaged", use_case="language.analyze")
+    readiness = prepare()
+    assert "packaged (distribution)" in readiness and "CPU inference not tested" in readiness, readiness
+    assert "local runtime for this CPU-only profile" in readiness, readiness
+    tested = prepare("--test-cpu")
+    assert "CPU inference succeeded" in tested, tested
+    wait_for(lambda: not management("aileron.Sessions.ListActive")["sessions"])
+    print("PASS: offline readiness and explicit CPU requests for user and distribution profiles")

@@ -251,9 +251,19 @@ def main():
             fixture = dict(profile, profile_id="ci-partial", use_cases=["language.analyze"],
                            runtime_images=[dict(variant="cpu", image_ref="aileron/partial:ci")])
             (data / "profiles/ci-partial.json").write_text(json.dumps(fixture))
-        if args.tasks_only:
+            gpu = dict(profile, profile_id="ci-gpu", use_cases=["language.analyze"],
+                       runtime_images=[dict(variant="cuda", image_ref="aileron/gpu:ci")])
+            (data / "profiles/ci-gpu.json").write_text(json.dumps(gpu))
+        if args.tasks_only or args.assist_only:
             from task_assignments import prepare
             prepare(env, data, profile)
+        if args.assist_only:
+            manifest = Path(env["AILERON_MANIFEST_DIRS"]) / "runtimes/llama-cpp.json"
+            manifest.write_text(json.dumps({
+                "runtime_id": "llama-cpp", "images": {"cpu": "aileron/packaged:ci"},
+            }))
+            packaged = Path(env["AILERON_SYSTEM_DATA_DIR"]) / "oci/rootfs/aileron_packaged_ci"
+            shutil.copytree(rootfs, packaged)
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()

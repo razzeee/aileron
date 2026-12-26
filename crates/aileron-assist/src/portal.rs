@@ -3,8 +3,8 @@ use anyhow::{Context, Result, bail};
 use std::{io::Write, time::Duration};
 use tokio::time::timeout;
 
-const APP_ID: &str = "io.github.razzeee.aileron.Assist";
-const TASK: &str = "language.analyze";
+pub const APP_ID: &str = "io.github.razzeee.aileron.Assist";
+pub const TASK: &str = "language.analyze";
 
 pub async fn open(instructions: &str) -> Result<Session> {
     let client = Client::connect()
@@ -39,7 +39,7 @@ pub fn write_text(out: &mut impl Write, text: &str) -> std::io::Result<()> {
     out.flush()
 }
 
-async fn answer(
+pub async fn answer(
     session: &Session,
     prompt: &str,
     mut out: impl Write,
