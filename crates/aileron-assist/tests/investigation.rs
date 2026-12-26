@@ -257,7 +257,7 @@ fn graphics_requires_approval_before_reading_the_journal() {
 
 #[test]
 fn previous_deployment_does_not_identify_a_boot_without_root_evidence() {
-    let output = session(&["check", "boot"], "y\n-1\ny\n", "atomic", 3);
+    let output = session(&["check", "boot"], "y\n-1\ny\n", "deployments", 3);
     assert!(output.contains("Affected deployment: 44.2"), "{output}");
     assert!(output.contains("Working deployment: unknown"));
     assert!(!output.contains("Working deployment: 44.1"));
@@ -266,15 +266,20 @@ fn previous_deployment_does_not_identify_a_boot_without_root_evidence() {
 
 #[test]
 fn match_the_working_boot_to_its_recorded_ostree_root() {
-    let output = session(&["check", "boot"], "y\n-3\ny\n", "atomic", 0);
+    let output = session(&["check", "boot"], "y\n-3\ny\n", "deployments", 0);
     assert!(output.contains("Previous: 44.1"));
     assert!(output.contains("Working deployment: 44.1"), "{output}");
     assert!(output.contains("boot menu"));
     assert!(output.contains("rpm-ostree status"));
-    let declined = session(&["check", "boot"], "y\n-3\nn\n", "atomic", 3);
+    let declined = session(&["check", "boot"], "y\n-3\nn\n", "deployments", 3);
     assert!(!declined.contains("RPM "));
     assert!(!declined.contains("--boot="));
-    let guided = session(&["black screen"], "boot\ny\n0\n-3\ny\nq\n", "atomic", 3);
+    let guided = session(
+        &["black screen"],
+        "boot\ny\n0\n-3\ny\nq\n",
+        "deployments",
+        3,
+    );
     assert!(guided.contains("Working deployment: 44.1"), "{guided}");
 }
 
