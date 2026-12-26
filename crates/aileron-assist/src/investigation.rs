@@ -50,6 +50,7 @@ pub fn prompt(
 pub enum Category<'a> {
     UnitJournal(&'a str),
     BootErrors,
+    Omitted,
 }
 
 impl Category<'_> {
@@ -57,6 +58,7 @@ impl Category<'_> {
         match self {
             Self::UnitJournal(name) => format!("journal entries for {}", text(name)),
             Self::BootErrors => "journal errors across the system".into(),
+            Self::Omitted => "private unit omitted".into(),
         }
     }
 
@@ -82,6 +84,7 @@ impl Category<'_> {
             Self::BootErrors => {
                 command.arg("--priority=err");
             }
+            Self::Omitted => return Err("Select a unit first.".into()),
         }
         let output = out
             .journal(&mut command)
@@ -122,6 +125,10 @@ pub fn journal_excerpts(entries: &str) -> impl Iterator<Item = (usize, &'static 
 pub struct Investigation<'a> {
     approvals: Vec<Category<'a>>,
     pub evidence: Vec<(Category<'a>, Result<String, String>)>,
+    pub comparison: Option<boot::Comparison>,
+    pub prior: Option<boot::Comparison>,
+    pub verification: Vec<String>,
+    pub recovery_export: Vec<String>,
 }
 
 pub enum Inspection {
@@ -132,12 +139,36 @@ pub enum Inspection {
 }
 
 impl<'a> Investigation<'a> {
+    pub fn proposed(
+        &mut self,
+        category: Category<'a>,
+        input: &mut impl BufRead,
+        out: &mut Console,
+    ) -> io::Result<Inspection> {
+        if let Some((_, snapshot)) = self.evidence.iter().find(|(scope, _)| *scope == category) {
+            writeln!(out, "Using the earlier journal result. No new read.")?;
+            return Ok(match snapshot {
+                Ok(entries) => Inspection::Entries(entries.clone()),
+                Err(_) => Inspection::Unavailable,
+            });
+        }
+        self.approvals.retain(|scope| *scope != category);
+        self.inspect(category, input, out)
+    }
+
     pub fn inspect(
         &mut self,
         category: Category<'a>,
         input: &mut impl BufRead,
         out: &mut Console,
     ) -> io::Result<Inspection> {
+        if category == Category::Omitted {
+            writeln!(
+                out,
+                "Private unit omitted. Select a finding before reading logs."
+            )?;
+            return Ok(Inspection::Declined);
+        }
         writeln!(
             out,
             "Journal: local system, current boot.\nLast 20 visible {}.",
@@ -167,11 +198,15 @@ impl<'a> Investigation<'a> {
                 let scope = match category {
                     Category::BootErrors => Protected::Errors,
                     Category::UnitJournal(name) => Protected::Service(name),
+                    Category::Omitted => return Ok(Inspection::Declined),
                 };
                 let id = crate::report::current_boot()
                     .unwrap_or_default()
                     .replace('-', "");
                 let Some(entries) = boot::protected(&id, scope, input, out)? else {
+                    if out.stopped() {
+                        return Ok(Inspection::Stopped);
+                    }
                     if !self.evidence.iter().any(|(scope, _)| *scope == category) {
                         self.evidence.push((category, Err(reason)));
                     }
@@ -224,7 +259,13 @@ pub fn run(
     }
     let mut input = io::stdin().lock();
     let mut investigation = Investigation::default();
-    let verification = match earlier.first() {
+    let affected = earlier
+        .iter()
+        .rev()
+        .find(|s| s.comparison.is_some())
+        .or_else(|| earlier.first());
+    investigation.prior = affected.and_then(|s| s.comparison.clone());
+    investigation.verification = match affected {
         Some(affected) => crate::verification::run(
             &mut input,
             out,
@@ -292,19 +333,29 @@ pub fn run(
                 continue;
             }
             "export" => {
-                if let Err(error) = crate::export::save(&mut input, out, report, &investigation) {
+                if let Err(error) =
+                    crate::export::save(&mut input, out, report, &investigation, &assessment.checks)
+                {
                     writeln!(out, "Cannot export report: {error}")?;
                 }
                 continue;
             }
             "save" => {
                 let mut snapshot = Snapshot::capture(assessment, report, category, &investigation);
-                snapshot.findings.extend_from_slice(&verification);
+                snapshot
+                    .findings
+                    .extend_from_slice(&investigation.verification);
                 history::save(&mut input, out, earlier, snapshot)?;
                 continue;
             }
             "boot" | "boot --full" => {
-                let _ = crate::boot::compare(None, answer == "boot --full", &mut input, out)?;
+                let _ = crate::boot::compare(
+                    None,
+                    answer == "boot --full",
+                    &mut input,
+                    out,
+                    &mut investigation.comparison,
+                )?;
                 continue;
             }
             "log" => {

@@ -1,6 +1,6 @@
 use crate::{
     investigation::{Category, Investigation, prompt},
-    report::{Assessment, Outcome},
+    report::Assessment,
     services::Report,
     terminal::Console,
     text,
@@ -40,13 +40,22 @@ fn machine() -> io::Result<String> {
 pub struct Snapshot {
     pub target: String,
     pub boot: String,
+    #[serde(default)]
+    pub comparison: Option<crate::boot::Comparison>,
+    #[serde(default)]
+    pub failed_units: Vec<String>,
+    #[serde(default)]
+    pub services_complete: bool,
+    #[serde(default)]
+    pub pending_omitted: bool,
     pub findings: Vec<String>,
     pub pending: Option<String>,
     pub excerpts: Vec<String>,
 }
 
-fn unit_name(name: &str) -> bool {
+pub fn unit_name(name: &str) -> bool {
     name.len() <= 255
+        && crate::analyze::redact(name) == name
         && name.contains('.')
         && name
             .bytes()
@@ -54,14 +63,6 @@ fn unit_name(name: &str) -> bool {
 }
 
 impl Snapshot {
-    pub fn failed_units(&self) -> impl Iterator<Item = &str> {
-        self.findings.iter().filter_map(|finding| {
-            finding
-                .strip_prefix("Failed: ")
-                .filter(|name| unit_name(name))
-        })
-    }
-
     pub fn capture(
         assessment: &Assessment,
         report: Option<&Report>,
@@ -69,9 +70,24 @@ impl Snapshot {
         investigation: &Investigation<'_>,
     ) -> Self {
         let mut findings = Vec::new();
-        if let Some(report) = report {
+        let mut failed_units = Vec::new();
+        let mut services_complete = false;
+        if let Some(comparison) = &investigation.comparison {
+            failed_units.clone_from(&comparison.failed);
+            findings.extend(comparison.summary(false));
+            findings.push(format!(
+                "Live checks on boot {}:",
+                assessment.boot_id.as_deref().unwrap_or("unknown")
+            ));
+            findings.push(format!(
+                "Live service failures: {}",
+                report.map_or("unknown".to_owned(), |r| r.failed.len().to_string())
+            ));
+        } else if let Some(report) = report {
+            services_complete = report.gaps.is_empty();
             for unit in &report.failed {
                 if unit_name(&unit.name) {
+                    failed_units.push(unit.name.clone());
                     findings.push(format!("Failed: {}", unit.name));
                     if let Some(required) = unit
                         .requires
@@ -82,6 +98,7 @@ impl Snapshot {
                         findings.push(format!("{} requires {required}", unit.name));
                     }
                 } else {
+                    services_complete = false;
                     findings.push("Failed unit with private name omitted.".into());
                 }
             }
@@ -95,13 +112,7 @@ impl Snapshot {
         }
         for check in &assessment.checks {
             if check.name != "services" {
-                let outcome = match check.outcome {
-                    Outcome::Success => "passed",
-                    Outcome::Warning => "warning",
-                    Outcome::Failure => "failed",
-                    Outcome::Unavailable => "unavailable",
-                    Outcome::Skipped => "skipped",
-                };
+                let outcome = check.outcome.label();
                 findings.push(format!("{}: {outcome}", check.name));
             }
         }
@@ -117,7 +128,7 @@ impl Snapshot {
             }
             for (line, phrase) in crate::investigation::journal_excerpts(entries) {
                 excerpts.push(format!(
-                    "[J{}:{line}] {}: {phrase}",
+                    "[J{}:{line}] Live {}: {phrase}",
                     index + 1,
                     scope.description()
                 ));
@@ -125,7 +136,16 @@ impl Snapshot {
         }
         Self {
             target: assessment.target.into(),
-            boot: assessment.boot_id.as_deref().unwrap_or("unknown").into(),
+            boot: investigation
+                .comparison
+                .as_ref()
+                .map(|c| c.affected.clone())
+                .or_else(|| assessment.boot_id.clone())
+                .unwrap_or_else(|| "unknown".into()),
+            comparison: investigation.comparison.clone(),
+            failed_units,
+            services_complete,
+            pending_omitted: category != Category::BootErrors && pending.is_none(),
             findings,
             pending,
             excerpts,
@@ -133,6 +153,9 @@ impl Snapshot {
     }
 
     pub fn check(&self) -> Category<'_> {
+        if self.pending_omitted {
+            return Category::Omitted;
+        }
         self.pending
             .as_deref()
             .map_or(Category::BootErrors, Category::UnitJournal)
@@ -150,6 +173,9 @@ impl Snapshot {
         }
         for excerpt in &self.excerpts {
             writeln!(out, "Excerpt: {}", text(excerpt))?;
+        }
+        if self.pending_omitted {
+            return writeln!(out, "Pending: select a unit again. Private name omitted.");
         }
         writeln!(
             out,
@@ -277,6 +303,24 @@ fn load(path: &Path) -> io::Result<Record> {
         || record.snapshots.iter().any(|s| {
             s.target != "local system"
                 || s.boot.is_empty()
+                || s.failed_units.iter().any(|name| !unit_name(name))
+                || s.comparison.as_ref().is_some_and(|c| {
+                    c.affected != s.boot
+                        || !crate::scope::valid_id(&c.affected)
+                        || c.working
+                            .as_deref()
+                            .is_some_and(|id| !crate::scope::valid_id(id))
+                        || c.failed != s.failed_units
+                        || c.working_failed.iter().any(|name| !unit_name(name))
+                        || c.deployments.iter().any(|(id, checksum)| {
+                            !crate::scope::valid_id(id)
+                                || !checksum.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+                        })
+                })
+                || s.findings
+                    .iter()
+                    .chain(&s.excerpts)
+                    .any(|line| crate::analyze::redact(line) != *line)
                 || s.pending.as_deref().is_some_and(|name| !unit_name(name))
         })
     {

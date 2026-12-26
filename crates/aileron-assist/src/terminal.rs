@@ -6,7 +6,11 @@ use crossterm::{
 };
 use std::{
     io::{self, BufRead, IsTerminal, Write},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthChar;
@@ -96,14 +100,34 @@ impl Console {
     }
 
     pub fn authorize(&mut self, command: &mut Command) -> io::Result<Output> {
-        if self.screen.is_none() {
-            return command.output();
+        self.authorize_until(command, Instant::now() + Duration::from_secs(60))
+    }
+
+    fn authorize_until(&mut self, command: &mut Command, deadline: Instant) -> io::Result<Output> {
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        writeln!(self, "System authorization. Press Ctrl+C to cancel.")?;
+        self.flush()?;
+        let interrupted = Arc::new(AtomicBool::new(false));
+        if self.screen.is_some() {
+            execute!(self.stdout, LeaveAlternateScreen)?;
+            terminal::disable_raw_mode()?;
         }
-        execute!(self.stdout, LeaveAlternateScreen)?;
-        terminal::disable_raw_mode()?;
-        let result = command.output();
-        terminal::enable_raw_mode()?;
-        execute!(self.stdout, EnterAlternateScreen)?;
+        let result = (|| {
+            let saved = tcgetattr(io::stdin())?;
+            let signal =
+                signal_hook::flag::register(signal_hook::consts::SIGINT, interrupted.clone())?;
+            let result = crate::command::run_until(command, deadline, Stdio::inherit(), || {
+                Ok(interrupted.load(Ordering::Relaxed))
+            });
+            signal_hook::low_level::unregister(signal);
+            tcsetattr(io::stdin(), OptionalActions::Flush, &saved)?;
+            result
+        })();
+        if self.screen.is_some() {
+            terminal::enable_raw_mode()?;
+            execute!(self.stdout, EnterAlternateScreen)?;
+        }
+        self.stopped = interrupted.load(Ordering::Relaxed);
         result
     }
 
@@ -117,10 +141,15 @@ impl Console {
                 crossterm::style::Print("Reading journal. Esc: stop")
             )?;
         }
-        crate::command::run_until(command, Instant::now() + Duration::from_secs(2), || {
-            self.stopped = self.screen.is_some() && Self::cancelled()?;
-            Ok(self.stopped)
-        })
+        crate::command::run_until(
+            command,
+            Instant::now() + Duration::from_secs(2),
+            Stdio::piped(),
+            || {
+                self.stopped = self.screen.is_some() && Self::cancelled()?;
+                Ok(self.stopped)
+            },
+        )
     }
 
     pub fn stopped(&self) -> bool {
@@ -235,4 +264,38 @@ impl Console {
             }
         }
     }
+}
+
+#[test]
+fn authorization_restores_echo_and_screen_on_timeout_and_interrupt() {
+    if std::env::var_os("ASSIST_TEST_AUTH_TTY").is_some() {
+        let mut console = Console::new(true).unwrap();
+        for (command, kind) in [
+            ("stty -echo <&2; exec sleep 10", io::ErrorKind::TimedOut),
+            (
+                "stty -echo <&2; kill -INT \"$PPID\"; exec sleep 10",
+                io::ErrorKind::Interrupted,
+            ),
+        ] {
+            let err = console
+                .authorize_until(
+                    Command::new("sh").args(["-c", command]),
+                    Instant::now() + Duration::from_millis(500),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(terminal::is_raw_mode_enabled().unwrap());
+        }
+        return;
+    }
+    let status = Command::new("python3").args(["-c", r#"
+import os, subprocess, sys, termios
+master, slave = os.openpty()
+termios.tcsetwinsize(slave, (24,80))
+before = termios.tcgetattr(slave)
+subprocess.run([sys.argv[1], 'authorization_restores_echo', '--nocapture'],
+               stdin=slave, stdout=slave, stderr=slave, check=True, timeout=4, start_new_session=True)
+assert termios.tcgetattr(slave) == before
+"#]).arg(std::env::current_exe().unwrap()).env("ASSIST_TEST_AUTH_TTY","1").status().unwrap();
+    assert!(status.success());
 }

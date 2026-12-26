@@ -8,7 +8,7 @@ use aileron_varlink::{models, permissions};
 use models::VarlinkClientInterface as _;
 use permissions::VarlinkClientInterface as _;
 use std::{
-    io,
+    io::{self, IsTerminal},
     process::{Command, ExitCode},
     time::{Duration, Instant},
 };
@@ -19,7 +19,7 @@ fn probe(tool: &str, args: &[&str]) -> Result<String, String> {
         Instant::now() + Duration::from_secs(3),
     )
     .map_err(|error| format!("{tool}: {error}"))?;
-    if !result.status.success() && !(tool == "aileronctl" && result.status.code() == Some(1)) {
+    if !result.status.success() {
         return Err(format!("{tool}: {}", result.status));
     }
     String::from_utf8(result.stdout).map_err(|_| format!("{tool}: invalid output"))
@@ -28,9 +28,9 @@ fn probe(tool: &str, args: &[&str]) -> Result<String, String> {
 fn recovery() -> Check {
     let mut check = Check {
         name: "recovery",
+        needs_attention: None,
         outcome: Outcome::Success,
         evidence: vec![
-            "journalctl --list-boots",
             "systemctl --version",
             "rpm-ostree status --json",
             "rpm -q kernel-core",
@@ -38,11 +38,6 @@ fn recovery() -> Check {
         findings: vec![],
         gaps: vec![],
     };
-    match crate::boot::records(&mut crate::terminal::Console::plain()) {
-        Ok(list) if list.iter().any(|boot| boot.offset < 0) =>
-            check.findings.push("Journal retains entries from an earlier boot.".into()),
-        _ => check.gaps.push("Earlier journal entries unverified. Check journalctl --list-boots, access and persistent journal storage.".into()),
-    }
     match probe("systemctl", &["--version"]) {
         Ok(version) if version.starts_with("systemd ") => {
             check.findings.push("systemctl available.".into())
@@ -66,13 +61,7 @@ fn recovery() -> Check {
 
 fn fallback() -> Option<String> {
     if let Ok(status) = probe("rpm-ostree", &["status", "--json"]) {
-        let value: serde_json::Value = serde_json::from_str(&status).ok()?;
-        let deployments = value["deployments"].as_array()?;
-        let current = deployments.iter().position(|d| d["booted"] == true)?;
-        let previous = deployments.get(current + 1)?;
-        let id = previous["version"]
-            .as_str()
-            .or_else(|| previous["checksum"].as_str())?;
+        let id = crate::deployments::rollback(&status)?;
         return Some(format!("Rollback deployment: {id}"));
     }
     let running = probe("uname", &["-r"]).ok()?;
@@ -135,9 +124,10 @@ fn resources(check: &mut Check) -> anyhow::Result<bool> {
     check
         .findings
         .push(format!("{TASK}: {} ({source})", profile.profile_id));
-    let cpu = profile.runtime_images.iter().find(|i| i.variant == "cpu");
+    let installed = profile.installed_candidate_variants.as_deref();
+    let cpu = profile.runtime_images.iter().any(|i| i.variant == "cpu");
     let gpu = profile.runtime_images.iter().any(|i| i.variant != "cpu");
-    let Some(cpu) = cpu else {
+    if !cpu && !installed.is_some_and(|variants| variants.iter().any(|v| v == "cpu")) {
         let state = if gpu {
             "GPU-only profile"
         } else {
@@ -145,53 +135,35 @@ fn resources(check: &mut Check) -> anyhow::Result<bool> {
         };
         check.findings.push(format!("{state}. Assign a CPU-compatible profile with aileronctl tasks assign {TASK} PROFILE_ID."));
         return Ok(false);
-    };
-    if gpu {
-        check.evidence.push("aileron.Models.ListLocalRuntimeImages");
-        match client.list_local_runtime_images().call() {
-            Ok(local) if local.images.iter().any(|i| i.image_ref == cpu.image_ref) =>
-                check.findings.push("A matching CPU image is installed.".into()),
-            Ok(local) if local.images.iter().any(|i| profile.runtime_images.iter().any(|p| p.variant != "cpu" && p.image_ref == i.image_ref)) =>
-                check.findings.push("Only GPU images matched this profile. Check aileronctl runtimes and install the matching CPU package.".into()),
-            _ => check.gaps.push("No matching CPU image verified. Check aileronctl runtimes.".into()),
-        }
+    }
+    if installed.map_or(gpu, |variants| variants.iter().any(|v| v != "cpu")) {
         check.findings.push(
             "The portal may use a GPU. Assign a CPU-only profile to test CPU inference.".into(),
         );
         return Ok(false);
     }
-    if profile.runtime_missing != Some(false) {
+    if profile.runtime_missing != Some(false) || installed.is_some_and(<[_]>::is_empty) {
         check.findings.push("CPU runtime unavailable. Check aileronctl runtimes and install the matching CPU package.".into());
         return Ok(false);
     }
     check
         .findings
-        .push("The daemon reports a local runtime for this CPU-only profile.".into());
+        .push("Only CPU runtime candidates are installed for this profile on this host.".into());
     Ok(allowed)
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn cpu_request() -> anyhow::Result<()> {
-    use tokio::time::timeout;
-    let interrupt = tokio::signal::ctrl_c();
-    tokio::pin!(interrupt);
-    let session = tokio::select! {
-        _ = &mut interrupt => anyhow::bail!("Cancelled"),
-        result = timeout(Duration::from_secs(15), crate::portal::open("Answer briefly.")) =>
-            result.map_err(|_| anyhow::anyhow!("Portal timed out. Check aileronctl permissions show {APP_ID} language.generate"))??,
-    };
-    let result = tokio::select! {
-        _ = interrupt => Err(anyhow::anyhow!("Cancelled")),
-        result = timeout(Duration::from_secs(90), crate::portal::answer(&session, "Reply with OK.", io::sink(), None)) =>
-            result.unwrap_or_else(|_| Err(anyhow::anyhow!("Inference timed out"))),
-    };
-    let _ = timeout(Duration::from_secs(2), session.close()).await;
-    result
+fn cpu_request() -> anyhow::Result<()> {
+    crate::portal::with_session(
+        "Answer briefly.",
+        &mut crate::terminal::Console::plain(),
+        async |session, _| crate::portal::answer(session, "Reply with OK.", io::sink(), None).await,
+    )
 }
 
 fn diagnostics(test_cpu: bool) -> Check {
     let mut check = Check {
         name: "aileron",
+        needs_attention: None,
         outcome: Outcome::Success,
         evidence: vec![
             "aileronctl doctor",
@@ -201,8 +173,22 @@ fn diagnostics(test_cpu: bool) -> Check {
         findings: vec![],
         gaps: vec![],
     };
-    match probe("aileronctl", &["doctor"]) {
-        Ok(report) if !report.trim().is_empty() => {
+    match command::run(
+        Command::new("aileronctl").arg("doctor").env("LC_ALL", "C"),
+        Instant::now() + Duration::from_secs(5),
+    ) {
+        Ok(output) if matches!(output.status.code(), Some(0 | 1)) => {
+            check.needs_attention = Some(!output.status.success());
+            if !output.status.success() {
+                check.outcome = Outcome::Failure;
+                check
+                    .findings
+                    .push("aileronctl doctor found problems.".into());
+            }
+            let report = String::from_utf8_lossy(&output.stdout);
+            if report.trim().is_empty() {
+                check.gaps.push("Empty diagnostic report.".into());
+            }
             check
                 .findings
                 .push("aileronctl doctor (manager access):".into());
@@ -224,7 +210,7 @@ fn diagnostics(test_cpu: bool) -> Check {
     } else {
         if ready.is_err() {
             check.gaps.push("Assignment or Assist permission unknown. Check systemctl --user status aileron-daemon.".into());
-        } else if matches!(ready, Ok(false)) {
+        } else if matches!(ready, Ok(false)) && check.outcome == Outcome::Success {
             check.outcome = Outcome::Warning;
         }
         if test_cpu {
@@ -232,18 +218,57 @@ fn diagnostics(test_cpu: bool) -> Check {
                 .gaps
                 .push("CPU inference not tested. Resolve the prerequisites above first.".into());
         } else {
-            check.findings.push("CPU inference not tested. With a CPU-only profile, run aileron-assist prepare --test-cpu.".into());
+            check.findings.push("CPU inference not tested. With only CPU candidates installed, run aileron-assist prepare --test-cpu.".into());
         }
     }
-    if !check.gaps.is_empty() {
+    check.findings.push("Text login: with a user bus and a Language1-enabled portal installed, run systemctl --user start aileron-daemon.service xdg-desktop-portal.service, then aileronctl doctor. If unavailable, use aileron-assist --no-ai.".into());
+    if !check.gaps.is_empty() && check.outcome != Outcome::Failure {
         check.outcome = Outcome::Unavailable;
     }
     check
 }
 
 pub fn run(options: crate::Options, test_cpu: bool) -> io::Result<ExitCode> {
+    let mut out = crate::terminal::Console::plain();
+    let retention = if !options.json
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+        && crate::history::confirmed(
+            &mut io::stdin().lock(),
+            &mut out,
+            "Check retention with journalctl --list-boots? Read dates and IDs for up to 20 local boots. [y/N]",
+        )? {
+        let retained =
+            crate::boot::records(&mut out).is_ok_and(|list| list.iter().any(|b| b.offset < 0));
+        Check {
+            name: "retention",
+            needs_attention: None,
+            outcome: if retained {
+                Outcome::Success
+            } else {
+                Outcome::Unavailable
+            },
+            evidence: vec!["journalctl --list-boots"],
+            findings: if retained {
+                vec!["Journal retains entries from an earlier boot.".into()]
+            } else {
+                vec![]
+            },
+            gaps: if retained {
+                vec![]
+            } else {
+                vec!["Earlier journal entries unverified. Check journal access and persistent storage.".into()]
+            },
+        }
+    } else {
+        Check::skipped(
+            "retention",
+            "journalctl --list-boots requires interactive approval.",
+        )
+    };
     let checks = vec![
         recovery(),
+        retention,
         storage::check(&services::check()),
         diagnostics(test_cpu),
     ];

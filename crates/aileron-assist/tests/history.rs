@@ -19,7 +19,10 @@ def run(args, answers=None):
     master, slave = os.openpty()
     with subprocess.Popen(command, stdin=slave, stdout=slave, env=env) as child:
         os.write(master, answers.encode())
-        status = child.wait(timeout=5)
+        try:
+            status = child.wait(timeout=5)
+        finally:
+            child.kill()
     os.close(slave)
     data = b''
     try:
@@ -41,6 +44,44 @@ def run(args, answers=None):
         result.status.success(),
         "{}",
         String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn selected_history_survives_save_export_and_verification() {
+    sessions(
+        r#"
+import json
+dest = home / 'report'
+output = run([], f'boot\ny\n-1\n-3\ny\nask What changed?\nn\nsave\ny\nexport\n{dest}\ny\nq\n')
+preview = output.split('Model input')[1].split('Enter a number')[0]
+assert 'c'*32 in preview and 'a'*32 in preview and 'Affected journal failure: gdm.service' in preview
+path, = home.rglob('*.json')
+saved = json.loads(path.read_text())['snapshots'][0]
+assert saved['boot'] == 'c'*32 and saved['comparison']['working'] == 'a'*32, output
+assert 'driver error' not in path.read_text()
+assert 'affected' in dest.read_text().lower() and 'storage' in dest.read_text()
+assert 'c'*32 not in dest.read_text() and 'a'*32 not in dest.read_text()
+env['FIXTURE'] = 'healthy'
+output = run(['resume'], f'y\ny\ny\ny\nexport\nn\n{home}/verified\ny\nq\n')
+assert '--boot=' + 'c'*32 in reads.read_text().splitlines()[-1], output
+assert 'No longer listed as failed: gdm.service' in output and 'No longer listed as failed: dbus' not in output
+assert 'Using a workaround' in (home / 'verified').read_text()
+"#,
+    );
+}
+
+#[test]
+fn private_unit_cannot_be_saved_or_widened_to_system_errors() {
+    sessions(
+        r#"
+env['FIXTURE'] = 'private'
+run([], '1\nlog\ny\nsave\ny\ny\nq\n')
+path, = home.rglob('*.json')
+assert 'ghp_' not in path.read_text()
+output = run(['resume'], 'n\nn\ny\nq\n')
+assert len(reads.read_text().splitlines()) == 1, output
+"#,
     );
 }
 
@@ -99,7 +140,7 @@ import json
 run([], 'save\ny\nq\n')
 path, = home.rglob('*.json')
 record = json.loads(path.read_text())
-record['snapshots'][0].update(boot='e' * 32, findings=['System services unavailable.'])
+record['snapshots'][0].update(boot='e' * 32, findings=['System services unavailable.'], failed_units=[], services_complete=False)
 path.write_text(json.dumps(record))
 env['FIXTURE'] = 'healthy'
 output = run(['resume'], 'unsure\nunsure\ny\ny\nq\n')

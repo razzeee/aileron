@@ -22,6 +22,7 @@ fn earlier_entries(
     let boots = boot::records(out)?;
     let boot = Boot::select(&boots, id).ok_or("Affected boot missing from visible history.")?;
     match category {
+        Category::Omitted => Err("Unit omitted.".into()),
         Category::UnitJournal(name) => boot.entries(
             &[
                 &format!("_SYSTEMD_UNIT={name}"),
@@ -54,22 +55,21 @@ pub fn run<'a>(
         (Some(_), Some(_)) => "Boot changed since the affected boot.".into(),
         _ => "Cannot tell whether the system rebooted.".into(),
     }];
-    if affected.failed_units().next().is_none()
-        && !affected
-            .findings
-            .iter()
-            .any(|s| s == "No failed system units.")
-    {
+    if affected.failed_units.is_empty() && !affected.services_complete {
         findings
             .push("Earlier service state unknown. Cannot verify which failures cleared.".into());
     }
-    for name in affected.failed_units() {
+    investigation.recovery_export.clone_from(&findings);
+    for (index, name) in affected.failed_units.iter().enumerate() {
         let status = match report {
-            Some(r) if r.failed.iter().any(|u| u.name == name) => "Still failed",
+            Some(r) if r.failed.iter().any(|u| u.name == *name) => "Still failed",
             Some(r) if r.gaps.is_empty() => "No longer listed as failed",
             _ => "Current state unknown",
         };
         findings.push(format!("{status}: {}", text(name)));
+        investigation
+            .recovery_export
+            .push(format!("{status}: [unit {}]", index + 1));
     }
     for finding in &findings {
         writeln!(out, "{finding}")?;
@@ -92,6 +92,9 @@ pub fn run<'a>(
         "A successful boot with an older kernel does not prove the cause or a lasting fix."
     )?;
     findings.extend([symptom.into(), workaround.into()]);
+    investigation
+        .recovery_export
+        .extend([symptom.into(), workaround.into()]);
     investigation.inspect(category, input, out)?;
     let comparison = match (prior, current, investigation.evidence.last()) {
         (_, _, None) => "Journal check skipped.",
@@ -131,5 +134,6 @@ pub fn run<'a>(
     };
     writeln!(out, "{comparison}")?;
     findings.push(comparison.into());
+    investigation.recovery_export.push(comparison.into());
     Ok(findings)
 }

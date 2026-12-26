@@ -25,7 +25,7 @@ packages=(cargo gcc gcc-c++ git meson ninja-build pkgconf-pkg-config gettext
   gstreamer1 gstreamer1-plugins-base-devel gstreamer1-plugins-good pipewire-devel
   wireplumber-devel dbus-devel umockdev-devel python3-gobject python3-dbus
   python3-dbusmock python3-pytest bubblewrap crun skopeo jq openssh-server
-  gsettings-desktop-schemas)
+  gsettings-desktop-schemas polkit)
 if test -e /run/ostree-booted; then
     sudo rpm-ostree install --allow-inactive "${packages[@]}"
 else
@@ -59,15 +59,16 @@ python3 tests/portal/build_frontend.py "$HOME/xdp"
 cargo build --locked --release -p aileron-daemon -p aileronctl -p aileron-assist
 install -Dm755 -t ~/.local/bin target/release/{aileron-assist,aileronctl,aileron-daemon}
 install -Dm644 -t ~/.local/share/applications crates/aileron-assist/*.desktop
-mkdir -p ~/cpu/runtimes
-jq '.images = {cpu: .images.cpu}' manifests/runtimes/llama-cpp.json \
-    > ~/cpu/runtimes/llama-cpp.json
-cat ~/cpu/runtimes/llama-cpp.json
+cat manifests/runtimes/llama-cpp.json
 ```
 
-Keep the pinned CPU image and discovery rules. A profile that also advertises
-GPU images cannot prove which backend the portal used. Do not use the test
-stub, a private bus, or portal identity overrides.
+On Workstation, install the journal helper with
+`sudo install -o root -g root -m755 target/release/aileron-assist-journal /usr/libexec/`.
+On Silverblue, copy the `aileron-assist` RPM built for the guest from the same
+revision, run `sudo rpm-ostree install ./aileron-assist-*.rpm` and reboot.
+Verify `stat -c '%U:%G:%a' /usr/libexec/aileron-assist-journal` prints
+`root:root:755`. Keep the shipped manifests and install only the CPU image.
+Do not use the test stub, a private bus, or portal identity overrides.
 
 ## Check terminal authorization
 
@@ -83,7 +84,7 @@ app=io.github.razzeee.aileron.Assist
 loginctl list-sessions
 systemctl --user is-active graphical-session.target
 systemctl --user mask --runtime --now xdg-desktop-portal.service
-systemd-run --user --unit=recovery-daemon --setenv=AILERON_MANIFEST_DIRS="$HOME/cpu" \
+systemd-run --user --unit=recovery-daemon --setenv=AILERON_MANIFEST_DIRS="$HOME/aileron/manifests" \
     "$HOME/.local/bin/aileron-daemon"
 systemd-run --user --unit=recovery-portal --setenv=PATH="$PATH" \
     --setenv=LD_LIBRARY_PATH="$HOME/xdp/deps/lib" \
@@ -121,6 +122,7 @@ aileronctl permissions grant "$app" language.generate
 aileron-assist prepare --test-cpu
 ```
 
+Review the boot list request and approve it to check journal retention.
 Require explicit CPU inference success. Record readiness gaps separately, even
 when another check sets the overall status. Repeat the one-time text boot and
 startup block with the same user. Run
@@ -256,7 +258,7 @@ Run `aileron-assist` in a terminal. Enter each response separately:
    guide still identifies GDM and suggests inspecting its log.
 4. Enter `save`. Review any proposed excerpts and the pending check. Confirm
    the private save and quit with `q`. Check `aileron-assist history` for F.
-   Record comparison details separately if absent from the preview.
+   Require both boot IDs and the affected unit failures in the preview.
 
 Repeat keyboard navigation with `aileron-assist --full-screen` at 80 columns
 and 24 rows. Use `stty rows 24 cols 80` on the virtual console or resize the

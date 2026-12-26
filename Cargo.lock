@@ -53,8 +53,10 @@ dependencies = [
  "clap",
  "crossterm",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
+ "signal-hook 0.3.18",
  "tokio",
  "unicode-width",
 ]

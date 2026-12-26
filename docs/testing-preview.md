@@ -1,9 +1,9 @@
 # Test Aileron on Fedora Workstation 45 (x86_64)
 
-Use a disposable GNOME login or a virtual machine. The RPM installs
+Use a disposable GNOME login or a virtual machine. The RPMs install
 system-wide, but the patched portal runs only in the test login.
 
-Download the host RPM,
+Download the `aileron`, `aileron-daemon` and `aileron-assist` RPMs,
 `xdg-desktop-portal` and `aileron-demo.flatpak` from the
 [same prerelease](https://github.com/razzeee/aileron/releases) into an empty
 directory. Run the commands from that directory.
@@ -53,7 +53,7 @@ systemctl --user start xdg-desktop-portal.service
 systemctl --user stop aileron-daemon
 flatpak uninstall --user io.github.razzeee.aileron.Demo
 rm ~/.local/libexec/aileron-preview/xdg-desktop-portal
-sudo dnf remove aileron
+sudo dnf remove aileron aileron-assist aileron-daemon
 ```
 
 This leaves downloaded models and runtimes in the test user's data directory.

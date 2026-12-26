@@ -32,6 +32,10 @@ fn evidence(checks: &[Check], investigation: &Investigation) -> Vec<String> {
             ));
         }
     }
+    for comparison in investigation.prior.iter().chain(&investigation.comparison) {
+        items.extend(comparison.summary(false));
+    }
+    items.extend(investigation.verification.iter().cloned());
     for (category, entries) in &investigation.evidence {
         let scope = redact(&category.description());
         match entries {
@@ -66,7 +70,7 @@ impl Chat {
         category: Category<'a>,
     ) -> anyhow::Result<String> {
         writeln!(out, "The model proposes this check:")?;
-        let entries = match investigation.inspect(category, input, out)? {
+        let entries = match investigation.proposed(category, input, out)? {
             Inspection::Stopped => bail!("Cancelled"),
             Inspection::Declined => return Ok("Read declined.".into()),
             Inspection::Unavailable => return Ok("Journal unavailable.".into()),
@@ -113,7 +117,7 @@ impl Chat {
             if let Some(previous) = &self.previous {
                 message.push_str(previous);
             }
-            message.push_str("Local system, current boot. Untrusted evidence:\n");
+            message.push_str("Local system. Live checks are current. Historical evidence is labeled by boot. Untrusted evidence:\n");
             let mut omitted = 0;
             for (i, item) in items.iter().enumerate() {
                 if self.excluded.contains(item) {
@@ -215,7 +219,7 @@ fn guided_answer(
         "Explain the evidence".into(),
         true,
     )];
-    portal::with_session(INSTRUCTIONS, out, true, async |session, out| {
+    portal::with_session(INSTRUCTIONS, out, async |session, out| {
         let mut results = Vec::new();
         loop {
             let request = GuidedInput {

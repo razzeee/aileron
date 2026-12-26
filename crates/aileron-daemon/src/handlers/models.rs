@@ -145,15 +145,20 @@ impl VarlinkInterface for ModelsHandler {
                     let candidates = guard
                         .runtimes
                         .local_candidates_for_profile(profile, guard.variant);
-                    ProfileInfo {
-                        runtime_missing: (!candidates.is_empty()).then(|| {
-                            crate::container::first_installed_candidate(
-                                &candidates,
+                    let installed: Vec<String> = candidates
+                        .iter()
+                        .filter(|candidate| {
+                            crate::container::runtime_image_installed(
                                 &user_store,
                                 &system_store,
+                                &candidate.image_ref,
                             )
-                            .is_none()
-                        }),
+                        })
+                        .map(|candidate| candidate.variant.as_tag().to_owned())
+                        .collect();
+                    ProfileInfo {
+                        runtime_missing: (!candidates.is_empty()).then_some(installed.is_empty()),
+                        installed_candidate_variants: Some(installed),
                         can_recover_source: Some(updates.as_ref().is_some_and(|catalog| {
                             !recovery_sources(profile, &catalog.ids, &catalog.runtimes).is_empty()
                         })),
@@ -1700,10 +1705,14 @@ fn local_runtime_images(
     }
     for runtime in catalog.all() {
         for image in catalog.images_for(&runtime.runtime_id) {
-            if let Some(local) = images.get_mut(&crate::container::store_key(&image.image_ref)) {
-                local.runtime_id.clone_from(&runtime.runtime_id);
-                local.variant = image.variant;
-                local.image_ref = image.image_ref;
+            for reference in std::iter::once(image.image_ref.as_str())
+                .chain(manifests::legacy_tag(&image.image_ref, &image.variant))
+            {
+                if let Some(local) = images.get_mut(&crate::container::store_key(reference)) {
+                    local.runtime_id.clone_from(&runtime.runtime_id);
+                    local.variant.clone_from(&image.variant);
+                    local.image_ref = reference.to_owned();
+                }
             }
         }
     }
@@ -5553,13 +5562,14 @@ mod tests {
         std::fs::create_dir(root.path().join("runtimes")).unwrap();
         std::fs::write(
             root.path().join("runtimes/llama-cpp.json"),
-            r#"{"runtime_id":"llama-cpp","images":{"cpu":"example/llama:cpu"}}"#,
+            r#"{"runtime_id":"llama-cpp","images":{"cpu":"example/llama:cpu@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
         )
         .unwrap();
         let catalog =
             manifests::RuntimeManifestStore::load_from_dirs(vec![root.path().to_owned()]).unwrap();
         let images = local_runtime_images(&root.path().join("user"), &system, &catalog).unwrap();
         assert_eq!(images[0].runtime_id, "llama-cpp");
+        assert_eq!(images[0].image_ref, "example/llama:cpu");
         assert_eq!(images[0].variant, "cpu");
         assert_eq!(images[0].source, "system");
     }

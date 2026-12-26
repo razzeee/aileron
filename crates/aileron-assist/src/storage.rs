@@ -74,6 +74,7 @@ pub fn check(units: &Result<services::Report, String>) -> Check {
     };
     Check {
         name: "storage",
+        needs_attention: None,
         outcome,
         evidence,
         findings,

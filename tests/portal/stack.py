@@ -260,9 +260,12 @@ def main():
         if args.assist_only:
             manifest = Path(env["AILERON_MANIFEST_DIRS"]) / "runtimes/llama-cpp.json"
             manifest.write_text(json.dumps({
-                "runtime_id": "llama-cpp", "images": {"cpu": "aileron/packaged:ci"},
+                "runtime_id": "llama-cpp", "images": {
+                    "cpu": "aileron/packaged:cpu@sha256:" + "a" * 64,
+                    "cuda": "aileron/packaged:cuda",
+                },
             }))
-            packaged = Path(env["AILERON_SYSTEM_DATA_DIR"]) / "oci/rootfs/aileron_packaged_ci"
+            packaged = Path(env["AILERON_SYSTEM_DATA_DIR"]) / "oci/rootfs/aileron_packaged_cpu"
             shutil.copytree(rootfs, packaged)
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]

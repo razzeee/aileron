@@ -3,12 +3,13 @@ import select
 import signal
 import subprocess
 import termios
+import tempfile
 from pathlib import Path
 
 
-def investigate(binaries, env, replies, *args, on_partial=None, fixture="desktop"):
+def investigate(binaries, env, replies, *args, on_partial=None, fixture="desktop", reads=os.devnull):
     fixtures = Path(__file__).resolve().parents[2] / "crates/aileron-assist/tests/bin"
-    env = dict(env, PATH=str(fixtures), FIXTURE=fixture, READS=os.devnull)
+    env = dict(env, PATH=str(fixtures), FIXTURE=fixture, READS=str(reads))
     master, slave = os.openpty()
     termios.tcsetwinsize(slave, (24, 80))
     with os.fdopen(master, "rb", buffering=0) as terminal, os.fdopen(slave, "wb") as console:
@@ -50,13 +51,16 @@ def check(binaries, env, management, wait_for):
                    app_id="io.github.razzeee.aileron.Assist",
                    capability="language.generate", allowed=allowed)
 
-    def prepare(*args, expected=0, **overrides):
+    def prepare(*args, **overrides):
         tools = Path(__file__).resolve().parents[2] / "crates/aileron-assist/tests/bin"
         local = dict(env, PATH=f"{tools}:{env['PATH']}", FIXTURE="ready", READS=os.devnull)
         local.update(overrides)
         result = subprocess.run([binaries / "aileron-assist", "prepare", *args],
                                 env=local, text=True, capture_output=True, timeout=20)
-        assert result.returncode == expected, result
+        doctor = subprocess.run(["aileronctl", "doctor"], env=local, capture_output=True, timeout=10)
+        assert doctor.returncode in (0, 1)
+        assert result.returncode == (1 if doctor.returncode else 3), result
+        assert "Skipped retention" in result.stdout, result
         assert "Daemon: reachable." in result.stdout, result
         return result.stdout
 
@@ -65,7 +69,7 @@ def check(binaries, env, management, wait_for):
     assert "Answer incomplete" in denied_chat and "permissions grant" in denied_chat, denied_chat
     denied_guide = investigate(binaries, env, "guide Why?\ny\ns\nq\n")
     assert denied_guide.count("permissions grant") == 1 and "Allow this read" not in denied_guide, denied_guide
-    readiness = prepare("--test-cpu", expected=3)
+    readiness = prepare("--test-cpu")
     assert "Assist permission denied" in readiness and "CPU inference not tested" in readiness, readiness
     denied = run()
     assert denied.returncode == 3 and "permissions grant" in denied.stderr, denied
@@ -76,8 +80,12 @@ def check(binaries, env, management, wait_for):
     management("aileron.Models.AssignUseCase", profile_id="ci-partial", use_case="language.analyze")
     direct = investigate(binaries, env, "guide Answer directly\ny\ns\nq\n")
     assert "No check needed." in direct and "Allow this read" not in direct, direct
-    approved = investigate(binaries, env, "log\ny\nguide Why?\n4\ny\ny\ns\nq\n", "black screen")
+    with tempfile.TemporaryDirectory() as directory:
+        reads = Path(directory) / "reads"
+        approved = investigate(binaries, env, "log\ny\nguide Why?\n4\ny\ny\ns\nq\n", "black screen", reads=reads)
+        assert len(reads.read_text().splitlines()) == 1, reads.read_text()
     assert approved.count("Allow this read") == 1, approved
+    assert "No new read." in approved, approved
     received = approved.split("Received ")[-1]
     assert '"id":"first"' in received and "Startup failed" in received and "Permission denied" not in received, approved
     withheld = investigate(binaries, env, "guide Why?\ny\ny\nn\ns\nq\n")
@@ -155,18 +163,18 @@ def check(binaries, env, management, wait_for):
     assert "Only the last exchange" in preview, guided
     readiness = prepare()
     assert "ci-stub (user)" in readiness and "CPU inference not tested" in readiness, readiness
-    missing = prepare("--test-cpu", expected=3, DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
+    missing = prepare("--test-cpu", DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent")
     assert "CPU inference failed" in missing and "CPU inference succeeded" not in missing, missing
     tested = prepare("--test-cpu")
     assert "CPU inference succeeded" in tested, tested
     wait_for(lambda: not management("aileron.Sessions.ListActive")["sessions"])
     management("aileron.Models.AssignUseCase", profile_id="ci-gpu", use_case="language.analyze")
-    readiness = prepare("--test-cpu", expected=3)
+    readiness = prepare("--test-cpu")
     assert "GPU-only" in readiness and "CPU inference not tested" in readiness, readiness
     management("aileron.Models.AssignUseCase", profile_id="packaged", use_case="language.analyze")
     readiness = prepare()
     assert "packaged (distribution)" in readiness and "CPU inference not tested" in readiness, readiness
-    assert "local runtime for this CPU-only profile" in readiness, readiness
+    assert "Only CPU runtime candidates" in readiness, readiness
     tested = prepare("--test-cpu")
     assert "CPU inference succeeded" in tested, tested
     wait_for(lambda: not management("aileron.Sessions.ListActive")["sessions"])

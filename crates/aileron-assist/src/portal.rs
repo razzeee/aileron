@@ -6,13 +6,18 @@ use tokio::time::timeout;
 pub const APP_ID: &str = "io.github.razzeee.aileron.Assist";
 pub const TASK: &str = "language.analyze";
 
-pub async fn open(instructions: &str) -> Result<Session> {
+pub async fn registered() -> Result<Client> {
     let client = Client::connect()
         .await
         .context("Cannot connect to the portal")?;
     client.register_host_app(APP_ID).await.with_context(|| {
         format!("Cannot register with the portal. Check that {APP_ID}.desktop is installed")
     })?;
+    Ok(client)
+}
+
+async fn open(instructions: &str) -> Result<Session> {
+    let client = registered().await?;
     let available = client
         .get_use_case_availability(ModelPortal::Language, TASK)
         .await
@@ -84,19 +89,15 @@ pub fn request(
     out: &mut crate::terminal::Console,
     history: Option<&mut String>,
 ) -> Result<()> {
-    with_session(
-        instructions,
-        out,
-        history.is_some(),
-        async |session, out| answer(session, prompt, out, history).await,
-    )
+    with_session(instructions, out, async |session, out| {
+        answer(session, prompt, out, history).await
+    })
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn with_session(
     instructions: &str,
     out: &mut crate::terminal::Console,
-    interactive: bool,
     run: impl AsyncFnOnce(&Session, &mut crate::terminal::Console) -> Result<()>,
 ) -> Result<()> {
     let interrupt = out.interrupt();
@@ -108,7 +109,7 @@ pub async fn with_session(
     };
     let result = tokio::select! {
         _ = interrupt => Err(anyhow::anyhow!("Cancelled")),
-        _ = tokio::time::sleep(Duration::from_secs(120)), if interactive => Err(anyhow::anyhow!("Answer timed out")),
+        _ = tokio::time::sleep(Duration::from_secs(120)) => Err(anyhow::anyhow!("Answer timed out")),
         result = run(&session, out) => result,
     };
     let _ = timeout(Duration::from_secs(2), session.close()).await;

@@ -83,6 +83,7 @@ pub fn compare(
     affected: &Boot,
     event: DateTime<Utc>,
     units: &BTreeSet<String>,
+    ids: &mut Vec<u64>,
 ) -> io::Result<bool> {
     writeln!(
         out,
@@ -147,6 +148,7 @@ pub fn compare(
             continue;
         }
         shown = true;
+        ids.push(id);
         write!(out, "Transaction {id} ({})", text(&transaction.status))?;
         if let Some(start) = start {
             write!(out, ", started {start}")?;

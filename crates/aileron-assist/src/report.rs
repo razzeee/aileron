@@ -35,9 +35,23 @@ pub enum Outcome {
     Skipped,
 }
 
+impl Outcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Success => "passed",
+            Self::Warning => "warning",
+            Self::Failure => "failed",
+            Self::Unavailable => "unavailable",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct Check {
     pub name: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_attention: Option<bool>,
     pub outcome: Outcome,
     pub evidence: Vec<&'static str>,
     pub findings: Vec<String>,
@@ -55,6 +69,7 @@ impl Check {
     fn unavailable(name: &'static str, reason: String) -> Self {
         Self {
             name,
+            needs_attention: None,
             outcome: Outcome::Unavailable,
             evidence: vec![],
             findings: vec![],
@@ -70,6 +85,7 @@ pub fn manager(result: Result<String, String>) -> Check {
     };
     Check {
         name: "manager",
+        needs_attention: None,
         outcome: match state.as_str() {
             "running" => Outcome::Success,
             "degraded" => Outcome::Failure,
@@ -93,6 +109,7 @@ pub fn services(result: &Result<services::Report, String>) -> Check {
     };
     let mut check = Check {
         name: "services",
+        needs_attention: None,
         outcome: Outcome::Unavailable,
         evidence: vec!["systemctl --system list-units --failed"],
         findings: vec![],

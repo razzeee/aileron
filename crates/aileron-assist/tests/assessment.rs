@@ -43,14 +43,23 @@ fn full_assessment_skips_unauthorized_service_logs() {
 }
 
 #[test]
-fn full_check_warns_during_startup_without_failing() {
+fn all_reports_missing_boot_and_graphics_coverage_during_startup() {
     let output = run(
         &["check", "all", "--full", "--json", "--no-ai"],
         "starting",
-        0,
+        3,
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["checks"][1]["outcome"], "warning");
+    for name in ["boot", "graphics"] {
+        assert!(
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == name && c["outcome"] == "skipped")
+        );
+    }
     assert!(
         report["checks"][1]["findings"][0]
             .as_str()
@@ -106,7 +115,6 @@ fn completed_checks_identify_the_evidence_without_ai() {
     for args in [
         &["--json", "--no-ai"][..],
         &["check", "services", "--json", "--no-ai"],
-        &["--json", "check", "all", "--no-ai"],
     ] {
         let output = run(args, "healthy", 0);
         assert!(output.stderr.is_empty());

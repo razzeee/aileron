@@ -14,6 +14,7 @@ type ProfileInfo (
     # these from runtime manifests; imported profiles carry their own refs.
     runtime_images: []RuntimeImage,
     runtime_missing: ?bool,
+    installed_candidate_variants: ?[]string,
     use_cases: []string,
     specializations: ?[]string,
     assigned_use_cases: []string,

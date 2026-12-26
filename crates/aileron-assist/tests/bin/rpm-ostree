@@ -1,12 +1,14 @@
 #!/bin/sh
-if [ "$FIXTURE" = atomic ]; then
-    printf '%s\n' '{"deployments":[{"booted":true},{"booted":false,"version":"42"}]}'
-    exit 0
-fi
 printf 'RPM %s\n' "$*" >> "$READS"
 [ "$*" = "status --json" ] || exit 1
 case "$FIXTURE" in
-    deployments)
+    unrelated)
+        printf '%s\n' '{"deployments":[
+          {"osname":"fedora","version":"44.2","checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","serial":0,"booted":true},
+          {"osname":"other","version":"44.1","checksum":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","serial":1},
+          {"osname":"fedora","version":"44.3","checksum":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serial":0,"staged":true}
+        ]}' ;;
+    deployments|atomic)
         printf '%s\n' '{"deployments":[
           {"osname":"fedora","version":"44.2","checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","serial":0,"booted":true},
           {"osname":"fedora","version":"44.1","checksum":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","serial":1}

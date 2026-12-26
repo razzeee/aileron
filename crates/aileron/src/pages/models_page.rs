@@ -3741,6 +3741,7 @@ mod tests {
             can_check_updates: None,
             can_recover_source: None,
             runtime_missing: None,
+            installed_candidate_variants: None,
             profile_id: profile_id.to_string(),
             model_id: profile_id.to_string(),
             runtime_id: "llm-vision-whisper".to_string(),

@@ -18,7 +18,7 @@ mod storage;
 mod terminal;
 mod verification;
 
-use aileron_portal_client::{Client, ModelPortal};
+use aileron_portal_client::ModelPortal;
 use report::text;
 use std::{env, io, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -49,12 +49,9 @@ fn ai_availability() -> &'static str {
     };
     runtime.block_on(async {
         let query = async {
-            let client = Client::connect().await?;
+            let client = portal::registered().await?;
             client
-                .register_host_app("io.github.razzeee.aileron.Assist")
-                .await?;
-            client
-                .get_use_case_availability(ModelPortal::Language, "language.analyze")
+                .get_use_case_availability(ModelPortal::Language, portal::TASK)
                 .await
         };
         match tokio::time::timeout(Duration::from_secs(2), query).await {
@@ -166,6 +163,19 @@ fn assess(
     }
     if name != "services" {
         checks.push(storage::check(&result));
+    }
+    if name == "all" {
+        for check in ["boot", "graphics"] {
+            checks.push(report::Check::skipped(
+                check,
+                &format!(
+                    "Journal approval required. Run aileron-assist check {check} interactively."
+                ),
+            ));
+        }
+        if options.full {
+            checks.push(report::Check::skipped("packages", "DNF history requires approval. Run aileron-assist check boot --full interactively."));
+        }
     }
     let ai = options.ai();
     let interactive = (name == "default" || question.is_some()) && !options.json;

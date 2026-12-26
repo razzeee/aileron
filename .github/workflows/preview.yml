@@ -27,7 +27,8 @@ jobs:
           cargo build --locked --release -p aileron -p aileronctl -p aileron-assist -p aileron-daemon
           sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER"
           dnf install -y ./target/preview/rpmbuild/RPMS/x86_64/*.rpm
-          rpm -V aileron
+          rpm -V aileron aileron-daemon aileron-assist
+          test "$(stat -c '%U:%G:%a' /usr/libexec/aileron-assist-journal)" = root:root:755
       - name: Build pinned portal using Fedora's helper and data paths
         run: |
           meson setup target/xdp xdg-desktop-portal --prefix=/usr --buildtype=release \
@@ -94,6 +95,6 @@ jobs:
           guide="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/testing-preview.md"
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --draft --prerelease --latest=false --title "Fedora 45 x86_64 preview ${tag#preview-}" \
-            --notes "Download all three files and follow the [Fedora tester guide]($guide)." \
+            --notes "Download the RPMs, portal and demo and follow the [Fedora tester guide]($guide)." \
             dist/aileron-*.x86_64.rpm dist/xdg-desktop-portal dist/aileron-demo.flatpak
-          echo "Test the three draft attachments in a clean login using the [tester guide]($guide). After the summary succeeds and you restore the stock portal, select **Publish release** on the draft." >> "$GITHUB_STEP_SUMMARY"
+          echo "Test the draft attachments in a clean login using the [tester guide]($guide). After the summary succeeds and you restore the stock portal, select **Publish release** on the draft." >> "$GITHUB_STEP_SUMMARY"

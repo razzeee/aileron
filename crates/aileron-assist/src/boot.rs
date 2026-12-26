@@ -24,6 +24,79 @@ pub struct Boot {
     pub dates: String,
 }
 
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Comparison {
+    pub affected: String,
+    pub working: Option<String>,
+    pub failed: Vec<String>,
+    pub working_failed: Vec<String>,
+    pub incomplete: bool,
+    pub transactions: Vec<u64>,
+    pub deployments: Vec<(String, String)>,
+}
+
+impl Comparison {
+    fn record(&mut self, excerpt: &Excerpt, working: bool) {
+        let names = if working {
+            &mut self.working_failed
+        } else {
+            &mut self.failed
+        };
+        names.extend(
+            excerpt
+                .units
+                .iter()
+                .filter(|name| crate::history::unit_name(name))
+                .cloned(),
+        );
+        self.incomplete |= excerpt.partial || names.len() != excerpt.units.len();
+    }
+
+    pub fn summary(&self, share: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut aliases = std::collections::BTreeMap::new();
+        for (role, alias, id, units) in [
+            ("Affected", "[A]", Some(&self.affected), &self.failed),
+            (
+                "Working",
+                "[W]",
+                self.working.as_ref(),
+                &self.working_failed,
+            ),
+        ] {
+            let Some(id) = id else { continue };
+            let identity = if share { alias } else { id.as_str() };
+            lines.push(format!(
+                "{role} boot {identity}: {} identified unit failures in the journal sample.",
+                units.len()
+            ));
+            for name in units {
+                let next = aliases.len() + 1;
+                let name = if share {
+                    format!("[unit {}]", aliases.entry(name).or_insert(next))
+                } else {
+                    name.clone()
+                };
+                lines.push(format!("{role} journal failure: {name}"));
+            }
+            if let Some((_, checksum)) = self.deployments.iter().find(|(boot, _)| boot == id) {
+                lines.push(format!("{role} deployment: {checksum}"));
+            }
+        }
+        for id in &self.transactions {
+            lines.push(format!(
+                "DNF history: transaction {id} reviewed. Timing alone cannot establish cause."
+            ));
+        }
+        if self.incomplete {
+            lines.push("Boot comparison incomplete. Some evidence is missing.".into());
+        }
+        lines.push("Pending: verify the affected failures after reboot. Cause unknown.".into());
+        lines
+    }
+}
+
 impl Boot {
     pub fn entries(&self, matches: &[&str], out: &mut Console) -> Result<Vec<Entry>, String> {
         self.filtered_entries(matches, None, out)
@@ -189,6 +262,12 @@ pub fn protected(
             "System authorization cancelled, denied or unavailable."
         )?,
         Ok(_) => writeln!(out, "No protected entries available for this read.")?,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            writeln!(out, "System authorization timed out.")?
+        }
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            writeln!(out, "System authorization cancelled.")?
+        }
         Err(_) => writeln!(out, "System authorization unavailable.")?,
     }
     Ok(None)
@@ -291,6 +370,7 @@ pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
         options.full,
         &mut io::stdin().lock(),
         &mut out,
+        &mut None,
     )
 }
 
@@ -299,14 +379,17 @@ pub fn compare(
     full: bool,
     input: &mut impl BufRead,
     out: &mut Console,
+    comparison: &mut Option<Comparison>,
 ) -> io::Result<ExitCode> {
     with_selection(
         selector,
         input,
         out,
         "Read local rpm-ostree status. For each selected boot, compare the last 20 visible system journal errors and unit failures and the last 20 OSTree root preparation entries. Messages may be private.",
-        true,
-        |input, out, affected, working| compare_failures(input, out, affected, working, full),
+        Some(comparison),
+        |input, out, affected, working, result| {
+            compare_failures(input, out, affected, working, full, result)
+        },
     )
 }
 
@@ -322,8 +405,8 @@ pub fn with_boots(
         input,
         out,
         scope,
-        false,
-        |_, out, affected, working| check(out, affected, working),
+        None,
+        |_, out, affected, working, _| check(out, affected, working),
     )
 }
 
@@ -332,8 +415,14 @@ fn with_selection<R: BufRead>(
     input: &mut R,
     out: &mut Console,
     scope: &str,
-    allow_protected_failures: bool,
-    check: impl FnOnce(&mut R, &mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
+    comparison: Option<&mut Option<Comparison>>,
+    check: impl FnOnce(
+        &mut R,
+        &mut Console,
+        &Boot,
+        Option<&Boot>,
+        &mut Comparison,
+    ) -> io::Result<ExitCode>,
 ) -> io::Result<ExitCode> {
     writeln!(
         out,
@@ -351,9 +440,9 @@ fn with_selection<R: BufRead>(
         }
     };
     if boots.is_empty() {
-        if !allow_protected_failures {
+        let Some(comparison) = comparison else {
             return incomplete(out, "No boot history available.");
-        }
+        };
         let id = match selector {
             Some("0") | None => report::current_boot().map(|id| id.replace('-', "")),
             Some(id) if valid_id(id) => Some(id.to_ascii_lowercase()),
@@ -373,6 +462,13 @@ fn with_selection<R: BufRead>(
             return incomplete(out, "No entries read.");
         };
         let excerpt = display(out, entries)?;
+        let mut result = Comparison {
+            affected: id,
+            incomplete: true,
+            ..Default::default()
+        };
+        result.record(&excerpt, false);
+        *comparison = Some(result);
         writeln!(
             out,
             "Boot comparison unavailable. Timing alone cannot prove a cause."
@@ -416,7 +512,18 @@ fn with_selection<R: BufRead>(
     if !approve(input, out)? {
         return incomplete(out, "Declined. No journal entries read.");
     }
-    check(input, out, affected, working)
+    let mut result = Comparison {
+        affected: affected.id.clone(),
+        working: working.map(|b| b.id.clone()),
+        ..Default::default()
+    };
+    let code = check(input, out, affected, working, &mut result)?;
+    if let Some(comparison) = comparison
+        && !out.stopped()
+    {
+        *comparison = Some(result);
+    }
+    Ok(code)
 }
 
 fn compare_failures(
@@ -425,18 +532,25 @@ fn compare_failures(
     affected: &Boot,
     working: Option<&Boot>,
     full: bool,
+    result: &mut Comparison,
 ) -> io::Result<ExitCode> {
-    let mut missing = crate::deployments::compare(out, affected, working)?;
+    let mut missing = crate::deployments::compare(out, affected, working, &mut result.deployments)?;
     if out.stopped() {
         return incomplete(out, "Check stopped.");
     }
     let failures = show(input, out, "Affected", affected)?;
+    if let Some(sample) = &failures {
+        result.record(sample, false);
+    }
     if out.stopped() {
         return incomplete(out, "Check stopped.");
     }
     missing |= failures.as_ref().is_none_or(|f| f.partial);
     if let Some(boot) = working {
         let previous = show(input, out, "Working", boot)?;
+        if let Some(sample) = &previous {
+            result.record(sample, true);
+        }
         if out.stopped() {
             return incomplete(out, "Check stopped.");
         }
@@ -480,8 +594,10 @@ fn compare_failures(
             affected,
             excerpt.event,
             &excerpt.units,
+            &mut result.transactions,
         )?;
     }
+    result.incomplete |= missing;
     Ok(if failures.is_some_and(|f| !f.units.is_empty()) {
         ExitCode::FAILURE
     } else if missing {

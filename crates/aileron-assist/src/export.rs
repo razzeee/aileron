@@ -17,11 +17,13 @@ pub fn run() -> ExitCode {
         return ExitCode::from(2);
     }
     let report = services::check();
+    let checks = [crate::storage::check(&report)];
     match save(
         &mut io::stdin().lock(),
         &mut Console::plain(),
         report.as_ref().ok(),
         &Investigation::default(),
+        &checks,
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -48,6 +50,7 @@ fn excerpts(
     for (index, (category, entries)) in investigation.evidence.iter().enumerate() {
         let Ok(entries) = entries else { continue };
         let source = match category {
+            Category::Omitted => continue,
             Category::BootErrors => "boot errors".to_owned(),
             Category::UnitJournal(name) => report
                 .and_then(|r| r.failed.iter().position(|u| u.name == *name))
@@ -87,20 +90,21 @@ pub fn save(
     out: &mut Console,
     report: Option<&Report>,
     investigation: &Investigation<'_>,
+    checks: &[crate::report::Check],
 ) -> io::Result<()> {
     writeln!(
         out,
         "Automatic redaction can miss sensitive data. Review before sharing. Nothing is uploaded."
     )?;
     let excerpts = excerpts(input, out, report, investigation)?;
-    let mut preview = render(report, investigation, &excerpts, false);
+    let mut preview = render(report, investigation, &excerpts, false, checks);
     writeln!(out, "\n{preview}")?;
     let mut destination = out.ask(
         input,
         "New file (hide to omit unit names, blank to cancel):",
     )?;
     if destination.as_deref() == Some("hide") {
-        preview = render(report, investigation, &excerpts, true);
+        preview = render(report, investigation, &excerpts, true, checks);
         writeln!(out, "\n{preview}")?;
         destination = out.ask(input, "New file (blank to cancel):")?;
     }
@@ -126,10 +130,22 @@ fn render(
     investigation: &Investigation<'_>,
     excerpts: &str,
     hide_names: bool,
+    checks: &[crate::report::Check],
 ) -> String {
     let mut facts = String::new();
     let mut hypotheses = String::new();
     let mut skipped = String::new();
+    for check in checks.iter().filter(|c| c.name != "services") {
+        facts.push_str(&format!(
+            "{}: {}. Evidence: {}.\n",
+            check.name,
+            check.outcome.label(),
+            check.evidence.join(", ")
+        ));
+        if !check.gaps.is_empty() {
+            skipped.push_str(&format!("{} coverage incomplete.\n", check.name));
+        }
+    }
     if let Some(report) = report {
         for (index, unit) in report.failed.iter().enumerate() {
             let id = index + 1;
@@ -168,12 +184,22 @@ fn render(
         skipped.push_str("Service checks unavailable.\n");
     }
     if investigation.evidence.is_empty() {
-        skipped.push_str("Journal not checked.\n");
+        skipped.push_str("Current journal not checked.\n");
     }
     for (i, (_, entries)) in investigation.evidence.iter().enumerate() {
         if entries.is_err() {
             skipped.push_str(&format!("Journal [J{}] unavailable.\n", i + 1));
         }
+    }
+    for comparison in investigation.prior.iter().chain(&investigation.comparison) {
+        facts.push_str("\nSelected boots\n");
+        facts.push_str(&comparison.summary(true).join("\n"));
+        facts.push('\n');
+    }
+    if !investigation.recovery_export.is_empty() {
+        facts.push_str("\nRecovery verification\n");
+        facts.push_str(&investigation.recovery_export.join("\n"));
+        facts.push_str("\nThe cause and whether the fix will last remain unknown.\n");
     }
     for section in [&mut facts, &mut hypotheses, &mut skipped] {
         if section.is_empty() {

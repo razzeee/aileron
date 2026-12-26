@@ -9,6 +9,16 @@ use std::{
 const LIMIT: u64 = 65536;
 
 fn input() -> Result<String, String> {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = send.send(read_input());
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .map_err(|_| "Timed out waiting for the end of stdin.")?
+}
+
+fn read_input() -> Result<String, String> {
     let mut bytes = Vec::new();
     let size = io::stdin()
         .take(LIMIT + 1)

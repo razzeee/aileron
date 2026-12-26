@@ -43,7 +43,11 @@ fn installed() -> Option<Status> {
     if !output.status.success() {
         return None;
     }
-    let Status { mut deployments } = serde_json::from_slice(&output.stdout).ok()?;
+    parse(&output.stdout)
+}
+
+fn parse(data: &[u8]) -> Option<Status> {
+    let Status { mut deployments } = serde_json::from_slice(data).ok()?;
     let mut active = deployments.iter().filter(|d| d.booted);
     let booted = active.next()?;
     if active.next().is_some() || booted.staged || booted.osname.is_empty() {
@@ -57,7 +61,19 @@ fn installed() -> Option<Status> {
         .then_some(Status { deployments })
 }
 
-pub fn compare(out: &mut Console, affected: &Boot, working: Option<&Boot>) -> io::Result<bool> {
+pub fn rollback(data: &str) -> Option<String> {
+    let status = parse(data.as_bytes())?;
+    let mut deployments = status.deployments.iter();
+    deployments.find(|d| d.booted)?;
+    deployments.find(|d| !d.staged).map(Deployment::label)
+}
+
+pub fn compare(
+    out: &mut Console,
+    affected: &Boot,
+    working: Option<&Boot>,
+    recorded: &mut Vec<(String, String)>,
+) -> io::Result<bool> {
     let Some(status) = installed() else {
         writeln!(out, "Local rpm-ostree deployment metadata unavailable.")?;
         return Ok(false);
@@ -81,6 +97,10 @@ pub fn compare(out: &mut Console, affected: &Boot, working: Option<&Boot>) -> io
     for (role, boot) in [("Affected", Some(affected)), ("Working", working)] {
         let Some(boot) = boot else { continue };
         if let Some(deployment) = status.recorded(boot, out) {
+            recorded.push((
+                boot.id.clone(),
+                format!("{}.{}", deployment.checksum, deployment.serial),
+            ));
             writeln!(
                 out,
                 "{role} deployment: {} (OSTree root for {})",
