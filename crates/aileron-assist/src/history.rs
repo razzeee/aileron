@@ -54,6 +54,14 @@ fn unit_name(name: &str) -> bool {
 }
 
 impl Snapshot {
+    pub fn failed_units(&self) -> impl Iterator<Item = &str> {
+        self.findings.iter().filter_map(|finding| {
+            finding
+                .strip_prefix("Failed: ")
+                .filter(|name| unit_name(name))
+        })
+    }
+
     pub fn capture(
         assessment: &Assessment,
         report: Option<&Report>,
@@ -192,7 +200,7 @@ fn store(record: &Record) -> io::Result<()> {
     Ok(())
 }
 
-fn confirmed(input: &mut impl BufRead, out: &mut Console, label: &str) -> io::Result<bool> {
+pub fn confirmed(input: &mut impl BufRead, out: &mut Console, label: &str) -> io::Result<bool> {
     Ok(matches!(
         out.ask(input, label)?.as_deref(),
         Some("y" | "Y" | "yes" | "Yes")
@@ -358,19 +366,8 @@ pub fn run(resume: bool) -> io::Result<ExitCode> {
     for snapshot in &record.snapshots {
         snapshot.show(&mut out)?;
     }
-    let reply = prompt(
-        &mut input,
-        &mut out,
-        "Is the original symptom gone? [y/n/unsure]",
-    )?;
     drop(input);
     writeln!(out, "New observations")?;
-    match reply.as_deref() {
-        None => return Ok(ExitCode::SUCCESS),
-        Some("y" | "Y" | "yes") => writeln!(out, "Symptom cleared. The cause remains unknown.")?,
-        Some("n" | "N" | "no") => writeln!(out, "Symptom still present.")?,
-        _ => writeln!(out, "Symptom status unknown.")?,
-    }
     drop(out);
     crate::assess(
         crate::Options::default(),

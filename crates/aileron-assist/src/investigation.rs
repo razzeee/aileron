@@ -215,6 +215,18 @@ pub fn run(
     }
     let mut input = io::stdin().lock();
     let mut investigation = Investigation::default();
+    let verification = match earlier.first() {
+        Some(affected) => crate::verification::run(
+            &mut input,
+            out,
+            affected,
+            assessment,
+            report,
+            category,
+            &mut investigation,
+        )?,
+        None => Vec::new(),
+    };
     let mut chat = crate::followup::Chat::default();
     if let Some(report) = report {
         for (i, unit) in report.failed.iter().enumerate() {
@@ -262,7 +274,8 @@ pub fn run(
                 continue;
             }
             "save" => {
-                let snapshot = Snapshot::capture(assessment, report, category, &investigation);
+                let mut snapshot = Snapshot::capture(assessment, report, category, &investigation);
+                snapshot.findings.extend_from_slice(&verification);
                 history::save(&mut input, out, earlier, snapshot)?;
                 continue;
             }
