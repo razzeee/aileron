@@ -1,0 +1,6 @@
+#!/bin/sh
+[ "$1" = /etc/os-release ] || exit 1
+case "$FIXTURE" in
+    unsupported) echo ID=debian ;;
+    *) echo ID=fedora ;;
+esac

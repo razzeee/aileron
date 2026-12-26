@@ -222,7 +222,10 @@ pub fn run(
         }
     }
     writeln!(out, "Symptoms: b. Black screen   s. Startup stalled")?;
-    writeln!(out, "Type boot to compare two boots.")?;
+    writeln!(
+        out,
+        "Type boot to compare two boots or boot --full to include Fedora package history."
+    )?;
     if !no_ai {
         writeln!(
             out,
@@ -263,8 +266,8 @@ pub fn run(
                 history::save(&mut input, out, earlier, snapshot)?;
                 continue;
             }
-            "boot" => {
-                let _ = crate::boot::compare(None, &mut input, out)?;
+            "boot" | "boot --full" => {
+                let _ = crate::boot::compare(None, answer == "boot --full", &mut input, out)?;
                 continue;
             }
             "log" => {

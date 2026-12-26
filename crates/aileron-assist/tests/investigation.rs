@@ -328,6 +328,57 @@ fn select_dates_before_allowing_entries() {
 }
 
 #[test]
+fn package_history_is_skipped_in_json() {
+    let output = assist()
+        .args(["check", "boot", "--full", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["name"] == "packages" && check["outcome"] == "skipped")
+    );
+}
+
+#[test]
+fn package_history_compares_selected_boots_only_with_approval() {
+    let args = ["check", "boot", "--previous", "--full"];
+    let declined = session(&args, "y\n-3\ny\nn\n", "healthy", 1);
+    assert!(!declined.contains("READ dnf5"));
+    let output = session(&args, "y\n-3\ny\ny\n", "healthy", 1);
+    assert!(output.contains("Upgrade gdm-49-2.fc45.x86_64"), "{output}");
+    assert!(output.contains("Replaced gdm-49-1.fc45.x86_64"));
+    assert!(output.contains("name matches failed gdm.service"));
+    assert!(output.contains("Install game-1-1.noarch\r\n"));
+    assert!(output.contains("2026-12-02 22:20:10 UTC"));
+    assert!(output.contains("Timing alone cannot prove"));
+    for absent in ["old-1", "later-1", "private argument"] {
+        assert!(!output.contains(absent), "{output}");
+    }
+    let guided = conversation(&["black screen"], "boot --full\ny\n-1\n-3\ny\ny\nq\n");
+    assert!(guided.contains("Upgrade gdm-49-2.fc45.x86_64"));
+}
+
+#[test]
+fn package_history_reports_gaps_without_claiming_an_update_completed() {
+    let args = ["check", "boot", "--full"];
+    let unsupported = session(&args, "y\n-3\ny\ny\n", "unsupported", 3);
+    assert!(unsupported.contains("traditional Fedora"));
+    assert!(!unsupported.contains("READ dnf5"));
+    let missing = session(&args, "y\n-3\ny\ny\n", "unavailable", 3);
+    assert!(missing.contains("DNF5 history unavailable"));
+    let incomplete = session(&args, "y\n-3\ny\ny\n", "incomplete", 3);
+    assert!(incomplete.contains("clock"));
+    assert!(incomplete.contains("Started"));
+    assert!(incomplete.contains("completion unknown"));
+    assert!(incomplete.contains("kernel-7-1.fc45.x86_64"));
+}
+
+#[test]
 fn compare_previous_failure_with_the_working_boot_despite_healthy_live_services() {
     let output = session(&["check", "boot", "--previous"], "y\n-3\ny\n", "healthy", 1);
     let reads: Vec<_> = output.lines().filter(|l| l.starts_with("READ ")).collect();
