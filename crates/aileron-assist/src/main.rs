@@ -11,6 +11,7 @@ mod packages;
 mod portal;
 mod prepare;
 mod report;
+mod scope;
 mod services;
 mod storage;
 mod terminal;

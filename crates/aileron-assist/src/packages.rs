@@ -1,4 +1,4 @@
-use crate::{boot::Boot, command, investigation::prompt, text};
+use crate::{boot::Boot, command, terminal::Console, text};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::Deserialize;
 use std::{
@@ -78,17 +78,17 @@ fn first_record(boot: &Boot) -> Option<DateTime<Utc>> {
 
 pub fn compare(
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    out: &mut Console,
     working: Option<&Boot>,
     affected: &Boot,
     event: DateTime<Utc>,
     units: &BTreeSet<String>,
 ) -> io::Result<bool> {
-    let reply = prompt(
-        input,
+    writeln!(
         out,
-        "Check local Fedora edition and read the last 5 DNF5 transactions offline (64 KiB, including user and command details) for package changes? [y/N]",
+        "Check the local Fedora edition and read up to 5 recent DNF5 transactions offline. The 64 KiB limit includes user and command details."
     )?;
+    let reply = out.ask(input, "Allow package history access? [y/N]")?;
     if !matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")) {
         writeln!(out, "Declined. No package history read.")?;
         return Ok(false);

@@ -25,7 +25,7 @@ pub fn run(options: Options) -> io::Result<ExitCode> {
         &mut io::stdin().lock(),
         &mut out,
         "Read up to 20 recent system journal entries per category per selected boot: kernel version, graphics modules and display manager startup. Messages may be private.",
-        |_, out, affected, working| compare(out, affected, working),
+        compare,
     )
 }
 
