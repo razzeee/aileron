@@ -1,6 +1,7 @@
 mod analyze;
 mod baseline;
 mod command;
+mod export;
 mod investigation;
 mod portal;
 mod services;
@@ -37,11 +38,14 @@ fn main() -> ExitCode {
     {
         return baseline::run(action);
     }
+    if args == ["export"] {
+        return export::run();
+    }
     let question = investigation::question(&args);
     let storage_only = args == ["check", "storage"];
     if !args.is_empty() && args != ["check", "services"] && !storage_only && question.is_none() {
         eprintln!(
-            "Usage: aileron-assist [check services | check storage | analyze [QUESTION] | baseline save|compare|remove | [--] QUESTION]"
+            "Usage: aileron-assist [check services | check storage | analyze [QUESTION] | baseline save|compare|remove | export | [--] QUESTION]"
         );
         return ExitCode::from(2);
     }
