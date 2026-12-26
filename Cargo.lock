@@ -44,6 +44,12 @@ dependencies = [
 [[package]]
 name = "aileron-assist"
 version = "0.1.0"
+dependencies = [
+ "aileron-portal-client",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "aileron-daemon"
