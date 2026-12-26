@@ -1,6 +1,25 @@
 use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
 #[test]
+fn disabled_ai_never_offers_to_send_evidence() {
+    let output = conversation(&["--no-ai", "black screen"], "ask Why?\ny\n2\nq\n");
+    assert!(output.contains("AI disabled"));
+    assert!(!output.contains("Model input") && !output.contains("Answer incomplete"));
+    assert!(output.contains("Observed: systemd reports that dbus.service failed."));
+}
+
+#[test]
+fn review_redacted_evidence_before_asking_and_keep_investigating_offline() {
+    let output = conversation(&["black screen"], "log\ny\nask Why?\ny\n2\nq\n");
+    let preview = output.split_once("Model input").unwrap().1;
+    assert!(preview.contains("Last 20 visible"));
+    assert!(preview.contains("Permission denied") && preview.contains("[redacted]"));
+    assert!(!preview.contains("secret123") && !preview.contains('\x1b'));
+    let after = preview.split_once("Answer incomplete").unwrap().1;
+    assert!(after.contains("Observed: systemd reports that dbus.service failed."));
+}
+
+#[test]
 fn export_can_hide_unit_names_and_retry_after_failed_writes() {
     let dir = std::env::temp_dir().join(format!("assist-retry-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();

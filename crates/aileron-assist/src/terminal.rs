@@ -27,6 +27,19 @@ impl Write for Console {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if let Some(contents) = &self.screen {
+            let (width, height) = terminal::size()?;
+            let transcript = String::from_utf8_lossy(contents);
+            let rows = wrap(&transcript, width.saturating_sub(1).max(2).into());
+            let start = rows.len().saturating_sub(height.saturating_sub(1).into());
+            queue!(self.stdout, MoveTo(0, 0), Clear(ClearType::All))?;
+            for (index, row) in rows[start..].iter().enumerate() {
+                queue!(self.stdout, MoveTo(0, index as u16))?;
+                write!(self.stdout, "{row}")?;
+            }
+            queue!(self.stdout, MoveTo(0, height.saturating_sub(1)))?;
+            write!(self.stdout, "Esc: stop")?;
+        }
         self.stdout.flush()
     }
 }
@@ -93,7 +106,7 @@ impl Console {
             )?;
         }
         crate::command::run_until(command, Instant::now() + Duration::from_secs(2), || {
-            self.stopped = self.cancelled()?;
+            self.stopped = self.screen.is_some() && Self::cancelled()?;
             Ok(self.stopped)
         })
     }
@@ -102,9 +115,21 @@ impl Console {
         self.stopped
     }
 
-    fn cancelled(&self) -> io::Result<bool> {
-        if self.screen.is_some()
-            && event::poll(Duration::ZERO)?
+    pub fn interrupt(&self) -> impl Future<Output = io::Result<()>> + use<> {
+        let screen = self.screen.is_some();
+        async move {
+            if !screen {
+                return tokio::signal::ctrl_c().await;
+            }
+            while !Self::cancelled()? {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(())
+        }
+    }
+
+    fn cancelled() -> io::Result<bool> {
+        if event::poll(Duration::ZERO)?
             && let Event::Key(key) = event::read()?
         {
             return Ok(key.code == KeyCode::Esc
