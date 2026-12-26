@@ -42,6 +42,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aileron-assist"
+version = "0.1.0"
+
+[[package]]
 name = "aileron-daemon"
 version = "0.1.0"
 dependencies = [
