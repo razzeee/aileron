@@ -24,12 +24,26 @@ pub struct Boot {
 
 impl Boot {
     pub fn entries(&self, matches: &[&str], out: &mut Console) -> Result<Vec<Entry>, String> {
+        self.filtered_entries(matches, None, out)
+    }
+
+    pub fn filtered_entries(
+        &self,
+        matches: &[&str],
+        pattern: Option<&'static str>,
+        out: &mut Console,
+    ) -> Result<Vec<Entry>, String> {
         let scope = format!("--boot={}", self.id);
         let mut args = vec![
             &scope[..],
             "--output=json",
             "--output-fields=MESSAGE,_PID,MESSAGE_ID,UNIT,_BOOT_ID",
         ];
+        let grep;
+        if let Some(pattern) = pattern {
+            grep = format!("--grep={pattern}");
+            args.push(&grep);
+        }
         for field in matches {
             if *field != "+" && (field.starts_with('-') || !field.contains('=')) {
                 return Err("Invalid journal filter.".into());
@@ -208,6 +222,22 @@ pub fn compare(
     input: &mut impl BufRead,
     out: &mut Console,
 ) -> io::Result<ExitCode> {
+    with_boots(
+        selector,
+        input,
+        out,
+        "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private.",
+        compare_failures,
+    )
+}
+
+pub fn with_boots(
+    selector: Option<&str>,
+    input: &mut impl BufRead,
+    out: &mut Console,
+    scope: &str,
+    check: impl FnOnce(&mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
+) -> io::Result<ExitCode> {
     writeln!(
         out,
         "Local journal: list dates and IDs for up to 20 recent boots to select a comparison."
@@ -249,13 +279,18 @@ pub fn compare(
         writeln!(out, "Working: {}", boot.label())?;
         Some(boot)
     };
-    writeln!(
-        out,
-        "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private."
-    )?;
+    writeln!(out, "{scope}")?;
     if !approve(input, out)? {
         return incomplete(out, "Declined. No journal entries read.");
     }
+    check(out, affected, working)
+}
+
+fn compare_failures(
+    out: &mut Console,
+    affected: &Boot,
+    working: Option<&Boot>,
+) -> io::Result<ExitCode> {
     let failures = show(out, "Affected", affected)?;
     if out.stopped() {
         return incomplete(out, "Check stopped.");

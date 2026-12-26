@@ -152,6 +152,91 @@ fn json_skips_historical_journal_without_claiming_the_live_boot() {
 }
 
 #[test]
+fn graphics_compares_the_selected_boot_with_the_last_working_driver() {
+    let output = session(
+        &["check", "graphics"],
+        "y\n0\n-3\ny\n",
+        "graphics-missing",
+        1,
+    );
+    for evidence in [
+        "Linux version 6.12",
+        "Linux version 6.13",
+        "Initialized nvidia-drm",
+        "Started gdm.service",
+        "Module nvidia not found",
+        "Missing graphics module",
+        "modinfo",
+    ] {
+        assert!(output.contains(evidence), "{output}");
+    }
+    assert!(!output.contains("--boot=cccc"));
+}
+
+#[test]
+fn graphics_reports_a_rejected_module_key() {
+    let output = session(
+        &["check", "graphics"],
+        "y\n0\n\ny\n",
+        "graphics-rejected",
+        1,
+    );
+    assert!(output.contains("Signature rejection"), "{output}");
+    assert!(output.contains("modinfo -F signer"));
+    assert!(!output.contains("Missing graphics module"));
+}
+
+#[test]
+fn graphics_orders_driver_initialization_and_display_manager_failure() {
+    let output = session(
+        &["check", "graphics"],
+        "y\n0\n-3\ny\n",
+        "graphics-desktop",
+        1,
+    );
+    assert!(
+        output.contains("Display manager failed after graphics driver initialization"),
+        "{output}"
+    );
+    assert!(output.contains("journalctl -b dddddddddddddddddddddddddddddddd -u gdm.service"));
+}
+
+#[test]
+fn graphics_does_not_blame_a_newer_kernel() {
+    let output = session(
+        &["check", "graphics"],
+        "y\n0\n-3\ny\n",
+        "graphics-incomplete",
+        3,
+    );
+    assert!(output.contains("Linux version 6.13"));
+    assert!(output.contains("Cannot distinguish"), "{output}");
+    assert!(!output.contains("Missing graphics module"));
+    let started = session(
+        &["check", "graphics"],
+        "y\n0\n-3\ny\n",
+        "graphics-started",
+        0,
+    );
+    assert!(started.contains("Started gdm.service"));
+}
+
+#[test]
+fn graphics_requires_approval_before_reading_the_journal() {
+    let declined = session(&["check", "graphics"], "n\n", "graphics-missing", 3);
+    assert!(!declined.contains("READ "));
+    let output = session(
+        &["check", "graphics", "--json", "--no-ai"],
+        "",
+        "graphics-missing",
+        3,
+    );
+    let report: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(report["checks"][0]["outcome"], "skipped");
+    assert!(report["boot_id"].is_null());
+}
+
+#[test]
 fn boot_history_requires_approval() {
     let output = session(&["check", "boot"], "n\n", "healthy", 3);
     assert!(output.contains("Declined"));
