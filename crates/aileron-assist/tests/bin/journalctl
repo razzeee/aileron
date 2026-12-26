@@ -1,3 +1,4 @@
 #!/bin/sh
 printf 'READ %s\n' "$*" >> "$READS"
 printf 'Dec 01 10:00:00 host gdm: \033[31mStartup failed\033[0m\n'
+printf 'Dec 01 10:01:00 laptop gdm: Permission denied /home/alice token=secret123 alice@example.org 192.0.2.1 Authorization: Bearer abcdef\n'

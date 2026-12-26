@@ -170,11 +170,17 @@ pub fn run(out: &mut impl Write, initial: Option<&str>, report: Option<&Report>)
     while let Some(answer) = prompt(
         &mut input,
         out,
-        "Finding number, symptom, question, log or q to quit:",
+        "Finding number, symptom, question, log, export or q to quit:",
     )? {
         let question = match answer.as_str() {
             "q" | "quit" => break,
             "" => continue,
+            "export" => {
+                if let Err(error) = crate::export::save(&mut input, out, report, &investigation) {
+                    writeln!(out, "Cannot export report: {error}")?;
+                }
+                continue;
+            }
             "log" => {
                 investigation.inspect(category, &mut input, out)?;
                 continue;

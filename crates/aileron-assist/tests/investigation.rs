@@ -1,4 +1,91 @@
-use std::process::Command;
+use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+#[test]
+fn export_can_hide_unit_names_and_retry_after_failed_writes() {
+    let dir = std::env::temp_dir().join(format!("assist-retry-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let existing = dir.join("existing");
+    fs::write(&existing, "original").unwrap();
+    let output = conversation(
+        &[],
+        &format!(
+            "export\n{}\ny\nexport\n{}/missing/file\ny\nexport\nhide\n{}/report\ny\nq\n",
+            existing.display(),
+            dir.display(),
+            dir.display()
+        ),
+    );
+    assert_eq!(
+        output.matches("Cannot export report").count(),
+        2,
+        "{output}"
+    );
+    assert_eq!(fs::read_to_string(existing).unwrap(), "original");
+    let report = fs::read_to_string(dir.join("report")).unwrap();
+    fs::remove_dir_all(dir).unwrap();
+    assert!(!report.contains("gdm.service"));
+    assert!(report.contains("[2] may have blocked [1]"));
+}
+
+#[test]
+fn active_export_requires_separate_approval_for_sanitized_excerpts() {
+    let path = std::env::temp_dir().join(format!("assist-active-{}", std::process::id()));
+    for (answer, included) in [("n", false), ("y", true)] {
+        let output = conversation(
+            &["black screen"],
+            &format!("log\ny\nexport\n{answer}\n{}\ny\nq\n", path.display()),
+        );
+        assert_eq!(output.matches("READ ").count(), 1);
+        let report = fs::read_to_string(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            report.contains("[J1:2] [1] [redacted] Permission denied"),
+            included,
+            "{report}"
+        );
+        for secret in [
+            "alice",
+            "laptop",
+            "secret123",
+            "abcdef",
+            "192.0.2.1",
+            "/home",
+            "\x1b",
+        ] {
+            assert!(!report.contains(secret), "{report}");
+        }
+    }
+}
+
+#[test]
+fn export_writes_only_the_confirmed_preview() {
+    let path = std::env::temp_dir().join(format!("assist-report-{}", std::process::id()));
+    let destination = path.display();
+    let cancelled = conversation(&["export"], &format!("{destination}\nn\n"));
+    assert!(!path.exists());
+    assert!(cancelled.contains("Cancelled"), "{cancelled}");
+
+    let output = conversation(&["export"], &format!("{destination}\ny\n"));
+    let report = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::remove_file(path).unwrap();
+    assert!(output.replace("\r\n", "\n").contains(&report));
+    assert!(report.contains("[1] gdm.service failed"));
+    assert!(report.contains("[2] may have blocked [1]"));
+    for heading in [
+        "Observed facts",
+        "Approved excerpts",
+        "Hypotheses",
+        "Skipped checks",
+        "Open questions",
+    ] {
+        assert!(report.contains(heading), "{report}");
+    }
+    assert!(!output.contains("READ "));
+}
 
 fn conversation(args: &[&str], replies: &str) -> String {
     let result = Command::new("python3")
@@ -13,7 +100,7 @@ with tempfile.TemporaryDirectory() as directory:
     with subprocess.Popen(sys.argv[3:], stdin=slave, stdout=slave, env=env) as child:
         os.write(master, sys.argv[2].encode())
         try:
-            assert child.wait(timeout=5) == 1
+            assert child.wait(timeout=5) == (0 if sys.argv[4:] == ['export'] else 1)
         finally:
             child.kill()
     os.close(slave)
