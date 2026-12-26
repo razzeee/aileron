@@ -3,6 +3,7 @@ mod command;
 mod investigation;
 mod report;
 mod services;
+mod storage;
 
 use aileron_portal_client::{Client, ModelPortal};
 use report::text;
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
     }
     let mut options = Options::default();
     if let Some(question) = investigation::question(&args) {
-        return assess(options, true, Some(question)).unwrap_or_else(report::write_error);
+        return assess(options, "services", Some(question)).unwrap_or_else(report::write_error);
     }
     let mut command = Vec::new();
     for arg in &args {
@@ -67,26 +68,30 @@ fn main() -> ExitCode {
         }
     }
     match command.as_slice() {
-        [] | ["check", "services" | "all"] => {
-            assess(options, command.is_empty(), None).unwrap_or_else(report::write_error)
-        }
-        _ => report::usage(),
+        [] => assess(options, "default", None),
+        ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None),
+        _ => return report::usage(),
     }
+    .unwrap_or_else(report::write_error)
 }
 
-fn assess(options: Options, default: bool, question: Option<&str>) -> io::Result<ExitCode> {
+fn assess(options: Options, name: &str, question: Option<&str>) -> io::Result<ExitCode> {
     let result = services::check();
-    let services = report::services(&result);
-    let failed = services.outcome == report::Outcome::Failure;
-    let mut checks = vec![services];
+    let mut checks = Vec::new();
+    if name != "storage" {
+        checks.push(report::services(&result));
+    }
     if options.full {
         checks.push(report::manager(services::manager_state()));
-        if failed {
+        if name != "storage" && result.as_ref().is_ok_and(|r| !r.failed.is_empty()) {
             checks.push(report::Check::skipped(
                 "service-journal",
                 "Reading failed units' journal entries requires authorization.",
             ));
         }
+    }
+    if name != "services" {
+        checks.push(storage::check(&result));
     }
     let ai = if options.no_ai {
         "disabled"
@@ -97,7 +102,7 @@ fn assess(options: Options, default: bool, question: Option<&str>) -> io::Result
     };
     let mut out = io::stdout().lock();
     let status = report::write(&mut out, checks, options.json, ai)?;
-    if default && !options.json {
+    if (name == "default" || question.is_some()) && !options.json {
         investigation::run(&mut out, question, result.as_ref().ok())?;
     }
     Ok(status)

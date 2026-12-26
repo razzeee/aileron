@@ -13,6 +13,25 @@ fn run(args: &[&str], fixture: &str, status: i32) -> Output {
 }
 
 #[test]
+fn named_storage_check_and_combined_reports_include_mount_evidence() {
+    for args in [
+        &["--json"][..],
+        &["check", "all", "--json"],
+        &["check", "storage", "--json"],
+    ] {
+        let output = run(args, "mount", 1);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let storage = checks.iter().find(|c| c["name"] == "storage").unwrap();
+        assert_eq!(storage["outcome"], "failure");
+        assert_eq!(
+            storage["findings"][0],
+            "Mount failed: /srv/data (srv-data.mount)"
+        );
+    }
+}
+
+#[test]
 fn full_assessment_skips_unauthorized_service_logs() {
     let output = run(&["--full", "--json"], "desktop", 1);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();

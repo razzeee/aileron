@@ -11,6 +11,12 @@ case "$FIXTURE:$1" in
     starting:show)
         [ "$*" = "show --system --no-pager --no-ask-password --property=SystemState --value" ] || exit 2
         printf 'starting\n' ;;
+    unreadable:list-units|malformed:list-units) exit 0 ;;
+    full:list-units) printf 'gdm.service loaded failed failed GNOME Display Manager\n' ;;
+    full:show) printf 'Id=gdm.service\nRequires=sysinit.target\n' ;;
+    mount:list-units) printf 'srv-data.mount loaded failed failed Data\n' ;;
+    mount:show)
+        printf 'Id=srv-data.mount\nRequires=system.slice\nWhere=/srv/data\nRequiredBy=backup.service local-fs.target\n' ;;
     slow:list-units) exec /bin/sleep 4 ;;
     denied:list-units)
         printf 'Failed to connect to bus: \033[31mPermission denied\033[0m\n' >&2

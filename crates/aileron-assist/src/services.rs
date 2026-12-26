@@ -4,6 +4,8 @@ use std::{collections::HashMap, process::Command};
 pub struct FailedUnit {
     pub name: String,
     pub requires: Option<String>,
+    pub mount_path: Option<String>,
+    pub required_by: Option<String>,
 }
 
 pub struct Report {
@@ -85,6 +87,8 @@ pub fn check() -> Result<Report, String> {
         report.failed.push(FailedUnit {
             name: name.into(),
             requires: None,
+            mount_path: None,
+            required_by: None,
         });
     }
     if !report.failed.is_empty()
@@ -98,18 +102,34 @@ pub fn check() -> Result<Report, String> {
 }
 
 fn dependencies(deadline: Instant, units: &mut [FailedUnit]) -> Result<(), String> {
-    let mut args = vec!["show", "--all", "--property=Id,Requires", "--"];
+    let properties = if units.iter().any(|unit| unit.name.ends_with(".mount")) {
+        "--property=Id,Requires,Where,RequiredBy"
+    } else {
+        "--property=Id,Requires"
+    };
+    let mut args = vec!["show", "--all", properties, "--"];
     args.extend(units.iter().map(|unit| unit.name.as_str()));
     let output = systemctl(deadline, &args)?;
     let mut requirements = HashMap::new();
     for block in output.split("\n\n") {
         let property = |key: &str| block.lines().find_map(|line| line.strip_prefix(key));
-        if let (Some(id), Some(names)) = (property("Id="), property("Requires=")) {
-            requirements.insert(id, names);
+        if let Some(id) = property("Id=") {
+            requirements.insert(
+                id,
+                (
+                    property("Requires="),
+                    property("Where="),
+                    property("RequiredBy="),
+                ),
+            );
         }
     }
     for unit in units.iter_mut() {
-        unit.requires = requirements.remove(unit.name.as_str()).map(str::to_owned);
+        if let Some((requires, path, required_by)) = requirements.remove(unit.name.as_str()) {
+            unit.requires = requires.map(str::to_owned);
+            unit.mount_path = path.map(str::to_owned);
+            unit.required_by = required_by.map(str::to_owned);
+        }
     }
     if units.iter().any(|unit| unit.requires.is_none()) {
         return Err("systemctl omitted required unit information.".into());
