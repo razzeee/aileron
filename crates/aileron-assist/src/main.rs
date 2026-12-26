@@ -2,6 +2,7 @@ mod analyze;
 mod baseline;
 mod boot;
 mod command;
+mod deployments;
 mod export;
 mod followup;
 mod graphics;

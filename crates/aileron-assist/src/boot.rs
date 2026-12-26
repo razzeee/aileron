@@ -226,7 +226,7 @@ pub fn compare(
         selector,
         input,
         out,
-        "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private.",
+        "Read local rpm-ostree status. For each selected boot, compare the last 20 visible system journal errors and unit failures and the last 20 OSTree root preparation entries. Messages may be private.",
         compare_failures,
     )
 }
@@ -291,11 +291,15 @@ fn compare_failures(
     affected: &Boot,
     working: Option<&Boot>,
 ) -> io::Result<ExitCode> {
+    let mut missing = crate::deployments::compare(out, affected, working)?;
+    if out.stopped() {
+        return incomplete(out, "Check stopped.");
+    }
     let failures = show(out, "Affected", affected)?;
     if out.stopped() {
         return incomplete(out, "Check stopped.");
     }
-    let mut missing = failures.as_ref().is_none_or(|f| f.partial);
+    missing |= failures.as_ref().is_none_or(|f| f.partial);
     if let Some(boot) = working {
         let previous = show(out, "Working", boot)?;
         if out.stopped() {

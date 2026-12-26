@@ -38,6 +38,12 @@ case "$FIXTURE:$*" in
         exit 0 ;;
 esac
 case "$*" in
+    *--boot=dddddddddddddddddddddddddddddddd*_SYSTEMD_UNIT=ostree-prepare-root.service*)
+        printf '%s\n' '{"_BOOT_ID":"dddddddddddddddddddddddddddddddd","__REALTIME_TIMESTAMP":"1796378400000000","MESSAGE":"Resolved OSTree target to: /sysroot/ostree/deploy/fedora/deploy/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.0"}'
+        exit 0 ;;
+    *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*_SYSTEMD_UNIT=ostree-prepare-root.service*)
+        printf '%s\n' '{"_BOOT_ID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","__REALTIME_TIMESTAMP":"1796119200000000","MESSAGE":"Resolved OSTree target to: /sysroot/ostree/deploy/fedora/deploy/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.1"}'
+        exit 0 ;;
     *--list-boots*)
         printf 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n'
         if [ "$FIXTURE" != volatile ]; then
