@@ -1,9 +1,43 @@
 #!/bin/sh
 printf 'READ %s\n' "$*" >> "$READS"
-if [ "$FIXTURE" = denied ]; then
-    printf 'Permission denied\n' >&2
-    exit 1
-fi
+case "$FIXTURE:$*" in
+    denied:*) printf 'Permission denied\n' >&2; exit 1 ;;
+    graphics-*:*--boot=*)
+        case "$*" in
+            *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*)
+                boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                time=1796119201
+                kernel=6.12 ;;
+            *--boot=dddddddddddddddddddddddddddddddd*)
+                boot=dddddddddddddddddddddddddddddddd
+                time=1796378401
+                kernel=6.13 ;;
+            *) exit 1 ;;
+        esac
+        entry() {
+            printf '{"_BOOT_ID":"%s","__REALTIME_TIMESTAMP":"%s000000","MESSAGE":"%s"%s}\n' "$boot" "$time" "$1" "$2"
+        }
+        case "$*" in
+            *'--grep=^Linux version '*) entry "Linux version $kernel" ;;
+            *UNIT=gdm.service*)
+                if [ "$kernel" = 6.12 ] || [ "$FIXTURE" = graphics-started ]; then
+                    entry "Started gdm.service - GNOME Display Manager."
+                elif [ "$FIXTURE" = graphics-desktop ]; then
+                    time=1796378403
+                    entry "Failed to start gdm.service" ',"_PID":"1","MESSAGE_ID":"be02cf6855d2428ba40df7e9d022f03d","UNIT":"gdm.service"'
+                fi ;;
+            *SYSLOG_IDENTIFIER=modprobe*)
+                if [ "$kernel" = 6.12 ] || [ "$FIXTURE" = graphics-desktop ] || [ "$FIXTURE" = graphics-started ]; then
+                    entry "[drm] Initialized nvidia-drm 0.0.0 for 0000:01:00.0 on minor 1"
+                elif [ "$FIXTURE" = graphics-missing ]; then
+                    entry "modprobe: FATAL: Module nvidia not found in directory /lib/modules/6.13"
+                elif [ "$FIXTURE" = graphics-rejected ]; then
+                    entry "modprobe: ERROR: could not insert 'nvidia': Key was rejected by service"
+                fi ;;
+            *) exit 1 ;;
+        esac
+        exit 0 ;;
+esac
 case "$*" in
     *--list-boots*)
         printf 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n'

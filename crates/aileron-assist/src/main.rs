@@ -3,6 +3,7 @@ mod baseline;
 mod boot;
 mod command;
 mod export;
+mod graphics;
 mod history;
 mod investigation;
 mod portal;
@@ -127,6 +128,7 @@ fn main() -> ExitCode {
         [] => assess(options, "default", None, &[]),
         ["check", name @ ("services" | "storage" | "all")] => assess(options, name, None, &[]),
         ["check", "boot", rest @ ..] => boot::run(rest, options),
+        ["check", "graphics"] => graphics::run(options),
         _ => return report::usage(),
     }
     .unwrap_or_else(report::write_error)
