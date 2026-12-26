@@ -4320,6 +4320,74 @@ async fn during_install<T>(
     }
 }
 
+fn weight_urls(artifact: &ManifestArtifact) -> anyhow::Result<Vec<reqwest::Url>> {
+    let config = std::env::var("AILERON_DOWNLOAD_SOURCES").unwrap_or_default();
+    download_urls(&artifact.url, &artifact.sha256, &config)
+}
+
+fn download_urls(source: &str, sha256: &str, config: &str) -> anyhow::Result<Vec<reqwest::Url>> {
+    let original = reqwest::Url::parse(source)?;
+    let mut urls = Vec::new();
+    for template in config.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (prefix, key) = template
+            .rsplit_once('/')
+            .context("invalid AILERON_DOWNLOAD_SOURCES entry")?;
+        let mut base = reqwest::Url::parse(prefix).context("invalid download mirror URL")?;
+        let local = matches!(base.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        anyhow::ensure!(
+            (base.scheme() == "https" || (local && base.scheme() == "http"))
+                && base.username().is_empty()
+                && base.password().is_none()
+                && base.query().is_none()
+                && base.fragment().is_none(),
+            "download mirrors require HTTPS or local HTTP without credentials, query or fragment"
+        );
+        let path = match key {
+            "{sha256}" => sha256.to_ascii_lowercase(),
+            "{hf_path}" => {
+                if original.origin() != reqwest::Url::parse("https://huggingface.co")?.origin()
+                    || !original.path().contains("/resolve/")
+                {
+                    continue;
+                }
+                original.path().trim_start_matches('/').to_owned()
+            }
+            _ => anyhow::bail!("download source must end in /{{sha256}} or /{{hf_path}}"),
+        };
+        base.set_path(&format!("{}/{path}", base.path().trim_end_matches('/')));
+        if base != original && !urls.contains(&base) {
+            urls.push(base);
+        }
+    }
+    urls.push(original);
+    Ok(urls)
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct InvalidWeight(String);
+
+async fn try_weight_sources<T>(
+    artifact: &ManifestArtifact,
+    mut fetch: impl AsyncFnMut(reqwest::Url) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    let mut urls = weight_urls(artifact)?.into_iter().peekable();
+    while let Some(url) = urls.next() {
+        match fetch(url).await {
+            Err(error)
+                if urls.peek().is_some()
+                    && (error.is::<reqwest::Error>()
+                        || error.is::<IncompleteWeight>()
+                        || error.is::<InvalidWeight>()) =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("download sources include the original URL")
+}
+
 async fn remaining_weight_bytes(partials: &mut [WeightPartial<'_>]) -> anyhow::Result<u64> {
     use sha2::Digest;
     let client = reqwest::Client::new();
@@ -4347,37 +4415,45 @@ async fn remaining_weight_bytes(partials: &mut [WeightPartial<'_>]) -> anyhow::R
                 size = file.metadata().await?.len();
             }
         }
-        if size == 0
-            && let Ok(response) = client
-                .head(&artifact.url)
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-            && response.status().is_success()
-        {
-            size = response
-                .headers()
-                .get(reqwest::header::CONTENT_LENGTH)
-                .and_then(|h| h.to_str().ok()?.parse().ok())
-                .unwrap_or(0);
-        }
-        if size == 0
-            && let Ok(response) = client
-                .get(&artifact.url)
-                .header(reqwest::header::RANGE, "bytes=0-0")
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-        {
-            size = match response.status() {
-                reqwest::StatusCode::PARTIAL_CONTENT => response
-                    .headers()
-                    .get(reqwest::header::CONTENT_RANGE)
-                    .and_then(|h| h.to_str().ok()?.strip_prefix("bytes 0-0/")?.parse().ok()),
-                reqwest::StatusCode::OK => response.content_length(),
-                _ => None,
+        if size == 0 {
+            for url in weight_urls(artifact)? {
+                if let Ok(response) = client
+                    .head(url.clone())
+                    .timeout(Duration::from_secs(5))
+                    .send()
+                    .await
+                    && response.status().is_success()
+                {
+                    size = response
+                        .headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|h| h.to_str().ok()?.parse().ok())
+                        .unwrap_or(0);
+                }
+                if size == 0
+                    && let Ok(response) = client
+                        .get(url)
+                        .header(reqwest::header::RANGE, "bytes=0-0")
+                        .timeout(Duration::from_secs(5))
+                        .send()
+                        .await
+                {
+                    size = match response.status() {
+                        reqwest::StatusCode::PARTIAL_CONTENT => response
+                            .headers()
+                            .get(reqwest::header::CONTENT_RANGE)
+                            .and_then(|h| {
+                                h.to_str().ok()?.strip_prefix("bytes 0-0/")?.parse().ok()
+                            }),
+                        reqwest::StatusCode::OK => response.content_length(),
+                        _ => None,
+                    }
+                    .unwrap_or(0);
+                }
+                if size > 0 {
+                    break;
+                }
             }
-            .unwrap_or(0);
         }
         required = required.saturating_add(if size == 0 {
             1
@@ -5140,15 +5216,18 @@ async fn download_artifacts_to_temp(
                 set_install_bytes(state, profile_id, completed_bytes + bytes).await?;
                 (bytes, resolved, false)
             } else {
-                let result = download_weight(
-                    &client,
-                    state,
-                    profile_id,
-                    weight,
-                    &dest,
-                    completed_bytes,
-                    cached,
-                )
+                let result = try_weight_sources(artifact, async |url| {
+                    download_weight(
+                        || client.get(url.clone()),
+                        state,
+                        profile_id,
+                        weight,
+                        &dest,
+                        completed_bytes,
+                        cached.clone(),
+                    )
+                    .await
+                })
                 .await?;
                 validate_weight_shard(dest, artifact).await?;
                 result
@@ -5169,7 +5248,10 @@ async fn download_artifacts_to_temp(
                     }
                     for (saved, cached) in group.iter_mut() {
                         if *cached {
-                            let refreshed = refresh_shard_source(&client, saved.artifact).await?;
+                            let refreshed = try_weight_sources(saved.artifact, async |url| {
+                                refresh_shard_source(client.get(url), saved.artifact).await
+                            })
+                            .await?;
                             sources.insert(&saved.path, refreshed);
                             *cached = false;
                         }
@@ -5232,12 +5314,11 @@ fn check_download_source(
 }
 
 async fn refresh_shard_source(
-    client: &reqwest::Client,
+    request: reqwest::RequestBuilder,
     artifact: &ManifestArtifact,
 ) -> anyhow::Result<manifests::ShardSource> {
     use sha2::{Digest, Sha256};
-    let mut response = client
-        .get(&artifact.url)
+    let mut response = request
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .await?
@@ -5247,7 +5328,7 @@ async fn refresh_shard_source(
         .into_owned();
     anyhow::ensure!(
         aileron_runtime::gguf::ShardName::numbering_matches(&path, &artifact.shard_name()),
-        "redirected GGUF shard number changed"
+        InvalidWeight("redirected GGUF shard number changed".into())
     );
     let mut hash = Sha256::new();
     while let Some(bytes) = response.chunk().await? {
@@ -5255,8 +5336,7 @@ async fn refresh_shard_source(
     }
     anyhow::ensure!(
         hex_digest(&hash.finalize()).eq_ignore_ascii_case(&artifact.sha256),
-        "checksum mismatch for {}",
-        artifact.filename
+        InvalidWeight(format!("checksum mismatch for {}", artifact.filename))
     );
     Ok(manifests::ShardSource::from_path(&path))
 }
@@ -5303,7 +5383,7 @@ fn resumed_weight_size(response: &reqwest::Response, offset: u64, size: u64) -> 
 }
 
 async fn download_weight(
-    client: &reqwest::Client,
+    request: impl Fn() -> reqwest::RequestBuilder,
     state: &SharedState,
     profile_id: &str,
     weight: &WeightPartial<'_>,
@@ -5357,9 +5437,7 @@ async fn download_weight(
     }
 
     loop {
-        let mut request = client
-            .get(&artifact.url)
-            .header(header::ACCEPT_ENCODING, "identity");
+        let mut request = request().header(header::ACCEPT_ENCODING, "identity");
         if offset > 0 {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
@@ -5373,7 +5451,9 @@ async fn download_weight(
             let name = percent_encoding::percent_decode_str(name).decode_utf8_lossy();
             anyhow::ensure!(
                 aileron_runtime::gguf::ShardName::numbering_matches(&name, &artifact.shard_name()),
-                "download points to a different GGUF shard than the installed filename"
+                InvalidWeight(
+                    "download points to a different GGUF shard than the installed filename".into()
+                )
             );
         }
         let expected = match response.status() {
@@ -5399,7 +5479,9 @@ async fn download_weight(
             }
             status => {
                 response.error_for_status()?;
-                anyhow::bail!("unexpected weight download status: {status}");
+                anyhow::bail!(InvalidWeight(format!(
+                    "unexpected weight download status: {status}"
+                )));
             }
         };
         if size == 0 && expected > 0 {
@@ -5429,8 +5511,7 @@ async fn download_weight(
             downloaded += chunk.len() as u64;
             anyhow::ensure!(
                 expected == 0 || downloaded <= expected,
-                "size mismatch for {}",
-                artifact.filename
+                InvalidWeight(format!("size mismatch for {}", artifact.filename))
             );
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
@@ -5454,13 +5535,14 @@ async fn download_weight(
             });
             return Ok((downloaded, source, false));
         }
+        file.set_len(0).await?;
         anyhow::ensure!(
             offset > 0,
-            "checksum mismatch for {}: expected {}, got {actual}",
-            artifact.filename,
-            artifact.sha256
+            InvalidWeight(format!(
+                "checksum mismatch for {}: expected {}, got {actual}",
+                artifact.filename, artifact.sha256
+            ))
         );
-        file.set_len(0).await?;
         offset = 0;
     }
 }
@@ -9121,6 +9203,65 @@ mod tests {
             select_hf_model_files("Q4_K_M", &files).unwrap()[0].rfilename,
             files[0].rfilename
         );
+    }
+
+    #[test]
+    fn download_sources_preserve_order_and_encoded_paths() {
+        let url = hf_resolve_url_at_revision("owner/repo", "abc", "nested/model file.gguf");
+        let url = format!("{url}?download=true");
+        let digest = "AB".repeat(32);
+        assert_eq!(download_urls(&url, &digest, "").unwrap()[0].as_str(), url);
+        let urls = download_urls(
+            &url,
+            &digest,
+            "https://mirror.example/objects/{sha256}, http://127.0.0.1:8081/hub/{hf_path}",
+        )
+        .unwrap();
+        assert_eq!(urls.len(), 3);
+        assert_eq!(
+            urls[0].as_str(),
+            format!("https://mirror.example/objects/{}", digest.to_lowercase())
+        );
+        assert_eq!(
+            urls[1].as_str(),
+            "http://127.0.0.1:8081/hub/owner/repo/resolve/abc/nested/model%20file.gguf"
+        );
+        assert_eq!(urls[2].as_str(), url);
+    }
+
+    #[test]
+    fn only_hash_mirrors_apply_to_other_hosts() {
+        for source in [
+            "https://huggingface.co/api/models/owner/repo?blobs=true",
+            "https://huggingface.co.example/owner/repo/resolve/main/model.gguf",
+            "https://github.com/owner/repo/releases/download/v1/model.pt",
+        ] {
+            let urls = download_urls(
+                source,
+                &"a".repeat(64),
+                "https://hub.example/{hf_path},https://mirror.example/{sha256}",
+            )
+            .unwrap();
+            assert_eq!(urls.len(), 2);
+            assert_eq!(urls[0].host_str(), Some("mirror.example"));
+            assert_eq!(urls[1].as_str(), source);
+        }
+        for endpoint in [
+            "http://mirror.example/{sha256}",
+            "file:///tmp/{sha256}",
+            "https://user:pass@mirror.example/{sha256}",
+            "https://mirror.example/?url=/{sha256}",
+            "https://mirror.example/{unknown}",
+        ] {
+            assert!(
+                download_urls(
+                    "https://huggingface.co/owner/repo/resolve/main/model.gguf",
+                    &"a".repeat(64),
+                    endpoint
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

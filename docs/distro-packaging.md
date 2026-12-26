@@ -409,4 +409,28 @@ Aileron downloads two kinds of data at user request:
 
 Each downloadable model artifact needs a URL and SHA-256. Include `size_bytes` when known so the UI can show the download total. The daemon verifies the hash after download.
 
+By default, the daemon downloads each file from its original URL. To try
+mirrors first, run `systemctl --user edit aileron-daemon.service` and add:
+
+```ini
+[Service]
+Environment=AILERON_DOWNLOAD_SOURCES=https://models.example.org/objects/{sha256},https://hub.example.org/{hf_path}
+```
+
+Restart the user service after changing the setting. The daemon tries the
+comma-separated mirrors in order, then the original URL. Each mirror URL
+must end with one of these placeholders:
+
+- `{sha256}` is the lowercase SHA-256 digest of any model file. This works
+  for files from GitHub, Hugging Face and other hosts.
+- `{hf_path}` is the path of a Hugging Face download, such as
+  `owner/repo/resolve/revision/model.gguf`. The daemon skips this mirror for
+  other hosts.
+
+Use HTTPS or a local HTTP server on `localhost`, `127.0.0.1` or `[::1]`.
+Only configure mirrors you trust with the requested file identifiers.
+The daemon tries the next source if a transfer fails or the checksum differs.
+Discovery and update checks still use Hugging Face metadata. Exported
+manifests keep the original URLs and checksums.
+
 Runtime images are fetched with `skopeo` from OCI registries. Distro policies differ on applications downloading executable runtime images at first use. If this is not acceptable for your distribution, package alternative runtime manifests pointing at distro-hosted or locally mirrored OCI images.
