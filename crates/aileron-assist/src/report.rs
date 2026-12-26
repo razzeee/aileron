@@ -50,6 +50,8 @@ impl Outcome {
 #[derive(Serialize)]
 pub struct Check {
     pub name: &'static str,
+    #[serde(skip)]
+    pub storage: Option<crate::storage::Evidence>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_attention: Option<bool>,
     pub outcome: Outcome,
@@ -70,6 +72,7 @@ impl Check {
         Self {
             name,
             needs_attention: None,
+            storage: None,
             outcome: Outcome::Unavailable,
             evidence: vec![],
             findings: vec![],
@@ -86,6 +89,7 @@ pub fn manager(result: Result<String, String>) -> Check {
     Check {
         name: "manager",
         needs_attention: None,
+        storage: None,
         outcome: match state.as_str() {
             "running" => Outcome::Success,
             "degraded" => Outcome::Failure,
@@ -110,6 +114,7 @@ pub fn services(result: &Result<services::Report, String>) -> Check {
     let mut check = Check {
         name: "services",
         needs_attention: None,
+        storage: None,
         outcome: Outcome::Unavailable,
         evidence: vec!["systemctl --system list-units --failed"],
         findings: vec![],

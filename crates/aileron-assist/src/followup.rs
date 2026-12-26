@@ -34,6 +34,7 @@ fn evidence(checks: &[Check], investigation: &Investigation) -> Vec<String> {
     }
     for comparison in investigation.prior.iter().chain(&investigation.comparison) {
         items.extend(comparison.summary(false));
+        items.extend(comparison.excerpts());
     }
     items.extend(investigation.verification.iter().cloned());
     for (category, entries) in &investigation.evidence {

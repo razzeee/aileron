@@ -53,20 +53,74 @@ fn selected_history_survives_save_export_and_verification() {
         r#"
 import json
 dest = home / 'report'
-output = run([], f'boot\ny\n-1\n-3\ny\nask What changed?\nn\nsave\ny\nexport\n{dest}\ny\nq\n')
+output = run([], f'boot\ny\n-1\n-3\ny\nask What changed?\nn\nsave\ny\ny\nexport\ny\n{dest}\ny\nq\n')
 preview = output.split('Model input')[1].split('Enter a number')[0]
 assert 'c'*32 in preview and 'a'*32 in preview and 'Affected journal failure: gdm.service' in preview
 path, = home.rglob('*.json')
 saved = json.loads(path.read_text())['snapshots'][0]
 assert saved['boot'] == 'c'*32 and saved['comparison']['working'] == 'a'*32, output
-assert 'driver error' not in path.read_text()
+for data in [path.read_text(), dest.read_text()]:
+    assert 'driver error' in data and '2026-12-03' in data and '2026-12-01' in data, data
+    assert not any(token in data for token in ['hunter2', 'alice', 'ghp_'])
 assert 'affected' in dest.read_text().lower() and 'storage' in dest.read_text()
 assert 'c'*32 not in dest.read_text() and 'a'*32 not in dest.read_text()
 env['FIXTURE'] = 'healthy'
-output = run(['resume'], f'y\ny\ny\ny\nexport\nn\n{home}/verified\ny\nq\n')
+output = run(['resume'], f'y\ny\ny\ny\nexport\nn\ny\n{home}/verified\ny\nq\n')
+assert 'driver error' in output.split('New observations')[0]
+assert 'driver error' in (home / 'verified').read_text()
 assert '--boot=' + 'c'*32 in reads.read_text().splitlines()[-1], output
 assert 'No longer listed as failed: gdm.service' in output and 'No longer listed as failed: dbus' not in output
 assert 'Using a workaround' in (home / 'verified').read_text()
+"#,
+    );
+}
+
+#[test]
+fn declining_selected_boot_excerpts_keeps_only_the_summary() {
+    sessions(
+        r#"
+dest = home / 'report'
+run([], f'boot\ny\n-1\n-3\ny\nsave\nn\ny\nexport\nn\n{dest}\ny\nq\n')
+path, = home.rglob('*.json')
+for data in [path.read_text(), dest.read_text()]:
+    assert 'Affected boot' in data and 'driver error' not in data and 'hunter2' not in data
+"#,
+    );
+}
+
+#[test]
+fn recovery_compares_space_on_the_same_mount_and_reports_missing_samples() {
+    sessions(
+        r#"
+env['FIXTURE'] = 'full'
+run([], 'save\ny\nq\n')
+path, = home.rglob('*.json')
+assert '/var' in path.read_text() and '0 bytes available' in path.read_text()
+for fixture, expected in [('healthy','unknown'),('recovered','8192 bytes available'),('full','still full')]:
+    env['FIXTURE'] = fixture
+    dest = home / fixture
+    output = run(['resume'], f'unsure\nunsure\nn\nexport\n{dest}\ny\nq\n')
+    for data in [output, dest.read_text()]:
+        assert '/var' in data and '0 bytes available' in data and expected in data, data
+    if fixture == 'recovered':
+        assert 'improved' in dest.read_text()
+for data in [path.read_text(), (home / 'full').read_text()]:
+    assert 'alice' not in data and 'ghp_' not in data
+"#,
+    );
+}
+
+#[test]
+fn failed_mount_recovery_requires_a_current_mount_observation() {
+    sessions(
+        r#"
+env['FIXTURE'] = 'mount'
+run([], 'save\ny\nq\n')
+for fixture, expected in [('healthy','unknown'),('recovered','4096 bytes available')]:
+    env['FIXTURE'] = fixture
+    dest = home / fixture
+    run(['resume'], f'y\nn\nn\nexport\n{dest}\ny\nq\n')
+    assert '/srv/data' in dest.read_text() and expected in dest.read_text(), dest.read_text()
 "#,
     );
 }

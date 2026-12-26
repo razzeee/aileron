@@ -241,6 +241,23 @@ fn graphics_does_not_blame_a_newer_kernel() {
 }
 
 #[test]
+fn interactive_all_offers_each_journal_scope_independently() {
+    let args = ["check", "all", "--no-ai"];
+    let declined = session(&args, "n\nn\n", "healthy", 3);
+    assert_eq!(declined.matches("Declined. No journal read.").count(), 2);
+    assert!(!declined.contains("READ "));
+    let graphics = session(&args, "n\ny\n0\n\ny\n", "graphics-started", 3);
+    assert!(graphics.contains("Started gdm.service"), "{graphics}");
+    let boot = session(&args, "y\n-1\n\ny\nn\n", "healthy", 1);
+    assert!(
+        boot.contains("driver error") && !boot.contains("UNIT=gdm.service"),
+        "{boot}"
+    );
+    let json = session(&["check", "all", "--json", "--no-ai"], "", "healthy", 3);
+    assert!(serde_json::from_str::<serde_json::Value>(&json).is_ok());
+}
+
+#[test]
 fn graphics_requires_approval_before_reading_the_journal() {
     let declined = session(&["check", "graphics"], "n\n", "graphics-missing", 3);
     assert!(!declined.contains("READ "));

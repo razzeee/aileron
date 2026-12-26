@@ -43,6 +43,8 @@ pub struct Snapshot {
     #[serde(default)]
     pub comparison: Option<crate::boot::Comparison>,
     #[serde(default)]
+    pub storage: Option<crate::storage::Evidence>,
+    #[serde(default)]
     pub failed_units: Vec<String>,
     #[serde(default)]
     pub services_complete: bool,
@@ -63,6 +65,14 @@ pub fn unit_name(name: &str) -> bool {
 }
 
 impl Snapshot {
+    fn excerpts(&self) -> impl Iterator<Item = String> + '_ {
+        self.excerpts.iter().cloned().chain(
+            self.comparison
+                .iter()
+                .flat_map(crate::boot::Comparison::excerpts),
+        )
+    }
+
     pub fn capture(
         assessment: &Assessment,
         report: Option<&Report>,
@@ -116,6 +126,14 @@ impl Snapshot {
                 findings.push(format!("{}: {outcome}", check.name));
             }
         }
+        let storage = assessment
+            .checks
+            .iter()
+            .find_map(|c| c.storage.as_ref())
+            .map(crate::storage::Evidence::affected);
+        if let Some(storage) = &storage {
+            findings.extend(storage.findings());
+        }
         let pending = match category {
             Category::UnitJournal(name) if unit_name(name) => Some(name.to_owned()),
             _ => None,
@@ -143,6 +161,7 @@ impl Snapshot {
                 .or_else(|| assessment.boot_id.clone())
                 .unwrap_or_else(|| "unknown".into()),
             comparison: investigation.comparison.clone(),
+            storage,
             failed_units,
             services_complete,
             pending_omitted: category != Category::BootErrors && pending.is_none(),
@@ -171,8 +190,8 @@ impl Snapshot {
         for finding in &self.findings {
             writeln!(out, "{}", text(finding))?;
         }
-        for excerpt in &self.excerpts {
-            writeln!(out, "Excerpt: {}", text(excerpt))?;
+        for excerpt in self.excerpts() {
+            writeln!(out, "Excerpt: {}", text(&excerpt))?;
         }
         if self.pending_omitted {
             return writeln!(out, "Pending: select a unit again. Private name omitted.");
@@ -239,13 +258,16 @@ pub fn save(
     earlier: &[Snapshot],
     mut current: Snapshot,
 ) -> io::Result<()> {
-    if !current.excerpts.is_empty() {
-        writeln!(out, "Only these recognized error phrases can be included:")?;
-        for excerpt in &current.excerpts {
-            writeln!(out, "  | {}", text(excerpt))?;
+    if current.excerpts().next().is_some() {
+        writeln!(out, "Review these sanitized journal excerpts:")?;
+        for excerpt in current.excerpts() {
+            writeln!(out, "  | {}", text(&excerpt))?;
         }
         if !confirmed(input, out, "Include these excerpts? [y/N]")? {
             current.excerpts.clear();
+            if let Some(comparison) = &mut current.comparison {
+                comparison.omit_excerpts();
+            }
         }
     }
     let machine = match machine() {
@@ -303,9 +325,11 @@ fn load(path: &Path) -> io::Result<Record> {
         || record.snapshots.iter().any(|s| {
             s.target != "local system"
                 || s.boot.is_empty()
+                || s.storage.as_ref().is_some_and(|storage| !storage.valid())
                 || s.failed_units.iter().any(|name| !unit_name(name))
                 || s.comparison.as_ref().is_some_and(|c| {
                     c.affected != s.boot
+                        || !c.valid_events()
                         || !crate::scope::valid_id(&c.affected)
                         || c.working
                             .as_deref()

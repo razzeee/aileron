@@ -24,6 +24,16 @@ pub struct Boot {
     pub dates: String,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Event {
+    working: bool,
+    time: String,
+    phrase: String,
+}
+
+const OTHER_ERROR: &str = "System error (message withheld)";
+
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Comparison {
@@ -34,10 +44,44 @@ pub struct Comparison {
     pub incomplete: bool,
     pub transactions: Vec<u64>,
     pub deployments: Vec<(String, String)>,
+    #[serde(default)]
+    events: Vec<Event>,
 }
 
 impl Comparison {
+    pub fn valid_events(&self) -> bool {
+        [false, true].into_iter().all(|working| {
+            let count = self.events.iter().filter(|e| e.working == working).count();
+            count <= 20 && (!working || self.working.is_some() || count == 0)
+        }) && self.events.iter().all(|e| {
+            DateTime::parse_from_rfc3339(&e.time).is_ok()
+                && (e.phrase == OTHER_ERROR
+                    || crate::investigation::error_phrase(&e.phrase) == Some(e.phrase.as_str()))
+        })
+    }
+
+    pub fn excerpts(&self) -> impl Iterator<Item = String> + '_ {
+        self.events.iter().map(|event| {
+            let role = if event.working {
+                "Working [W]"
+            } else {
+                "Affected [A]"
+            };
+            format!("{role} {}: {}", event.time, event.phrase)
+        })
+    }
+
+    pub fn omit_excerpts(&mut self) {
+        self.events.clear();
+    }
+
     fn record(&mut self, excerpt: &Excerpt, working: bool) {
+        self.events
+            .extend(excerpt.errors.iter().map(|(time, phrase)| Event {
+                working,
+                time: time.to_rfc3339(),
+                phrase: (*phrase).into(),
+            }));
         let names = if working {
             &mut self.working_failed
         } else {
@@ -609,6 +653,7 @@ fn compare_failures(
 
 struct Excerpt {
     event: DateTime<chrono::Utc>,
+    errors: Vec<(DateTime<chrono::Utc>, &'static str)>,
     units: BTreeSet<String>,
     partial: bool,
 }
@@ -636,6 +681,7 @@ fn show(
 
 fn display(out: &mut impl Write, entries: Vec<Entry>) -> io::Result<Excerpt> {
     let mut units = BTreeSet::new();
+    let mut errors = Vec::new();
     let partial = entries.len() == 20;
     if partial {
         writeln!(
@@ -657,6 +703,11 @@ fn display(out: &mut impl Write, entries: Vec<Entry>) -> io::Result<Excerpt> {
             };
             writeln!(out, "{label}: {}", text(&unit))?;
             units.insert(unit);
+        } else {
+            errors.push((
+                entry.time,
+                crate::investigation::error_phrase(&entry.message).unwrap_or(OTHER_ERROR),
+            ));
         }
         writeln!(out, "  | {} {}", entry.time, text(&entry.message))?;
     }
@@ -665,6 +716,7 @@ fn display(out: &mut impl Write, entries: Vec<Entry>) -> io::Result<Excerpt> {
     }
     Ok(Excerpt {
         units,
+        errors,
         partial,
         event,
     })

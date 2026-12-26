@@ -28,6 +28,7 @@ fn probe(tool: &str, args: &[&str]) -> Result<String, String> {
 fn recovery() -> Check {
     let mut check = Check {
         name: "recovery",
+        storage: None,
         needs_attention: None,
         outcome: Outcome::Success,
         evidence: vec![
@@ -163,6 +164,7 @@ fn cpu_request() -> anyhow::Result<()> {
 fn diagnostics(test_cpu: bool) -> Check {
     let mut check = Check {
         name: "aileron",
+        storage: None,
         needs_attention: None,
         outcome: Outcome::Success,
         evidence: vec![
@@ -242,6 +244,7 @@ pub fn run(options: crate::Options, test_cpu: bool) -> io::Result<ExitCode> {
             crate::boot::records(&mut out).is_ok_and(|list| list.iter().any(|b| b.offset < 0));
         Check {
             name: "retention",
+            storage: None,
             needs_attention: None,
             outcome: if retained {
                 Outcome::Success

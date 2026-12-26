@@ -20,7 +20,13 @@ mod verification;
 
 use aileron_portal_client::ModelPortal;
 use report::text;
-use std::{env, io, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    env,
+    io::{self, IsTerminal, Write},
+    path::PathBuf,
+    process::ExitCode,
+    time::Duration,
+};
 
 fn state_directory() -> io::Result<PathBuf> {
     env::var_os("XDG_STATE_HOME")
@@ -164,7 +170,9 @@ fn assess(
     if name != "services" {
         checks.push(storage::check(&result));
     }
-    if name == "all" {
+    let interactive_all =
+        name == "all" && !options.json && io::stdin().is_terminal() && io::stdout().is_terminal();
+    if name == "all" && !interactive_all {
         for check in ["boot", "graphics"] {
             checks.push(report::Check::skipped(
                 check,
@@ -181,6 +189,26 @@ fn assess(
     let interactive = (name == "default" || question.is_some()) && !options.json;
     let mut out = terminal::Console::new(interactive && options.full_screen)?;
     let assessment = report::write(&mut out, checks, options.json, ai)?;
+    if interactive_all {
+        writeln!(out, "Boot check")?;
+        let boot = boot::compare(
+            None,
+            options.full,
+            &mut io::stdin().lock(),
+            &mut out,
+            &mut None,
+        )?;
+        writeln!(out, "Graphics check")?;
+        let graphics = graphics::interactive(&mut out)?;
+        let results = [assessment.status(), boot, graphics];
+        return Ok(if results.contains(&ExitCode::FAILURE) {
+            ExitCode::FAILURE
+        } else if results.contains(&ExitCode::from(3)) {
+            ExitCode::from(3)
+        } else {
+            ExitCode::SUCCESS
+        });
+    }
     if interactive {
         investigation::run(
             &mut out,

@@ -20,10 +20,14 @@ pub fn run(options: Options) -> io::Result<ExitCode> {
         return report::write_for_boot(&mut out, vec![skipped], options.json, options.ai(), None)
             .map(|a| a.status());
     }
+    interactive(&mut out)
+}
+
+pub fn interactive(out: &mut Console) -> io::Result<ExitCode> {
     boot::with_boots(
         None,
         &mut io::stdin().lock(),
-        &mut out,
+        out,
         "Read up to 20 recent system journal entries per category per selected boot: kernel version, graphics modules and display manager startup. Messages may be private.",
         compare,
     )

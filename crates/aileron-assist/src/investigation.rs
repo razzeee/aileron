@@ -104,21 +104,28 @@ impl Category<'_> {
     }
 }
 
+pub fn error_phrase(entry: &str) -> Option<&'static str> {
+    [
+        "Startup failed",
+        "Permission denied",
+        "No space left on device",
+        "Connection refused",
+        "Timed out",
+        "Failed to start",
+        "Out of memory",
+        "driver error",
+        "firmware error",
+        "I/O error",
+    ]
+    .into_iter()
+    .find(|phrase| entry.contains(phrase))
+}
+
 pub fn journal_excerpts(entries: &str) -> impl Iterator<Item = (usize, &'static str)> + '_ {
-    entries.lines().enumerate().filter_map(|(line, entry)| {
-        [
-            "Startup failed",
-            "Permission denied",
-            "No space left on device",
-            "Connection refused",
-            "Timed out",
-            "Failed to start",
-            "Out of memory",
-        ]
-        .into_iter()
-        .find(|phrase| entry.contains(phrase))
-        .map(|phrase| (line + 1, phrase))
-    })
+    entries
+        .lines()
+        .enumerate()
+        .filter_map(|(line, entry)| error_phrase(entry).map(|phrase| (line + 1, phrase)))
 }
 
 #[derive(Default)]

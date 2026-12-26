@@ -75,7 +75,7 @@ case "$*" in
         exit 1 ;;
     *--boot=cccccccccccccccccccccccccccccccc*)
         printf '%s\n' \
-          '{"_BOOT_ID":"cccccccccccccccccccccccccccccccc","__REALTIME_TIMESTAMP":"1796292001000000","MESSAGE":"driver error","PRIORITY":"3"}' \
+          '{"_BOOT_ID":"cccccccccccccccccccccccccccccccc","__REALTIME_TIMESTAMP":"1796292001000000","MESSAGE":"driver error password=hunter2 /home/alice ghp_ABC123","PRIORITY":"3"}' \
           '{"_BOOT_ID":"cccccccccccccccccccccccccccccccc","__REALTIME_TIMESTAMP":"1796292002000000","MESSAGE":"Failed to start login","_PID":"1","MESSAGE_ID":"be02cf6855d2428ba40df7e9d022f03d","UNIT":"gdm.service"}'
         exit 0 ;;
     *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*)

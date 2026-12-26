@@ -59,6 +59,9 @@ pub fn run<'a>(
         findings
             .push("Earlier service state unknown. Cannot verify which failures cleared.".into());
     }
+    if let Some(storage) = &affected.storage {
+        findings.extend(storage.compare(assessment.checks.iter().find_map(|c| c.storage.as_ref())));
+    }
     investigation.recovery_export.clone_from(&findings);
     for (index, name) in affected.failed_units.iter().enumerate() {
         let status = match report {

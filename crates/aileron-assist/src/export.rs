@@ -79,6 +79,16 @@ fn excerpts(
             }
         }
     }
+    for comparison in investigation.prior.iter().chain(&investigation.comparison) {
+        let candidate = comparison.excerpts().collect::<Vec<_>>().join("\n");
+        if !candidate.is_empty() {
+            writeln!(out, "Selected boot excerpts with timestamps:\n{candidate}")?;
+            if approved(input, out, "Include these boot excerpts? [y/N]")? {
+                selected.push_str(&candidate);
+                selected.push('\n');
+            }
+        }
+    }
     if selected.is_empty() {
         selected.push_str("None.\n");
     }
@@ -144,6 +154,12 @@ fn render(
         ));
         if !check.gaps.is_empty() {
             skipped.push_str(&format!("{} coverage incomplete.\n", check.name));
+        }
+        if let Some(storage) = &check.storage {
+            for finding in storage.affected().findings() {
+                facts.push_str(&finding);
+                facts.push('\n');
+            }
         }
     }
     if let Some(report) = report {
