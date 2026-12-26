@@ -1,11 +1,10 @@
-use crate::{command, investigation::prompt, report, text};
+use crate::{report, terminal::Console, text};
 use chrono::DateTime;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     io::{self, BufRead, IsTerminal, Write},
     process::{Command, ExitCode},
-    time::{Duration, Instant},
 };
 
 const START_FAILED: &str = "be02cf6855d2428ba40df7e9d022f03d";
@@ -24,7 +23,7 @@ pub struct Boot {
 }
 
 impl Boot {
-    pub fn entries(&self, matches: &[&str]) -> Result<Vec<Entry>, String> {
+    pub fn entries(&self, matches: &[&str], out: &mut Console) -> Result<Vec<Entry>, String> {
         let scope = format!("--boot={}", self.id);
         let mut args = vec![
             &scope[..],
@@ -38,7 +37,7 @@ impl Boot {
             args.push(field);
         }
         let mut entries = Vec::new();
-        for line in journal(&args)?.lines() {
+        for line in journal(&args, out)?.lines() {
             let row: Value = serde_json::from_str(line).map_err(|_| "Invalid journal record.")?;
             if row["_BOOT_ID"] != self.id || entries.len() == 20 {
                 return Err("Journal returned records outside the selected scope.".into());
@@ -76,17 +75,20 @@ impl Boot {
         Ok(entries)
     }
 
-    pub fn failures(&self) -> Result<Vec<Entry>, String> {
-        self.entries(&[
-            "PRIORITY=0",
-            "PRIORITY=1",
-            "PRIORITY=2",
-            "PRIORITY=3",
-            "+",
-            "_PID=1",
-            &format!("MESSAGE_ID={START_FAILED}"),
-            &format!("MESSAGE_ID={UNIT_FAILED}"),
-        ])
+    pub fn failures(&self, out: &mut Console) -> Result<Vec<Entry>, String> {
+        self.entries(
+            &[
+                "PRIORITY=0",
+                "PRIORITY=1",
+                "PRIORITY=2",
+                "PRIORITY=3",
+                "+",
+                "_PID=1",
+                &format!("MESSAGE_ID={START_FAILED}"),
+                &format!("MESSAGE_ID={UNIT_FAILED}"),
+            ],
+            out,
+        )
     }
 
     fn label(&self) -> String {
@@ -108,16 +110,16 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn journal(args: &[&str]) -> Result<String, String> {
-    let output = command::run(
-        Command::new("journalctl")
-            .args(["--system", "--no-pager", "--utc", "--lines=20"])
-            .args(args)
-            .env("LC_ALL", "C")
-            .env("SYSTEMD_COLORS", "0"),
-        Instant::now() + Duration::from_secs(2),
-    )
-    .map_err(|e| e.to_string())?;
+fn journal(args: &[&str], out: &mut Console) -> Result<String, String> {
+    let output = out
+        .journal(
+            Command::new("journalctl")
+                .args(["--system", "--no-pager", "--utc", "--lines=20"])
+                .args(args)
+                .env("LC_ALL", "C")
+                .env("SYSTEMD_COLORS", "0"),
+        )
+        .map_err(|e| e.to_string())?;
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(format!(
             "{}: {}",
@@ -128,9 +130,9 @@ fn journal(args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "Invalid journal text.".into())
 }
 
-pub fn records() -> Result<Vec<Boot>, String> {
+pub fn records(out: &mut Console) -> Result<Vec<Boot>, String> {
     let mut boots = Vec::new();
-    for line in journal(&["--list-boots"])?.lines() {
+    for line in journal(&["--list-boots"], out)?.lines() {
         let mut fields = line.split_whitespace();
         let Some(index) = fields.next() else { continue };
         if index == "IDX" {
@@ -154,8 +156,8 @@ pub fn records() -> Result<Vec<Boot>, String> {
     Ok(boots)
 }
 
-fn approve(input: &mut impl BufRead, out: &mut impl Write) -> io::Result<bool> {
-    let reply = prompt(input, out, "Allow this journal read? [y/N]")?;
+fn approve(input: &mut impl BufRead, out: &mut Console) -> io::Result<bool> {
+    let reply = out.ask(input, "Allow this journal read? [y/N]")?;
     Ok(matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")))
 }
 
@@ -180,7 +182,7 @@ pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
         eprintln!("Usage: aileron-assist check boot [--previous | --boot ID|OFFSET]");
         return Ok(ExitCode::from(2));
     };
-    let mut out = io::stdout().lock();
+    let mut out = Console::plain();
     if options.json || !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         let id = match selector {
             "0" => report::current_boot(),
@@ -204,7 +206,7 @@ pub fn run(args: &[&str], options: crate::Options) -> io::Result<ExitCode> {
 pub fn compare(
     selector: Option<&str>,
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    out: &mut Console,
 ) -> io::Result<ExitCode> {
     writeln!(
         out,
@@ -213,8 +215,9 @@ pub fn compare(
     if !approve(input, out)? {
         return incomplete(out, "Declined. No journal read.");
     }
-    let boots = match records() {
+    let boots = match records(out) {
         Ok(boots) => boots,
+        Err(_) if out.stopped() => return incomplete(out, "Check stopped."),
         Err(e) => return incomplete(out, &format!("Boot history unavailable: {}", text(&e))),
     };
     for boot in &boots {
@@ -224,12 +227,9 @@ pub fn compare(
     let selector = if let Some(value) = selector {
         value
     } else {
-        answer = prompt(
-            input,
-            out,
-            "Which boot was affected? Enter its offset or ID:",
-        )?
-        .unwrap_or_default();
+        answer = out
+            .ask(input, "Which boot was affected? Enter its offset or ID:")?
+            .unwrap_or_default();
         &answer
     };
     let Some(affected) = Boot::select(&boots, selector) else {
@@ -239,7 +239,7 @@ pub fn compare(
         );
     };
     writeln!(out, "Affected: {}", affected.label())?;
-    let reply = prompt(input, out, "Which boot last worked? Enter its offset or ID, or press Enter to check only the affected boot:")?.unwrap_or_default();
+    let reply = out.ask(input, "Which boot last worked? Enter its offset or ID, or press Enter to check only the affected boot:")?.unwrap_or_default();
     let working = if reply.is_empty() {
         None
     } else {
@@ -257,9 +257,15 @@ pub fn compare(
         return incomplete(out, "Declined. No journal entries read.");
     }
     let failures = show(out, "Affected", affected)?;
+    if out.stopped() {
+        return incomplete(out, "Check stopped.");
+    }
     let mut missing = failures.as_ref().is_none_or(|f| f.partial);
     if let Some(boot) = working {
         let previous = show(out, "Working", boot)?;
+        if out.stopped() {
+            return incomplete(out, "Check stopped.");
+        }
         missing |= previous.as_ref().is_none_or(|f| f.partial);
         if let (Some(current), Some(working)) = (&failures, &previous) {
             let (units, before) = (&current.units, &working.units);
@@ -306,10 +312,11 @@ struct Excerpt {
     partial: bool,
 }
 
-fn show(out: &mut impl Write, role: &str, boot: &Boot) -> io::Result<Option<Excerpt>> {
+fn show(out: &mut Console, role: &str, boot: &Boot) -> io::Result<Option<Excerpt>> {
     writeln!(out, "{role} journal: {}", boot.label())?;
-    let entries = match boot.failures() {
+    let entries = match boot.failures(out) {
         Ok(entries) => entries,
+        Err(_) if out.stopped() => return Ok(None),
         Err(reason) => {
             writeln!(out, "Journal unavailable: {}", text(&reason))?;
             return Ok(None);

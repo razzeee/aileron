@@ -1,7 +1,8 @@
 use crate::{
-    investigation::{Category, Investigation, prompt},
+    investigation::{Category, Investigation},
     services,
     services::Report,
+    terminal::Console,
 };
 use std::{
     fs::OpenOptions,
@@ -18,7 +19,7 @@ pub fn run() -> ExitCode {
     let report = services::check();
     match save(
         &mut io::stdin().lock(),
-        &mut io::stdout().lock(),
+        &mut Console::plain(),
         report.as_ref().ok(),
         &Investigation::default(),
     ) {
@@ -30,16 +31,16 @@ pub fn run() -> ExitCode {
     }
 }
 
-fn approved(input: &mut impl BufRead, out: &mut impl Write, label: &str) -> io::Result<bool> {
+fn approved(input: &mut impl BufRead, out: &mut Console, label: &str) -> io::Result<bool> {
     Ok(matches!(
-        prompt(input, out, label)?.as_deref(),
+        out.ask(input, label)?.as_deref(),
         Some("y" | "Y" | "yes" | "Yes")
     ))
 }
 
 fn excerpts(
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    out: &mut Console,
     report: Option<&Report>,
     investigation: &Investigation<'_>,
 ) -> io::Result<String> {
@@ -83,7 +84,7 @@ fn excerpts(
 
 pub fn save(
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    out: &mut Console,
     report: Option<&Report>,
     investigation: &Investigation<'_>,
 ) -> io::Result<()> {
@@ -94,15 +95,14 @@ pub fn save(
     let excerpts = excerpts(input, out, report, investigation)?;
     let mut preview = render(report, investigation, &excerpts, false);
     writeln!(out, "\n{preview}")?;
-    let mut destination = prompt(
+    let mut destination = out.ask(
         input,
-        out,
         "New file (hide to omit unit names, blank to cancel):",
     )?;
     if destination.as_deref() == Some("hide") {
         preview = render(report, investigation, &excerpts, true);
         writeln!(out, "\n{preview}")?;
-        destination = prompt(input, out, "New file (blank to cancel):")?;
+        destination = out.ask(input, "New file (blank to cancel):")?;
     }
     let Some(path) = destination.filter(|s| !s.is_empty()) else {
         return writeln!(out, "Cancelled.");

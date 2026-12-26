@@ -2,6 +2,7 @@ use crate::{
     investigation::{Category, Investigation, prompt},
     report::{Assessment, Outcome},
     services::Report,
+    terminal::Console,
     text,
 };
 use serde::{Deserialize, Serialize};
@@ -191,16 +192,16 @@ fn store(record: &Record) -> io::Result<()> {
     Ok(())
 }
 
-fn confirmed(input: &mut impl BufRead, out: &mut impl Write, label: &str) -> io::Result<bool> {
+fn confirmed(input: &mut impl BufRead, out: &mut Console, label: &str) -> io::Result<bool> {
     Ok(matches!(
-        prompt(input, out, label)?.as_deref(),
+        out.ask(input, label)?.as_deref(),
         Some("y" | "Y" | "yes" | "Yes")
     ))
 }
 
 pub fn save(
     input: &mut impl BufRead,
-    out: &mut impl Write,
+    out: &mut Console,
     earlier: &[Snapshot],
     mut current: Snapshot,
 ) -> io::Result<()> {

@@ -1,13 +1,13 @@
 use crate::{
     history::{self, Snapshot},
     services::Report,
+    terminal::Console,
     text,
 };
 use std::{
     ffi::OsString,
     io::{self, BufRead, IsTerminal, Read, Write},
     process::Command,
-    time::{Duration, Instant},
 };
 
 pub fn question(args: &[OsString]) -> Option<&str> {
@@ -59,7 +59,7 @@ impl Category<'_> {
         }
     }
 
-    fn read(self) -> Result<String, String> {
+    fn read(self, out: &mut Console) -> Result<String, String> {
         let mut command = Command::new("journalctl");
         command
             .args([
@@ -82,7 +82,8 @@ impl Category<'_> {
                 command.arg("--priority=err");
             }
         }
-        let output = crate::command::run(&mut command, Instant::now() + Duration::from_secs(2))
+        let output = out
+            .journal(&mut command)
             .map_err(|error| error.to_string())?;
         if !output.status.success() || !output.stderr.is_empty() {
             return Err(format!(
@@ -127,7 +128,7 @@ impl<'a> Investigation<'a> {
         &mut self,
         category: Category<'a>,
         input: &mut impl BufRead,
-        out: &mut impl Write,
+        out: &mut Console,
     ) -> io::Result<()> {
         writeln!(
             out,
@@ -139,13 +140,16 @@ impl<'a> Investigation<'a> {
                 out,
                 "Look for startup errors. Entries may include names and private messages."
             )?;
-            let reply = prompt(input, out, "Allow this read for this investigation? [y/N]")?;
+            let reply = out.ask(input, "Allow this read for this investigation? [y/N]")?;
             if !matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")) {
                 return writeln!(out, "Declined. No journal read.");
             }
             self.approvals.push(category);
         }
-        let entries = category.read();
+        let entries = category.read(out);
+        if out.stopped() {
+            return writeln!(out, "Check stopped.");
+        }
         match &entries {
             Ok(lines) => {
                 for line in lines.lines() {
@@ -169,7 +173,7 @@ impl<'a> Investigation<'a> {
 }
 
 pub fn run(
-    out: &mut impl Write,
+    out: &mut Console,
     initial: Option<&str>,
     report: Option<&Report>,
     assessment: &crate::report::Assessment,
@@ -195,9 +199,8 @@ pub fn run(
         out,
         "Type log to review the suggested journal check before allowing it."
     )?;
-    while let Some(answer) = prompt(
+    while let Some(answer) = out.menu(
         &mut input,
-        out,
         "Finding number, symptom, question, log, save, export or q to quit:",
     )? {
         let question = match answer.as_str() {

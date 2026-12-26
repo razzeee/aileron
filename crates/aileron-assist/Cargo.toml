@@ -9,7 +9,9 @@ aileron-portal-client = { path = "../aileron-portal-client" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
 regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+unicode-width = "0.2"

@@ -9,6 +9,7 @@ mod portal;
 mod report;
 mod services;
 mod storage;
+mod terminal;
 
 use aileron_portal_client::{Client, ModelPortal};
 use report::text;
@@ -62,6 +63,7 @@ struct Options {
     json: bool,
     full: bool,
     no_ai: bool,
+    full_screen: bool,
 }
 
 impl Options {
@@ -99,16 +101,23 @@ fn main() -> ExitCode {
         return export::run();
     }
     let mut options = Options::default();
-    if let Some(question) = investigation::question(&args) {
+    let args = if args.first().is_some_and(|arg| arg == "--full-screen") {
+        options.full_screen = true;
+        &args[1..]
+    } else {
+        &args[..]
+    };
+    if let Some(question) = investigation::question(args) {
         return assess(options, "services", Some(question), &[])
             .unwrap_or_else(report::write_error);
     }
     let mut command = Vec::new();
-    for arg in &args {
+    for arg in args {
         match arg.to_str() {
             Some("--json") => options.json = true,
             Some("--full") => options.full = true,
             Some("--no-ai") => options.no_ai = true,
+            Some("--full-screen") => options.full_screen = true,
             Some(word) => command.push(word),
             None => return report::usage(),
         }
@@ -146,9 +155,10 @@ fn assess(
         checks.push(storage::check(&result));
     }
     let ai = options.ai();
-    let mut out = io::stdout().lock();
+    let interactive = (name == "default" || question.is_some()) && !options.json;
+    let mut out = terminal::Console::new(interactive && options.full_screen)?;
     let assessment = report::write(&mut out, checks, options.json, ai)?;
-    if (name == "default" || question.is_some()) && !options.json {
+    if interactive {
         investigation::run(
             &mut out,
             question,
