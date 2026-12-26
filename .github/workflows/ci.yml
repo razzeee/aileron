@@ -204,6 +204,9 @@ jobs:
           cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl
           cargo build --locked -p aileron-portal-client --example terminal_consent
 
+      - name: Offline task assignments and public availability
+        run: unshare --net python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --tasks-only
+
       - name: Real portal, daemon and stub lifecycle
         run: >
           python3 tests/portal/ci_cgroups.py

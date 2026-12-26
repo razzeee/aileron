@@ -24,9 +24,9 @@ use aileron_varlink::aileron_Models::{
     Call_CountInstalledRuntimeImages, Call_DeleteProfile, Call_ExportManifest,
     Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
     Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
-    Call_RemoveRuntimeImage, Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo,
-    FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo,
-    RuntimeDependency, RuntimeImage, RuntimeImageCleanupError, RuntimeManifestInfo,
+    Call_RemoveRuntimeImage, Call_UnassignUseCase, Call_UpdateModel, Call_UpdateRuntimeImage,
+    CatalogProfileInfo, FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage,
+    ProfileInfo, RuntimeDependency, RuntimeImage, RuntimeImageCleanupError, RuntimeManifestInfo,
     UseCaseConflict, UseCaseFitScore, VarlinkInterface,
 };
 use serde::{Deserialize, Serialize};
@@ -1108,6 +1108,23 @@ impl VarlinkInterface for ModelsHandler {
                 .assign(use_case.clone(), profile_id.clone())
             {
                 return call.reply_assignment_failed(profile_id, use_case, error.to_string());
+            }
+            call.reply()
+        })
+    }
+
+    fn unassign_use_case(
+        &self,
+        call: &mut dyn Call_UnassignUseCase,
+        use_case: String,
+    ) -> varlink::Result<()> {
+        if !manifests::SUPPORTED_USE_CASES.contains(&use_case.as_str()) {
+            return call.reply_unassignment_failed(use_case, "Unknown task".into());
+        }
+        self.rt.block_on(async {
+            let mut guard = self.state.0.lock().await;
+            if let Err(error) = guard.assignments.unassign(&use_case) {
+                return call.reply_unassignment_failed(use_case, error.to_string());
             }
             call.reply()
         })

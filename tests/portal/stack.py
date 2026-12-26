@@ -1,7 +1,7 @@
 """Public D-Bus -> patched frontend -> daemon -> OCI stub.
 
 No installed services, session bus, model downloads or user data are used.
-Run after cargo build -p aileron-daemon -p aileron-runtime.
+Build the binaries listed in tests/portal/README.md first.
 """
 
 import argparse
@@ -91,6 +91,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--tasks-only", action="store_true",
+                        help="check aileronctl task assignments and public availability")
     parser.add_argument("--latency-json", type=Path, metavar="FILE",
                         help="only measure cold and warm public streaming requests against the stub")
     parser.add_argument(
@@ -101,6 +103,8 @@ def main():
     parser.add_argument("--systemone", nargs=2, type=Path, metavar=("MODEL_DIR", "ROOTFS"),
                         help="also install and exercise the real CPU classifier using local artifacts")
     args = parser.parse_args()
+    if args.tasks_only and (args.systemone or args.latency_json or args.check_cancellation):
+        parser.error("--tasks-only runs only the task assignment checks")
     if args.latency_json and (args.systemone or args.check_cancellation):
         parser.error("--latency-json runs only the CPU stub benchmark")
     build = args.build_dir.resolve()
@@ -235,6 +239,9 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        if args.tasks_only:
+            from task_assignments import prepare
+            prepare(env, data, profile)
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
@@ -247,7 +254,7 @@ def main():
             weights.mkdir(parents=True)
             shutil.copyfile(model_dir / "model.gguf", weights / "model.gguf")
             (rootfs.parent / "localhost_systemone_cpu").symlink_to(classifier_rootfs)
-        elif not args.latency_json:
+        elif not args.latency_json and not args.tasks_only:
             def get_info_response(interfaces):
                 reply = json.dumps({"parameters": {
                     "vendor": "Test",
@@ -293,7 +300,7 @@ def main():
         (data / "permissions.json").write_text(
             json.dumps(
                 {
-                    f"{app_id}/language.generate": {"allowed": False, "last_used": None},
+                    f"{app_id}/language.generate": {"allowed": args.tasks_only, "last_used": None},
                 }
             )
         )
@@ -348,6 +355,10 @@ def main():
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "experimental.Language1")
+            if args.tasks_only:
+                from task_assignments import check
+                check(binaries, env, interface, data)
+                return
 
             def create_session(connection, token, portal="experimental.Language1", task=use_case):
                 return xdp.Request(
