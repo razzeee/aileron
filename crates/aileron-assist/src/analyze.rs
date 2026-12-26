@@ -45,7 +45,7 @@ struct Args {
     question: String,
 }
 
-fn redact(value: &str) -> String {
+pub fn redact(value: &str) -> String {
     static SECRETS: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
         Regex::new(
             r#"(?ix)
