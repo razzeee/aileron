@@ -1,8 +1,10 @@
 mod command;
+mod investigation;
 mod report;
 mod services;
 
 use aileron_portal_client::{Client, ModelPortal};
+use report::text;
 use std::{env, io, process::ExitCode, time::Duration};
 
 fn ai_availability() -> &'static str {
@@ -34,44 +36,62 @@ fn ai_availability() -> &'static str {
     })
 }
 
+#[derive(Default)]
+struct Options {
+    json: bool,
+    full: bool,
+    no_ai: bool,
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    let mut json = false;
-    let mut full = false;
-    let mut no_ai = false;
+    let mut options = Options::default();
+    if let Some(question) = investigation::question(&args) {
+        return assess(options, true, Some(question)).unwrap_or_else(report::write_error);
+    }
     let mut command = Vec::new();
     for arg in &args {
         match arg.to_str() {
-            Some("--json") => json = true,
-            Some("--full") => full = true,
-            Some("--no-ai") => no_ai = true,
+            Some("--json") => options.json = true,
+            Some("--full") => options.full = true,
+            Some("--no-ai") => options.no_ai = true,
             Some(word) => command.push(word),
             None => return report::usage(),
         }
     }
     match command.as_slice() {
         [] | ["check", "services" | "all"] => {
-            let services = report::services(services::check());
-            let failed = services.outcome == report::Outcome::Failure;
-            let mut checks = vec![services];
-            if full {
-                checks.push(report::manager(services::manager_state()));
-                if failed {
-                    checks.push(report::Check::skipped(
-                        "service-journal",
-                        "Reading failed units' journal entries requires authorization.",
-                    ));
-                }
-            }
-            let ai = if no_ai {
-                "disabled"
-            } else if json {
-                ai_availability()
-            } else {
-                "unknown"
-            };
-            report::write(io::stdout().lock(), checks, json, ai)
+            assess(options, command.is_empty(), None).unwrap_or_else(report::write_error)
         }
         _ => report::usage(),
     }
+}
+
+fn assess(options: Options, default: bool, question: Option<&str>) -> io::Result<ExitCode> {
+    let result = services::check();
+    let services = report::services(&result);
+    let failed = services.outcome == report::Outcome::Failure;
+    let mut checks = vec![services];
+    if options.full {
+        checks.push(report::manager(services::manager_state()));
+        if failed {
+            checks.push(report::Check::skipped(
+                "service-journal",
+                "Reading failed units' journal entries requires authorization.",
+            ));
+        }
+    }
+    let ai = if options.no_ai {
+        "disabled"
+    } else if options.json {
+        ai_availability()
+    } else {
+        "unknown"
+    };
+    let mut out = io::stdout().lock();
+    let status = report::write(&mut out, checks, options.json, ai)?;
+    if default && !options.json {
+        investigation::run(&mut out, question, result.as_ref().ok())?;
+    }
+    Ok(status)
 }

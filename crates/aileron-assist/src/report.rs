@@ -7,11 +7,13 @@ use std::{
 };
 
 pub fn usage() -> ExitCode {
-    eprintln!("Usage: aileron-assist [check services|all] [--full] [--json] [--no-ai]");
+    eprintln!(
+        "Usage: aileron-assist [check services|all] [--full] [--json] [--no-ai]\n       aileron-assist [--] QUESTION"
+    );
     ExitCode::from(2)
 }
 
-fn text(value: &str) -> String {
+pub fn text(value: &str) -> String {
     let mut safe = String::new();
     for ch in value.chars() {
         if ch.is_control() {
@@ -79,7 +81,7 @@ pub fn manager(result: Result<String, String>) -> Check {
     }
 }
 
-pub fn services(result: Result<services::Report, String>) -> Check {
+pub fn services(result: &Result<services::Report, String>) -> Check {
     let report = match result {
         Ok(report) => report,
         Err(reason) => {
@@ -122,7 +124,7 @@ pub fn services(result: Result<services::Report, String>) -> Check {
             }
         }
     }
-    check.gaps = report.gaps;
+    check.gaps.clone_from(&report.gaps);
     check
 }
 
@@ -189,7 +191,7 @@ pub fn write(
     checks: Vec<Check>,
     json: bool,
     ai_availability: &'static str,
-) -> ExitCode {
+) -> io::Result<ExitCode> {
     let assessment = Assessment {
         target: "local system",
         boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -198,11 +200,13 @@ pub fn write(
         ai_availability,
         checks,
     };
-    if let Err(error) = assessment.render(out, json) {
-        if error.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("Cannot write assessment: {error}");
-        }
-        return ExitCode::from(3);
+    assessment.render(out, json)?;
+    Ok(assessment.status())
+}
+
+pub fn write_error(error: io::Error) -> ExitCode {
+    if error.kind() != io::ErrorKind::BrokenPipe {
+        eprintln!("Cannot write assessment: {error}");
     }
-    assessment.status()
+    ExitCode::from(3)
 }
