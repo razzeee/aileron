@@ -45,6 +45,18 @@ fn systemctl(deadline: Instant, args: &[&str]) -> Result<String, String> {
     String::from_utf8(output.stdout).map_err(|_| "Invalid systemctl output.".into())
 }
 
+pub fn manager_state() -> Result<String, String> {
+    let state = systemctl(
+        Instant::now() + Duration::from_secs(2),
+        &["show", "--property=SystemState", "--value"],
+    )?;
+    match state.trim() {
+        "running" | "degraded" | "starting" | "initializing" | "maintenance" | "stopping"
+        | "offline" => Ok(state.trim().into()),
+        _ => Err("Unexpected systemctl manager state.".into()),
+    }
+}
+
 pub fn check() -> Result<Report, String> {
     let deadline = Instant::now() + Duration::from_secs(2);
     let listing = systemctl(

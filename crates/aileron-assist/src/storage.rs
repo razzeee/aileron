@@ -1,10 +1,13 @@
 use std::{
-    io::{self, Write},
-    process::{Command, ExitCode},
+    process::Command,
     time::{Duration, Instant},
 };
 
-use crate::{command, services, text};
+use crate::{
+    command,
+    report::{Check, Outcome},
+    services,
+};
 
 #[derive(Default)]
 struct Space {
@@ -12,66 +15,70 @@ struct Space {
     gaps: Vec<String>,
 }
 
-pub fn check(
-    mut out: impl Write,
-    units: &Result<services::Report, String>,
-) -> io::Result<ExitCode> {
+pub fn check(units: &Result<services::Report, String>) -> Check {
     let space = space();
-    let mut failed = !space.full.is_empty();
-    let mut incomplete = !space.gaps.is_empty();
+    let mut findings = Vec::new();
+    let mut evidence = vec!["df -l -B1 --output=avail,target -x squashfs -x iso9660"];
+    let mut gaps: Vec<_> = space
+        .gaps
+        .into_iter()
+        .map(|reason| format!("df: {reason}"))
+        .collect();
     for (mount, available) in space.full {
-        writeln!(
-            out,
-            "Full filesystem at {}: {available} bytes available. Services writing here may fail.",
-            text(&mount)
-        )?;
-        writeln!(out, "  Next check: df -h -l")?;
-    }
-    for reason in space.gaps {
-        writeln!(out, "Incomplete: df: {}", text(&reason))?;
+        findings.push(format!("Full filesystem at {mount}: {available} bytes available. Services writing here may fail."));
+        findings.push("  Next check: df -h -l".into());
     }
     if let Ok(report) = units {
+        evidence.push("systemctl --system list-units --failed");
         for reason in &report.gaps {
-            incomplete = true;
-            writeln!(out, "Incomplete mount information: {}", text(reason))?;
+            gaps.push(format!("Mount information: {reason}"));
+        }
+        if report.failed.iter().any(|unit| unit.mount_path.is_some()) {
+            evidence.push("systemctl --system show --property=Id,Requires,Where,RequiredBy");
         }
         for unit in report
             .failed
             .iter()
             .filter(|unit| unit.name.ends_with(".mount"))
         {
-            failed = true;
             let path = unit.mount_path.as_deref().unwrap_or("unknown path");
-            writeln!(out, "Mount failed: {} ({})", text(path), text(&unit.name))?;
+            findings.push(format!("Mount failed: {path} ({})", unit.name));
             if let Some(names) = &unit.required_by {
                 for name in names
                     .split_ascii_whitespace()
                     .filter(|name| name.ends_with(".service"))
                 {
-                    writeln!(
-                        out,
-                        "  {} requires this mount and may fail to start.",
-                        text(name)
-                    )?;
+                    findings.push(format!(
+                        "  {name} requires this mount and may fail to start."
+                    ));
                 }
             }
             if unit.mount_path.is_none() || unit.required_by.is_none() {
-                writeln!(out, "  Incomplete: systemctl omitted mount details.")?;
+                gaps.push(format!(
+                    "systemctl omitted mount details for {}.",
+                    unit.name
+                ));
             }
-            writeln!(out, "  Next check: systemctl --failed --type=mount")?;
+            findings.push("  Next check: systemctl --failed --type=mount".into());
         }
     } else if let Err(reason) = units {
-        incomplete = true;
-        writeln!(out, "Mount failures unavailable: {}", text(reason))?;
+        gaps.push(format!("Mount failures unavailable: {reason}"));
     }
-    Ok(if failed {
-        ExitCode::FAILURE
-    } else if incomplete {
-        ExitCode::from(3)
+    let outcome = if !findings.is_empty() {
+        Outcome::Failure
+    } else if !gaps.is_empty() {
+        Outcome::Unavailable
     } else {
-        writeln!(out, "No full local filesystems or failed mount units.")?;
-        ExitCode::SUCCESS
-    })
+        findings.push("No full local filesystems or failed mount units.".into());
+        Outcome::Success
+    };
+    Check {
+        name: "storage",
+        outcome,
+        evidence,
+        findings,
+        gaps,
+    }
 }
 
 fn space() -> Space {
