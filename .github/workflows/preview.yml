@@ -24,7 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build host package
         run: |
-          cargo build --locked --release -p aileron -p aileronctl -p aileron-daemon
+          cargo build --locked --release -p aileron -p aileronctl -p aileron-assist -p aileron-daemon
           sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER"
           dnf install -y ./target/preview/rpmbuild/RPMS/x86_64/*.rpm
           rpm -V aileron

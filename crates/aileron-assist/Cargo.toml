@@ -6,7 +6,10 @@ license.workspace = true
 
 [dependencies]
 aileron-portal-client = { path = "../aileron-portal-client" }
+anyhow.workspace = true
 chrono.workspace = true
+clap.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -22,9 +22,11 @@ tar -xf %{SOURCE0} -C %{buildroot}
 %files
 %{_bindir}/aileron
 %{_bindir}/aileronctl
+%{_bindir}/aileron-assist
 %{_bindir}/aileron-daemon
 %{_prefix}/lib/systemd/user/aileron-daemon.service
 %{_datadir}/aileron/
 %{_datadir}/applications/io.github.razzeee.aileron.desktop
+%{_datadir}/applications/io.github.razzeee.aileron.Assist.desktop
 %{_datadir}/icons/hicolor/*/apps/io.github.razzeee.aileron*.svg
 %{_datadir}/metainfo/io.github.razzeee.aileron.metainfo.xml

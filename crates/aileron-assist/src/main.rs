@@ -1,8 +1,10 @@
+mod analyze;
 mod baseline;
 mod command;
 mod export;
 mod history;
 mod investigation;
+mod portal;
 mod report;
 mod services;
 mod storage;
@@ -68,6 +70,11 @@ fn main() -> ExitCode {
             eprintln!("Cannot open history: {}", text(&error.to_string()));
             ExitCode::from(3)
         });
+    }
+    if let [command, rest @ ..] = args.as_slice()
+        && command == "analyze"
+    {
+        return analyze::run(rest);
     }
     if let [command, action] = args.as_slice()
         && command == "baseline"
