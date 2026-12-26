@@ -36,10 +36,15 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config skopeo
+          sudo apt-get install -y --no-install-recommends dbus-daemon jq libdbus-1-dev pkg-config skopeo
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
+
+      - name: Check standalone headless builds
+        run: |
+          cargo check --locked -p aileron-assist
+          cargo check --locked -p aileron-daemon
 
       - name: cargo check (core crates only)
         run: >
@@ -62,6 +67,11 @@ jobs:
           -p aileron-daemon
           -p aileron-runtime
           -p aileron-runtime-wire
+
+      - name: Verify the recovery evidence format
+        run: |
+          cargo build --locked -p aileron-assist
+          python3 tests/assist/test_recovery.py
 
       - name: cargo clippy (core crates only)
         run: >
@@ -111,9 +121,11 @@ jobs:
             gcc \
             git \
             gtk4-devel \
+            jq \
             libadwaita-devel \
             openssl-devel \
             pkgconf-pkg-config \
+            rpm-build \
             tar \
             xz
 
@@ -134,6 +146,9 @@ jobs:
             target
           key: gtk-fedora-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: gtk-fedora-${{ runner.os }}-
+
+      - name: Check standalone management CLI
+        run: cargo check --locked -p aileronctl
 
       - name: cargo check (all crates)
         run: cargo check --locked --workspace
@@ -158,6 +173,14 @@ jobs:
 
       - name: cargo test (display-independent UI tests)
         run: cargo test --locked -p aileron -p aileronctl -p aileron-demo
+
+      - name: Install and verify the Fedora packages
+        env:
+          RPM_OUTPUT: ${{ runner.temp }}/preview
+        run: |
+          cargo build --locked -p aileronctl -p aileron-daemon -p aileron-assist
+          sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER" debug
+          bash packaging/preview/check-rpm.sh
 
   model-portals:
     name: Patched frontend and real stub stack

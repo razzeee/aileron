@@ -16,7 +16,7 @@ jobs:
           openssl-devel dbus-devel meson libdex-devel python3-libdex json-glib-devel fuse3-devel
           gdk-pixbuf2-devel gstreamer1-plugins-base-devel pipewire-devel
           wireplumber-devel geoclue2-devel libgudev-devel systemd-devel
-          gettext bubblewrap glib2-devel flatpak-devel
+            gettext bubblewrap glib2-devel flatpak-devel jq desktop-file-utils
       - uses: actions/checkout@v7
         with:
           submodules: true
@@ -26,9 +26,7 @@ jobs:
         run: |
           cargo build --locked --release -p aileron -p aileronctl -p aileron-assist -p aileron-daemon
           sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER"
-          dnf install -y ./target/preview/rpmbuild/RPMS/x86_64/*.rpm
-          rpm -V aileron aileron-daemon aileron-assist
-          test "$(stat -c '%U:%G:%a' /usr/libexec/aileron-assist-journal)" = root:root:755
+          bash packaging/preview/check-rpm.sh
       - name: Build pinned portal using Fedora's helper and data paths
         run: |
           meson setup target/xdp xdg-desktop-portal --prefix=/usr --buildtype=release \

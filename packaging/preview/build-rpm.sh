@@ -1,15 +1,18 @@
 #!/bin/sh
 set -eu
 
-number=${1:?usage: build-rpm.sh PREVIEW_NUMBER}
+number=${1:?usage: build-rpm.sh PREVIEW_NUMBER [debug|release]}
 case "$number" in *[!0-9]*) exit 2 ;; esac
-out=$PWD/target/preview
+profile=${2:-release}
+case "$profile" in debug|release) ;; *) exit 2 ;; esac
+bin=target/$profile
+out=${RPM_OUTPUT:-$PWD/target/preview}
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-DESTDIR="$stage" PREFIX=/usr sh crates/aileron/install.sh target/release/aileron
-install -m755 target/release/aileronctl target/release/aileron-assist target/release/aileron-daemon "$stage/usr/bin/"
-install -Dm755 target/release/aileron-assist-journal "$stage/usr/libexec/aileron-assist-journal"
+DESTDIR="$stage" PREFIX=/usr sh crates/aileron/install.sh "$bin/aileron"
+install -m755 "$bin/aileronctl" "$bin/aileron-assist" "$bin/aileron-daemon" "$stage/usr/bin/"
+install -Dm755 "$bin/aileron-assist-journal" "$stage/usr/libexec/aileron-assist-journal"
 install -m644 crates/aileron-assist/io.github.razzeee.aileron.Assist.desktop "$stage/usr/share/applications/"
 install -Dm644 systemd/aileron-daemon.service "$stage/usr/lib/systemd/user/aileron-daemon.service"
 mkdir -p "$stage/usr/share/aileron"
