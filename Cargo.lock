@@ -45,7 +45,9 @@ dependencies = [
 name = "aileron-assist"
 version = "0.1.0"
 dependencies = [
+ "aileron-ipc",
  "aileron-portal-client",
+ "aileron-varlink",
  "anyhow",
  "chrono",
  "clap",

@@ -95,6 +95,18 @@ impl Console {
         Ok(console)
     }
 
+    pub fn authorize(&mut self, command: &mut Command) -> io::Result<Output> {
+        if self.screen.is_none() {
+            return command.output();
+        }
+        execute!(self.stdout, LeaveAlternateScreen)?;
+        terminal::disable_raw_mode()?;
+        let result = command.output();
+        terminal::enable_raw_mode()?;
+        execute!(self.stdout, EnterAlternateScreen)?;
+        result
+    }
+
     pub fn journal(&mut self, command: &mut Command) -> io::Result<Output> {
         self.stopped = false;
         if self.screen.is_some() {

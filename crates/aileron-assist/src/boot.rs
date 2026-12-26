@@ -1,14 +1,16 @@
-use crate::{report, terminal::Console, text};
+use crate::{
+    report,
+    scope::{self, START_FAILED, UNIT_FAILED, valid_id},
+    terminal::Console,
+    text,
+};
 use chrono::DateTime;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     io::{self, BufRead, IsTerminal, Write},
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, Stdio},
 };
-
-const START_FAILED: &str = "be02cf6855d2428ba40df7e9d022f03d";
-const UNIT_FAILED: &str = "d9b373ed55a64feb8242e02dbe79a49c";
 
 pub struct Entry {
     pub time: DateTime<chrono::Utc>,
@@ -50,59 +52,12 @@ impl Boot {
             }
             args.push(field);
         }
-        let mut entries = Vec::new();
-        for line in journal(&args, out)?.lines() {
-            let row: Value = serde_json::from_str(line).map_err(|_| "Invalid journal record.")?;
-            if row["_BOOT_ID"] != self.id || entries.len() == 20 {
-                return Err("Journal returned records outside the selected scope.".into());
-            }
-            let time = row["__REALTIME_TIMESTAMP"]
-                .as_str()
-                .and_then(|s| s.parse().ok())
-                .and_then(DateTime::from_timestamp_micros)
-                .ok_or("Missing journal timestamp.")?;
-            let message = row["MESSAGE"]
-                .as_str()
-                .ok_or("Missing or oversized journal message.")?
-                .to_owned();
-            let failed_unit = if row["_PID"] == "1"
-                && matches!(row["MESSAGE_ID"].as_str(), Some(START_FAILED | UNIT_FAILED))
-            {
-                Some(
-                    row["UNIT"]
-                        .as_str()
-                        .ok_or("Missing failed unit name.")?
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            entries.push(Entry {
-                time,
-                message,
-                failed_unit,
-            });
-        }
-        if entries.is_empty() {
-            return Err("No matching entries visible. Records may have expired or access may be restricted.".into());
-        }
-        Ok(entries)
+        parse_entries(&self.id, &journal(&args, out)?)
     }
 
     pub fn failures(&self, out: &mut Console) -> Result<Vec<Entry>, String> {
-        self.entries(
-            &[
-                "PRIORITY=0",
-                "PRIORITY=1",
-                "PRIORITY=2",
-                "PRIORITY=3",
-                "+",
-                "_PID=1",
-                &format!("MESSAGE_ID={START_FAILED}"),
-                &format!("MESSAGE_ID={UNIT_FAILED}"),
-            ],
-            out,
-        )
+        let filters = scope::failure_filters();
+        self.entries(&filters.each_ref().map(String::as_str), out)
     }
 
     fn label(&self) -> String {
@@ -120,8 +75,123 @@ impl Boot {
     }
 }
 
-fn valid_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+fn parse_entries(id: &str, rows: &str) -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    for line in rows.lines() {
+        let row: Value = serde_json::from_str(line).map_err(|_| "Invalid journal record.")?;
+        if row["_BOOT_ID"] != id || entries.len() == 20 {
+            return Err("Journal returned records outside the selected scope.".into());
+        }
+        let time = row["__REALTIME_TIMESTAMP"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .and_then(DateTime::from_timestamp_micros)
+            .ok_or("Missing journal timestamp.")?;
+        let message = row["MESSAGE"]
+            .as_str()
+            .ok_or("Missing or oversized journal message.")?
+            .to_owned();
+        let failed_unit = if row["_PID"] == "1"
+            && matches!(row["MESSAGE_ID"].as_str(), Some(START_FAILED | UNIT_FAILED))
+        {
+            Some(
+                row["UNIT"]
+                    .as_str()
+                    .ok_or("Missing failed unit name.")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        entries.push(Entry {
+            time,
+            message,
+            failed_unit,
+        });
+    }
+    if entries.is_empty() {
+        return Err(
+            "No matching entries visible. Records may have expired or access may be restricted."
+                .into(),
+        );
+    }
+    Ok(entries)
+}
+
+pub enum Protected<'a> {
+    Failures,
+    Errors,
+    Service(&'a str),
+}
+
+pub fn protected(
+    id: &str,
+    scope: Protected,
+    input: &mut impl BufRead,
+    out: &mut Console,
+) -> io::Result<Option<Vec<Entry>>> {
+    const HELPER: &str = "/usr/libexec/aileron-assist-journal";
+    let mut auth = Command::new("/usr/bin/pkexec");
+    auth.env_clear()
+        .arg(HELPER)
+        .arg(id)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit());
+    let description = match scope {
+        Protected::Failures => {
+            auth.arg("failures");
+            "system errors and systemd unit failures".to_owned()
+        }
+        Protected::Errors => {
+            auth.arg("errors");
+            "system errors".to_owned()
+        }
+        Protected::Service(name) if scope::valid_service(name) => {
+            auth.args(["unit", name]);
+            format!("messages from {name}")
+        }
+        Protected::Service(_) => {
+            writeln!(out, "Protected reads require an exact service name.")?;
+            return Ok(None);
+        }
+    };
+    if !valid_id(id) {
+        writeln!(out, "Protected read skipped. Missing boot ID.")?;
+        return Ok(None);
+    }
+    writeln!(
+        out,
+        "To check startup, read the last 20 protected {description} on the local system for boot {id}. Messages may be private."
+    )?;
+    let reply = out.ask(
+        input,
+        "Request system authorization for this read only? [y/N]",
+    )?;
+    if !matches!(reply.as_deref(), Some("y" | "Y" | "yes" | "Yes")) {
+        writeln!(out, "Declined. No protected read.")?;
+        return Ok(None);
+    }
+    if !std::path::Path::new(HELPER).is_file() {
+        writeln!(out, "Protected journal helper unavailable.")?;
+        return Ok(None);
+    }
+    match out.authorize(&mut auth) {
+        Ok(output) if output.status.success() => {
+            if let Ok(rows) = std::str::from_utf8(&output.stdout)
+                && let Ok(entries) = parse_entries(id, rows)
+            {
+                return Ok(Some(entries));
+            }
+            writeln!(out, "Invalid protected journal response.")?;
+        }
+        Ok(output) if matches!(output.status.code(), Some(126 | 127)) => writeln!(
+            out,
+            "System authorization cancelled, denied or unavailable."
+        )?,
+        Ok(_) => writeln!(out, "No protected entries available for this read.")?,
+        Err(_) => writeln!(out, "System authorization unavailable.")?,
+    }
+    Ok(None)
 }
 
 fn journal(args: &[&str], out: &mut Console) -> Result<String, String> {
@@ -222,11 +292,12 @@ pub fn compare(
     input: &mut impl BufRead,
     out: &mut Console,
 ) -> io::Result<ExitCode> {
-    with_boots(
+    with_selection(
         selector,
         input,
         out,
         "Read the last 20 visible system journal errors and unit failures per selected boot to compare startup. Messages may be private.",
+        true,
         compare_failures,
     )
 }
@@ -238,6 +309,24 @@ pub fn with_boots(
     scope: &str,
     check: impl FnOnce(&mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
 ) -> io::Result<ExitCode> {
+    with_selection(
+        selector,
+        input,
+        out,
+        scope,
+        false,
+        |_, out, affected, working| check(out, affected, working),
+    )
+}
+
+fn with_selection<R: BufRead>(
+    selector: Option<&str>,
+    input: &mut R,
+    out: &mut Console,
+    scope: &str,
+    allow_protected_failures: bool,
+    check: impl FnOnce(&mut R, &mut Console, &Boot, Option<&Boot>) -> io::Result<ExitCode>,
+) -> io::Result<ExitCode> {
     writeln!(
         out,
         "Local journal: list dates and IDs for up to 20 recent boots to select a comparison."
@@ -248,8 +337,44 @@ pub fn with_boots(
     let boots = match records(out) {
         Ok(boots) => boots,
         Err(_) if out.stopped() => return incomplete(out, "Check stopped."),
-        Err(e) => return incomplete(out, &format!("Boot history unavailable: {}", text(&e))),
+        Err(e) => {
+            writeln!(out, "Boot history unavailable: {}", text(&e))?;
+            Vec::new()
+        }
     };
+    if boots.is_empty() {
+        if !allow_protected_failures {
+            return incomplete(out, "No boot history available.");
+        }
+        let id = match selector {
+            Some("0") | None => report::current_boot().map(|id| id.replace('-', "")),
+            Some(id) if valid_id(id) => Some(id.to_ascii_lowercase()),
+            _ => None,
+        };
+        let Some(id) = id.filter(|id| valid_id(id)) else {
+            return incomplete(out, "Cannot resolve the boot offset. Specify a boot ID.");
+        };
+        writeln!(
+            out,
+            "No boot list. Check only local boot {id} for the last 20 system errors and unit failures. Messages may be private."
+        )?;
+        if !approve(input, out)? {
+            return incomplete(out, "Declined. No journal entries read.");
+        }
+        let Some(entries) = protected(&id, Protected::Failures, input, out)? else {
+            return incomplete(out, "No entries read.");
+        };
+        let excerpt = display(out, entries)?;
+        writeln!(
+            out,
+            "Boot comparison unavailable. Timing alone cannot prove a cause."
+        )?;
+        return Ok(if excerpt.units.is_empty() {
+            ExitCode::from(3)
+        } else {
+            ExitCode::FAILURE
+        });
+    }
     for boot in &boots {
         writeln!(out, "{}", boot.label())?;
     }
@@ -283,21 +408,22 @@ pub fn with_boots(
     if !approve(input, out)? {
         return incomplete(out, "Declined. No journal entries read.");
     }
-    check(out, affected, working)
+    check(input, out, affected, working)
 }
 
 fn compare_failures(
+    input: &mut impl BufRead,
     out: &mut Console,
     affected: &Boot,
     working: Option<&Boot>,
 ) -> io::Result<ExitCode> {
-    let failures = show(out, "Affected", affected)?;
+    let failures = show(input, out, "Affected", affected)?;
     if out.stopped() {
         return incomplete(out, "Check stopped.");
     }
     let mut missing = failures.as_ref().is_none_or(|f| f.partial);
     if let Some(boot) = working {
-        let previous = show(out, "Working", boot)?;
+        let previous = show(input, out, "Working", boot)?;
         if out.stopped() {
             return incomplete(out, "Check stopped.");
         }
@@ -347,16 +473,28 @@ struct Excerpt {
     partial: bool,
 }
 
-fn show(out: &mut Console, role: &str, boot: &Boot) -> io::Result<Option<Excerpt>> {
+fn show(
+    input: &mut impl BufRead,
+    out: &mut Console,
+    role: &str,
+    boot: &Boot,
+) -> io::Result<Option<Excerpt>> {
     writeln!(out, "{role} journal: {}", boot.label())?;
     let entries = match boot.failures(out) {
         Ok(entries) => entries,
         Err(_) if out.stopped() => return Ok(None),
         Err(reason) => {
             writeln!(out, "Journal unavailable: {}", text(&reason))?;
-            return Ok(None);
+            let Some(entries) = protected(&boot.id, Protected::Failures, input, out)? else {
+                return Ok(None);
+            };
+            entries
         }
     };
+    display(out, entries).map(Some)
+}
+
+fn display(out: &mut impl Write, entries: Vec<Entry>) -> io::Result<Excerpt> {
     let mut units = BTreeSet::new();
     let partial = entries.len() == 20;
     if partial {
@@ -380,5 +518,5 @@ fn show(out: &mut Console, role: &str, boot: &Boot) -> io::Result<Option<Excerpt
     if units.is_empty() {
         writeln!(out, "No systemd unit failures identified in this excerpt.")?;
     }
-    Ok(Some(Excerpt { units, partial }))
+    Ok(Excerpt { units, partial })
 }
