@@ -8,13 +8,23 @@ results. Never run Assist as root.
 ## Run a disposable guest with QEMU
 
 On a Linux host with KVM, QEMU, `qemu-img` and `flock`, set `ASSIST_VM_DIR`
-to a private directory outside the checkout. Allow space for a 100 GiB disk
-per variant plus writes to the snapshots. Run one guest at a time. Use a
-verified Fedora release ISO. The launcher checks KVM and available memory
+to a private directory outside the checkout. Choose a guest size before
+installation and keep it for the entire run. Each size has separate disks
+and snapshots. Allow extra space for snapshot writes.
+
+| `ASSIST_VM_RAM_GIB` | CPUs | Disk | Coverage |
+|---|---:|---:|---|
+| `4` | 2 | 40 GiB | Guided recovery and journal authorization on smaller hosts |
+| `8` | 4 | 40 GiB | Guided recovery and journal authorization |
+| `24` (default) | 8 | 100 GiB | Full suite including model consent and offline CPU inference |
+
+Run one guest at a time. Use a verified Fedora release ISO.
+The launcher checks KVM and available memory
 before boot. It uses standard VGA and never shares host directories.
 
 ```bash
 export ASSIST_VM_DIR="$HOME/assist-guests"
+export ASSIST_VM_RAM_GIB=8
 vm() { bash tests/assist/vm.sh workstation "$@"; }
 vm install /path/to/verified-workstation.iso
 ```
@@ -35,9 +45,74 @@ access for installation. The ready boots have no internet adapter.
    The launcher discards the run's overlay when QEMU exits. It refuses to
    replace snapshots. Keep the entire disk chain together.
 
-## Prepare two guests
+## Prepare a 4 or 8 GiB guest
 
-Use the Fedora 44 x86_64 Workstation and Silverblue release ISOs with newer
+Use an x86_64 Workstation or Silverblue release matching the RPM's Fedora
+version. Choose an image with a newer kernel or deployment available. Create
+an administrator named `tester` and a separate standard user for desktop
+checks. Copy this checkout to `~/aileron` in the tester account. Extract
+the `assist-recovery-x86_64` artifact from the same revision's CI run in an
+empty directory inside the guest. Only use an artifact from a trusted build.
+Run these commands there:
+
+```bash
+if test -e /run/ostree-booted; then
+    sudo rpm-ostree install --allow-inactive ./aileron-assist-*.rpm jq openssh-server
+else
+    sudo dnf5 install --setopt=install_weak_deps=False ./aileron-assist-*.rpm jq openssh-server
+fi
+sudo mkdir -p /var/log/journal
+sudo systemd-tmpfiles --create --prefix /var/log/journal
+sudo journalctl --flush
+```
+
+Reboot into the installed system. Verify that `rpm -V aileron-assist`
+succeeds and `rpm -q aileron aileron-daemon` reports both absent. For SSH,
+use the isolated network setup below. Skip the source build and model setup.
+Power off and take the `first-use` snapshot.
+
+### Check protected journal access
+
+Use a disposable `vm run first-use` clone. As `tester`, create two distinct
+system journal records:
+
+```bash
+sudo systemd-run --wait --unit=assist-selected /usr/bin/echo selected-marker
+sudo systemd-run --wait --unit=assist-other /usr/bin/echo unrelated-marker
+```
+
+Log in on a text console as the standard user without journal access.
+Check that ordinary `journalctl -b -u assist-selected.service` cannot show
+the marker. Cancel the polkit prompt and verify that `pkexec` exits with
+status 126 and prints no journal records.
+
+```bash
+boot=$(tr -d '-' </proc/sys/kernel/random/boot_id)
+pkexec /usr/libexec/aileron-assist-journal "$boot" unit assist-selected.service
+echo "$?"
+```
+
+In the same shell, approve the next request through polkit. Require `true`
+from jq and exit status 0 from the pipeline.
+
+```bash
+set -o pipefail
+pkexec /usr/libexec/aileron-assist-journal "$boot" unit assist-selected.service |
+    jq -es --arg boot "$boot" '
+      any(.[]; .MESSAGE == "selected-marker") and
+      all(.[]; ._BOOT_ID == $boot and ._SYSTEMD_UNIT == "assist-selected.service"
+               and .MESSAGE != "unrelated-marker")'
+```
+
+Record a missing authentication agent separately from a user denial. Shut
+down the clone. Start `vm setup` and continue at [Create the failure](#create-the-failure).
+Run the guided and inconclusive scenarios. Leave the model consent and CPU
+rows unverified until the full suite runs.
+
+## Prepare a 24 GiB guest
+
+Unset `ASSIST_VM_RAM_GIB` before installation. Use the Fedora 44 x86_64
+Workstation and Silverblue release ISOs with newer
 updates available. Record ISO checksums. Give each guest 8 virtual CPUs with
 host CPU features, 24 GiB RAM, 100 GiB disk, standard VGA, no 3D acceleration
 or device passthrough, and a temporary internet adapter. Add a second adapter
@@ -64,6 +139,14 @@ fi
 sudo mkdir -p /var/log/journal
 sudo systemd-tmpfiles --create --prefix /var/log/journal
 sudo journalctl --flush
+```
+
+### Isolated SSH setup for either guest size
+
+Skip this step for console-only runs. On the private switch, give the test
+client `192.0.2.1/24` and disable forwarding, gateways and DHCP.
+
+```bash
 sudo systemctl enable --now sshd
 nmcli device status
 read -rp 'Private adapter name: ' nic
@@ -74,7 +157,11 @@ sudo nmcli connection up isolated
 ```
 
 Install the test client's public key for `tester` and verify
-`ssh -t tester@192.0.2.2` from the client. Reboot into the prepared system. Verify that
+`ssh -t tester@192.0.2.2` from the client.
+
+### Build the full suite in the 24 GiB guest
+
+Reboot into the prepared system. Verify that
 a second boot entry will fit. Stop if the build dependencies or a later update
 are unavailable. Use a matching earlier compose with the dependencies in that
 case. Build the pinned portal and install the real host identity:
@@ -264,8 +351,10 @@ Stop if the fault did not occur. Keep this ground truth out of the questions.
   inference. Check the user journal for runtime startup and download failures.
 * **Guided:** Skip the startup block. Run
   `systemctl --user mask --runtime --now xdg-desktop-portal.service`.
-  Require `busctl --user list --acquired` to show no desktop portal owner and
-  `aileronctl profiles` to fail to connect. Check both again after investigation.
+  Require `busctl --user list --acquired` to show no desktop portal owner.
+  On standalone guests, verify that `rpm -q aileron-daemon` reports no
+  installed package. On full guests, require `aileronctl profiles` to fail
+  to connect. Repeat both checks after the investigation.
   Leave AI enabled to test the failure path.
 
 Run `aileron-assist check graphics`. Approve the boot list, enter F then W as
@@ -348,6 +437,7 @@ fail or skipped, the reason and a reference to the private run record.
 
 | Run | Workstation | Silverblue |
 |---|---|---|
+| Protected journal approval, denial and scope | Blocked | Blocked |
 | Fresh consent, saved grant and revocation, console | Blocked | Blocked |
 | Fresh consent, saved grant and revocation, SSH | Blocked | Blocked |
 | Console, offline CPU | Blocked | Blocked |
@@ -356,7 +446,7 @@ fail or skipped, the reason and a reference to the private run record.
 | SSH, no portal or daemon | Blocked | Blocked |
 | Inconclusive repeat | Blocked | Blocked |
 
-For each run keep the date, image and source revisions, transport, network
+For each run keep the guest RAM, date, image and source revisions, transport, network
 and GPU checks, profile and image digest, authorization states, prompts,
 CPU result, terminal size and screen reader result. Keep the three JSON files,
 jq status, W/F/R releases and checksums, journal timestamps, transaction or

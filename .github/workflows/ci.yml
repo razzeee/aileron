@@ -182,6 +182,14 @@ jobs:
           sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER" debug
           bash packaging/preview/check-rpm.sh
 
+      - name: Save the standalone Assist RPM for disposable guests
+        uses: actions/upload-artifact@v7
+        with:
+          name: assist-recovery-x86_64
+          path: ${{ runner.temp }}/preview/rpmbuild/RPMS/x86_64/aileron-assist-*.rpm
+          if-no-files-found: error
+          retention-days: 7
+
   model-portals:
     name: Patched frontend and real stub stack
     runs-on: ubuntu-24.04

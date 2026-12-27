@@ -17,6 +17,12 @@ case "$action:$source:$#" in
 esac
 
 root=${ASSIST_VM_DIR:?Set ASSIST_VM_DIR to a private directory on the test volume}
+ram=${ASSIST_VM_RAM_GIB-24}
+case $ram in
+    24) cpus=8; size=100G ;;
+    8|4) cpus=$((ram / 2)); size=40G; root=$root/guided-${ram}G ;;
+    *) echo "ASSIST_VM_RAM_GIB must be 4, 8 or 24" >&2; exit 2 ;;
+esac
 mkdir -p -- "$root/$variant"
 cd -- "$root/$variant"
 exec 9>.lock
@@ -37,16 +43,16 @@ if [[ $action == snapshot ]]; then
 fi
 
 [[ -r /dev/kvm && -w /dev/kvm ]] || { echo "KVM is unavailable" >&2; exit 1; }
-awk '/^MemAvailable:/ {available=$2} END {exit !(available >= 24*1024*1024)}' /proc/meminfo || {
-    echo "Guest needs 24 GiB available memory" >&2
+awk -v ram="$ram" '/^MemAvailable:/ {available=$2} END {exit !(available >= ram*1024*1024)}' /proc/meminfo || {
+    echo "Guest needs $ram GiB available memory" >&2
     exit 1
 }
 disk=setup.qcow2
-args=(-enable-kvm -cpu host -smp 8 -m 24G -vga std -name "assist-$variant"
+args=(-enable-kvm -cpu host -smp "$cpus" -m "${ram}G" -vga std -name "assist-$variant"
       -smbios "type=1,product=Aileron recovery $variant")
 if [[ $action == install ]]; then
     [[ ! -e $disk ]] || { echo "Setup disk already exists" >&2; exit 1; }
-    qemu-img create -q -f qcow2 "$disk" 100G
+    qemu-img create -q -f qcow2 "$disk" "$size"
     args+=(-cdrom "$iso" -boot once=d)
 fi
 if [[ $action == run ]]; then
