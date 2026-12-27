@@ -83,8 +83,9 @@ sudo systemd-run --wait --unit=assist-other /usr/bin/echo unrelated-marker
 
 Log in on a text console as the standard user without journal access.
 Check that ordinary `journalctl -b -u assist-selected.service` cannot show
-the marker. Cancel the polkit prompt and verify that `pkexec` exits with
-status 126 and prints no journal records.
+the marker. Press Ctrl+C at the terminal password prompt. Check for exit
+status 130 and no journal records. If the authentication agent has its own
+Cancel action, use it in a separate run and check for status 126.
 
 ```bash
 boot=$(tr -d '-' </proc/sys/kernel/random/boot_id)
@@ -104,7 +105,8 @@ pkexec /usr/libexec/aileron-assist-journal "$boot" unit assist-selected.service 
                and .MESSAGE != "unrelated-marker")'
 ```
 
-Record a missing authentication agent separately from a user denial. Shut
+Record cancellation, policy denial and a missing authentication agent
+separately. A policy denial must return 127 without journal records. Shut
 down the clone. Start `vm setup` and continue at [Create the failure](#create-the-failure).
 Run the guided and inconclusive scenarios. Leave the model consent and CPU
 rows unverified until the full suite runs.
