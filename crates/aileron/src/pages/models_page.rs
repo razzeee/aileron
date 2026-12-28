@@ -1619,11 +1619,7 @@ fn render_readiness_list(
                     "Assigned"
                 },
             );
-            let better = better_catalog_candidate(&catalog, &profile.profile_id, use_case);
-            if let Some(candidate) = better {
-                let hint = better_action_hint(&catalog, &profile.profile_id, candidate, use_case);
-                row.set_subtitle(&format!("{hint} with {}", candidate.profile_id));
-            }
+            row.set_subtitle(&assigned_task_subtitle(profile, &catalog, use_case));
             let current = profile.clone();
             let catalog = catalog.clone();
             let profiles = profiles.clone();
@@ -1689,11 +1685,6 @@ fn render_readiness_list(
         let candidate = best_missing_candidate(&catalog, &assigned, use_case);
 
         if let Some(profile) = candidate {
-            let status = if profile.installing {
-                "Installing"
-            } else {
-                fit_label(&profile.fit_level, profile.recommended)
-            };
             let button = Button::with_label(&install_label(profile));
             button.set_valign(gtk4::Align::Center);
             button.set_sensitive(!profile.installing);
@@ -1704,14 +1695,17 @@ fn render_readiness_list(
                 let window = btn.root().and_then(|r| r.downcast::<gtk4::Window>().ok());
                 install_catalog_profile(profile_id.clone(), lists_for_install.clone(), window);
             });
-            let row = task_row(use_case, status);
+            let row = task_row(
+                use_case,
+                if profile.installing {
+                    "Installing"
+                } else {
+                    "Not assigned"
+                },
+            );
             attach_recommendation(&row, profile, use_case, button);
-            row.set_subtitle(&format!(
-                "{} · {}",
-                profile.profile_id,
-                format_size(profile.disk_size_gb)
-            ));
-            rows.push((readiness_sort_key(status), use_case, row));
+            row.set_subtitle(&missing_task_subtitle(profile));
+            rows.push((readiness_sort_key("Not assigned"), use_case, row));
         } else {
             let row = readiness_row(
                 use_case,
@@ -1763,6 +1757,36 @@ fn task_row(use_case: &str, label: &str) -> ActionRow {
     row.add_suffix(&state);
     row.add_suffix(&gtk4::Image::from_icon_name("go-next-symbolic"));
     row
+}
+
+fn assigned_task_subtitle(
+    profile: &ProfileInfo,
+    catalog: &[CatalogProfileInfo],
+    task: &str,
+) -> String {
+    let id = &profile.profile_id;
+    if better_catalog_candidate(catalog, id, task).is_some() {
+        return format!("{id} · Higher-fit option available");
+    }
+    if catalog
+        .iter()
+        .find(|candidate| candidate.profile_id == *id)
+        .is_some_and(|candidate| {
+            fit_label(&candidate.fit_level, candidate.recommended) == "Recommended"
+        })
+    {
+        return format!("{id} · Recommended");
+    }
+    id.clone()
+}
+
+fn missing_task_subtitle(profile: &CatalogProfileInfo) -> String {
+    let id = &profile.profile_id;
+    let size = format_size(profile.disk_size_gb);
+    match fit_label(&profile.fit_level, profile.recommended) {
+        "Recommended" => format!("Suggested: {id} · {size}"),
+        fit => format!("{id} · {fit} · {size}"),
+    }
 }
 
 fn task_alternatives<'a>(
@@ -2160,11 +2184,19 @@ fn readiness_row(
     let row = task_row(
         use_case,
         match status {
-            "Installed" => "Profile installed",
+            "Installed" => "Not assigned",
             "Missing" => "Unavailable",
             other => other,
         },
     );
+    if let Some(id) = profile {
+        let subtitle = if action_hint.is_some() {
+            format!("Installed: {id} · Higher-fit option available")
+        } else {
+            format!("Installed: {id}")
+        };
+        row.set_subtitle(&subtitle);
+    }
     let details = PreferencesGroup::builder()
         .title(match status {
             "Installed" => "Installed Profile",
@@ -2178,7 +2210,6 @@ fn readiness_row(
         .build();
     details.add(&recommendation);
     if let Some(hint) = action_hint {
-        row.set_subtitle(hint);
         details.add(
             &ActionRow::builder()
                 .use_markup(false)
