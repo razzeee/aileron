@@ -4,9 +4,9 @@
 
 **Blocked by:** 05: Guide an investigation in plain text
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Support the current boot, `check boot --previous` and explicit boot selection. Show dates and stable boot identities before comparison.
-- [ ] Ask which boot worked. Use only evidence from the selected target and boot. Distinguish the earliest observed failure from a proven cause.
-- [ ] Apply journal approval and output bounds. Explain expired, partial or inaccessible records and offer another check.
-- [ ] Test several failed boots in a row, a healthy live service that failed previously, refused access and missing persistent history.
+- [x] Support the current boot, `check boot --previous` and explicit boot selection. Show dates and stable boot identities before comparison.
+- [x] Ask which boot worked. Use only evidence from the selected target and boot. Distinguish the earliest observed failure from a proven cause.
+- [x] Apply journal approval and output bounds. Explain expired, partial or inaccessible records and offer another check.
+- [x] Test several failed boots in a row, a healthy live service that failed previously, refused access and missing persistent history.

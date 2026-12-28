@@ -23,11 +23,12 @@ use aileron_varlink::aileron_Models::{
     Call_AssignUseCase, Call_CancelInstall, Call_CheckModelUpdate,
     Call_CountInstalledRuntimeImages, Call_DeleteProfile, Call_ExportManifest,
     Call_InstallManifest, Call_InstallUrlProfile, Call_List, Call_ListCatalog, Call_ListInstalls,
-    Call_ListRuntimeImages, Call_ListRuntimeManifests, Call_PruneUnusedRuntimeImages,
-    Call_RemoveRuntimeImage, Call_UpdateModel, Call_UpdateRuntimeImage, CatalogProfileInfo,
-    FitScoreComponents, InstallProgress, InstallStatus, OciRuntimeImage, ProfileInfo,
-    RuntimeDependency, RuntimeImage, RuntimeImageCleanupError, RuntimeManifestInfo,
-    UseCaseConflict, UseCaseFitScore, VarlinkInterface,
+    Call_ListLocalRuntimeImages, Call_ListRuntimeImages, Call_ListRuntimeManifests,
+    Call_PruneUnusedRuntimeImages, Call_RemoveRuntimeImage, Call_UnassignUseCase, Call_UpdateModel,
+    Call_UpdateRuntimeImage, CatalogProfileInfo, FitScoreComponents, InstallProgress,
+    InstallStatus, LocalRuntimeImage, OciRuntimeImage, ProfileInfo, RuntimeDependency,
+    RuntimeImage, RuntimeImageCleanupError, RuntimeManifestInfo, UseCaseConflict, UseCaseFitScore,
+    VarlinkInterface,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -144,16 +145,20 @@ impl VarlinkInterface for ModelsHandler {
                     let candidates = guard
                         .runtimes
                         .local_candidates_for_profile(profile, guard.variant);
+                    let installed: Vec<String> = candidates
+                        .iter()
+                        .filter(|candidate| {
+                            crate::container::runtime_image_installed(
+                                &user_store,
+                                &system_store,
+                                &candidate.image_ref,
+                            )
+                        })
+                        .map(|candidate| candidate.variant.as_tag().to_owned())
+                        .collect();
                     ProfileInfo {
-                        runtime_missing: Some(
-                            !candidates.is_empty()
-                                && crate::container::first_installed_candidate(
-                                    &candidates,
-                                    &user_store,
-                                    &system_store,
-                                )
-                                .is_none(),
-                        ),
+                        runtime_missing: (!candidates.is_empty()).then_some(installed.is_empty()),
+                        installed_candidate_variants: Some(installed),
                         can_recover_source: Some(updates.as_ref().is_some_and(|catalog| {
                             !recovery_sources(profile, &catalog.ids, &catalog.runtimes).is_empty()
                         })),
@@ -351,6 +356,20 @@ impl VarlinkInterface for ModelsHandler {
             Ok((images, cache_bytes)) => call.reply(images, Some(cache_bytes)),
             Err(e) => Err(io_err(e)),
         }
+    }
+
+    fn list_local_runtime_images(
+        &self,
+        call: &mut dyn Call_ListLocalRuntimeImages,
+    ) -> varlink::Result<()> {
+        let (user, system) = self.rt.block_on(async {
+            let pool = self.state.2.lock().await;
+            (pool.oci_store.clone(), pool.system_oci_store.clone())
+        });
+        let catalog = self
+            .rt
+            .block_on(async { self.state.0.lock().await.runtimes.clone() });
+        call.reply(local_runtime_images(&user, &system, &catalog).map_err(io_err)?)
     }
 
     fn count_installed_runtime_images(
@@ -1112,6 +1131,23 @@ impl VarlinkInterface for ModelsHandler {
             call.reply()
         })
     }
+
+    fn unassign_use_case(
+        &self,
+        call: &mut dyn Call_UnassignUseCase,
+        use_case: String,
+    ) -> varlink::Result<()> {
+        if !manifests::SUPPORTED_USE_CASES.contains(&use_case.as_str()) {
+            return call.reply_unassignment_failed(use_case, "Unknown task".into());
+        }
+        self.rt.block_on(async {
+            let mut guard = self.state.0.lock().await;
+            if let Err(error) = guard.assignments.unassign(&use_case) {
+                return call.reply_unassignment_failed(use_case, error.to_string());
+            }
+            call.reply()
+        })
+    }
 }
 
 fn fit_level(
@@ -1634,6 +1670,53 @@ fn stored_aileron_runtime_images(store: &Path) -> anyhow::Result<Vec<StoredRunti
     )?);
     dedupe_runtime_images(&mut images);
     Ok(images)
+}
+
+fn local_runtime_images(
+    user: &Path,
+    system: &Path,
+    catalog: &manifests::RuntimeManifestStore,
+) -> std::io::Result<Vec<LocalRuntimeImage>> {
+    let mut images = std::collections::BTreeMap::new();
+    for (store, source) in [(user, "user"), (system, "system")] {
+        for entry in runtime_rootfs_directories(store)? {
+            let key = entry.file_name().to_string_lossy().into_owned();
+            if images.contains_key(&key)
+                || (source == "user" && !crate::container::committed_user_rootfs(user, &key))
+            {
+                continue;
+            }
+            let metadata =
+                read_runtime_rootfs_metadata(store, &key, &entry.path()).unwrap_or_default();
+            let image_ref = metadata.image_ref.unwrap_or_else(|| key.clone());
+            images.insert(
+                key,
+                LocalRuntimeImage {
+                    runtime_id: metadata.runtime_id.unwrap_or_default(),
+                    variant: metadata
+                        .variant
+                        .or_else(|| image_ref_variant(&image_ref))
+                        .unwrap_or_default(),
+                    image_ref,
+                    source: source.into(),
+                },
+            );
+        }
+    }
+    for runtime in catalog.all() {
+        for image in catalog.images_for(&runtime.runtime_id) {
+            for reference in std::iter::once(image.image_ref.as_str())
+                .chain(manifests::legacy_tag(&image.image_ref, &image.variant))
+            {
+                if let Some(local) = images.get_mut(&crate::container::store_key(reference)) {
+                    local.runtime_id.clone_from(&runtime.runtime_id);
+                    local.variant.clone_from(&image.variant);
+                    local.image_ref = reference.to_owned();
+                }
+            }
+        }
+    }
+    Ok(images.into_values().collect())
 }
 
 fn count_installed_runtime_images(user: &Path, system: &Path) -> std::io::Result<i64> {
@@ -5470,6 +5553,56 @@ mod tests {
     use super::*;
     use hegel::TestCase;
     use hegel::generators as gs;
+
+    #[test]
+    fn packaged_image_without_metadata_matches_the_catalog_store_key() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("system");
+        std::fs::create_dir_all(system.join("rootfs/example_llama_cpu")).unwrap();
+        std::fs::create_dir(root.path().join("runtimes")).unwrap();
+        std::fs::write(
+            root.path().join("runtimes/llama-cpp.json"),
+            r#"{"runtime_id":"llama-cpp","images":{"cpu":"example/llama:cpu@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+        )
+        .unwrap();
+        let catalog =
+            manifests::RuntimeManifestStore::load_from_dirs(vec![root.path().to_owned()]).unwrap();
+        let images = local_runtime_images(&root.path().join("user"), &system, &catalog).unwrap();
+        assert_eq!(images[0].runtime_id, "llama-cpp");
+        assert_eq!(images[0].image_ref, "example/llama:cpu");
+        assert_eq!(images[0].variant, "cpu");
+        assert_eq!(images[0].source, "system");
+    }
+
+    #[test]
+    fn local_inventory_skips_pending_activation_until_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let user = root.path().join("user");
+        let system = root.path().join("system");
+        for dir in [
+            system.join("rootfs/cpu"),
+            user.join("rootfs/cpu"),
+            user.join("rootfs/cuda"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let journal = activation_journal(&user, "cuda");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, b"").unwrap();
+        let catalog = manifests::RuntimeManifestStore::default();
+        let images = local_runtime_images(&user, &system, &catalog).unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].source, "user");
+        assert_eq!(images[0].image_ref, "cpu");
+        std::fs::remove_file(journal).unwrap();
+        assert_eq!(
+            local_runtime_images(&user, &system, &catalog)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(system.join("rootfs/cpu").is_dir());
+    }
 
     #[test]
     fn installed_image_count_includes_system_images_once_when_shadowed() {

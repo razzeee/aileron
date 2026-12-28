@@ -4,8 +4,8 @@
 
 **Blocked by:** 08: Compare two boots
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Read local package history within the approved scope without refreshing repositories. Identify changed packages, versions and transaction times where available.
-- [ ] Relate transactions to boot evidence and show uncertainty when clocks or records disagree. Explain how to check a suspected change.
-- [ ] Test relevant and unrelated updates, incomplete transactions, unavailable history and an unsupported system. Never infer causation from timing alone.
+- [x] Read local package history within the approved scope without refreshing repositories. Identify changed packages, versions and transaction times where available.
+- [x] Relate transactions to boot evidence and show uncertainty when clocks or records disagree. Explain how to check a suspected change.
+- [x] Test relevant and unrelated updates, incomplete transactions, unavailable history and an unsupported system. Never infer causation from timing alone.

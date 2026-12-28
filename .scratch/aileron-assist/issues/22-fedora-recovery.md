@@ -4,7 +4,11 @@
 
 **Blocked by:** 02: Terminal consent; 03: Resource installation; 04: Task assignment; 10: Graphics startup; 11: Fedora packages; 12: Atomic deployments; 14: Offline readiness; 15: Model follow-ups; 19: Recovery verification
 
-**Status:** ready-for-agent
+**Status:** verification-pending
+
+- [x] Run the 16 synthetic verifier cases and dry-run capture for both Fedora variants.
+- [ ] Complete the recovery checks below in a Fedora Workstation VM.
+- [ ] Complete the recovery checks below in a Fedora Silverblue VM.
 
 - [ ] Prepare a known working boot and a real CPU-capable model through terminal management. Verify first use and saved authorization in fresh text logins without an active desktop.
 - [ ] Disable internet access and usable GPU acceleration. Reproduce the failure, inspect changes, ask a follow-up and identify the evidence for the suggested recovery step.

@@ -1,0 +1,8 @@
+#!/bin/sh
+printf '   Avail Mounted on\n12345678 /\n'
+case "$FIXTURE" in
+    full) printf '       0 /var\n       0 /home/alice/ghp_ABC123\n' ;;
+    recovered) printf '    8192 /var\n    4096 /srv/data\n' ;;
+    unreadable) printf 'df: /data: Permission denied\n' >&2; exit 1 ;;
+    malformed) printf '       - /data\n' ;;
+esac

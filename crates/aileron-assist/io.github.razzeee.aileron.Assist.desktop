@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Aileron Assist
+Exec=aileron-assist
+Terminal=true
+NoDisplay=true
+Categories=System;

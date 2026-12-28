@@ -1,0 +1,22 @@
+[package]
+name = "aileron-assist"
+default-run = "aileron-assist"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aileron-ipc.workspace = true
+aileron-portal-client = { path = "../aileron-portal-client" }
+aileron-varlink.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+crossterm = { version = "0.29", default-features = false, features = ["events"] }
+regex = "1"
+rustix = { version = "1", features = ["termios"] }
+signal-hook = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+unicode-width = "0.2"

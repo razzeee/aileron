@@ -1,7 +1,7 @@
 """Public D-Bus -> patched frontend -> daemon -> OCI stub.
 
 No installed services, session bus, model downloads or user data are used.
-Run after cargo build -p aileron-daemon -p aileron-runtime.
+Build the binaries listed in tests/portal/README.md first.
 """
 
 import argparse
@@ -91,6 +91,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/debug"))
+    parser.add_argument("--assist-only", action="store_true", help="check stdin analysis through the portal")
+    parser.add_argument("--tasks-only", action="store_true",
+                        help="check aileronctl task assignments and public availability")
     parser.add_argument("--latency-json", type=Path, metavar="FILE",
                         help="only measure cold and warm public streaming requests against the stub")
     parser.add_argument(
@@ -101,6 +104,8 @@ def main():
     parser.add_argument("--systemone", nargs=2, type=Path, metavar=("MODEL_DIR", "ROOTFS"),
                         help="also install and exercise the real CPU classifier using local artifacts")
     args = parser.parse_args()
+    if args.tasks_only and (args.systemone or args.latency_json or args.check_cancellation):
+        parser.error("--tasks-only runs only the task assignment checks")
     if args.latency_json and (args.systemone or args.check_cancellation):
         parser.error("--latency-json runs only the CPU stub benchmark")
     build = args.build_dir.resolve()
@@ -235,6 +240,33 @@ def main():
         )
         (data / "profiles/ci-stub.json").write_text(json.dumps(profile))
         assignments = dict.fromkeys(profile["use_cases"], "ci-stub")
+        if args.assist_only:
+            applications = Path(env["XDG_DATA_HOME"]) / "applications"
+            applications.mkdir(exist_ok=True)
+            shutil.copy(source.parent / "crates/aileron-assist/io.github.razzeee.aileron.Assist.desktop", applications)
+            env["PATH"] = f"{binaries}:{env['PATH']}"
+            del assignments["language.analyze"]
+            partial = runtime_rootfs("aileron_partial_ci")
+            copy_trusted_executable(binaries / "examples/partial_stream", partial, "entrypoint")
+            fixture = dict(profile, profile_id="ci-partial", use_cases=["language.analyze"],
+                           runtime_images=[dict(variant="cpu", image_ref="aileron/partial:ci")])
+            (data / "profiles/ci-partial.json").write_text(json.dumps(fixture))
+            gpu = dict(profile, profile_id="ci-gpu", use_cases=["language.analyze"],
+                       runtime_images=[dict(variant="cuda", image_ref="aileron/gpu:ci")])
+            (data / "profiles/ci-gpu.json").write_text(json.dumps(gpu))
+        if args.tasks_only or args.assist_only:
+            from task_assignments import prepare
+            prepare(env, data, profile)
+        if args.assist_only:
+            manifest = Path(env["AILERON_MANIFEST_DIRS"]) / "runtimes/llama-cpp.json"
+            manifest.write_text(json.dumps({
+                "runtime_id": "llama-cpp", "images": {
+                    "cpu": "aileron/packaged:cpu@sha256:" + "a" * 64,
+                    "cuda": "aileron/packaged:cuda",
+                },
+            }))
+            packaged = Path(env["AILERON_SYSTEM_DATA_DIR"]) / "oci/rootfs/aileron_packaged_cpu"
+            shutil.copytree(rootfs, packaged)
         if args.systemone:
             model_dir, classifier_rootfs = [path.resolve(strict=True) for path in args.systemone]
             assert (model_dir / "model.gguf").is_file() and (classifier_rootfs / "entrypoint").is_file()
@@ -247,7 +279,7 @@ def main():
             weights.mkdir(parents=True)
             shutil.copyfile(model_dir / "model.gguf", weights / "model.gguf")
             (rootfs.parent / "localhost_systemone_cpu").symlink_to(classifier_rootfs)
-        elif not args.latency_json:
+        elif not args.latency_json and not args.tasks_only:
             def get_info_response(interfaces):
                 reply = json.dumps({"parameters": {
                     "vendor": "Test",
@@ -293,10 +325,34 @@ def main():
         (data / "permissions.json").write_text(
             json.dumps(
                 {
-                    f"{app_id}/language.generate": {"allowed": False, "last_used": None},
+                    f"{app_id}/language.generate": {"allowed": args.tasks_only, "last_used": None},
                 }
             )
         )
+        terminal_id = "org.aileron.TerminalTest"
+        probe = binaries / "examples/terminal_consent"
+        applications = Path(env["XDG_DATA_HOME"]) / "applications"
+        applications.mkdir(exist_ok=True)
+        (applications / f"{terminal_id}.desktop").write_text(
+            f"[Desktop Entry]\nType=Application\nName=Stack Test\nExec={probe}\n"
+        )
+
+        def permission(action, expected, target=app_id):
+            result = subprocess.run(
+                [binaries / "aileronctl", "permissions", action, target, "language.generate"],
+                env=env, timeout=10, text=True, stdout=subprocess.PIPE, check=True,
+            )
+            assert result.stdout.splitlines()[0] == f"{target} language.generate {expected}", result
+
+        def check_consent(allowed):
+            result = subprocess.run([probe], env=env, timeout=15, text=True, capture_output=True)
+            if allowed:
+                assert result.returncode == 0, result
+            else:
+                assert result.returncode == 1, result
+                assert f"aileronctl permissions show {terminal_id} language.generate" in result.stderr, result
+            wait_for(lambda: management("aileron.Sessions.ListActive")["sessions"] == [])
+
         # No <standard_session_servicedirs/>: even accidental activation stays isolated.
         bus_path = root / "bus"
         config = root / "bus.conf"
@@ -324,6 +380,14 @@ def main():
             frontend = start("frontend", [str(build / "desktop-portal/xdg-desktop-portal")])
             wait_for(lambda: bus.name_has_owner("org.freedesktop.portal.Desktop"))
             interface = xdp.get_portal_iface(bus, "experimental.Language1")
+            if args.assist_only:
+                from analyze import check
+                check(binaries, env, management, wait_for)
+                return
+            if args.tasks_only:
+                from task_assignments import check
+                check(binaries, env, interface, data)
+                return
 
             def create_session(connection, token, portal="experimental.Language1", task=use_case):
                 return xdp.Request(
@@ -359,6 +423,17 @@ def main():
                 session.session_interface.Close(timeout=5)
                 args.latency_json.write_text(json.dumps(samples) + "\n")
                 return
+            permission("show", "unset", terminal_id)
+            check_consent(False)
+            permission("show", "unset", terminal_id)
+            permission("revoke", "denied", terminal_id)
+            check_consent(False)
+            permission("grant", "allowed", terminal_id)
+            check_consent(True)
+            permission("show", "allowed", terminal_id)
+            check_consent(True)
+            print("PASS: terminal consent persists for the registered host app only")
+
             for task in [*generation_tasks, "language.classify"]:
                 denied = create_session(bus, task.replace(".", "_"), task=task)
                 assert denied is not None and denied.response == 2, denied
@@ -368,12 +443,8 @@ def main():
                 "PASS: persisted permission denial reaches public D-Bus; no daemon session"
             )
 
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=True,
-            )
+            permission("grant", "allowed")
+
             def classify(token, questions):
                 created = create_session(bus, token, task="language.classify")
                 assert created.response == 0, created
@@ -878,12 +949,7 @@ def main():
                     xdp.wait_for(lambda: len(accepted) == len(pending) or errors)
                     assert not errors and accepted[-1] == request.handle
                 xdp.wait_for(lambda: runtime_has_input(pid))
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=False,
-            )
+            permission("revoke", "denied")
             if args.check_cancellation:
                 exited = select.poll()
                 exited.register(revoke_fd, select.POLLIN)
@@ -914,12 +980,7 @@ def main():
                 for events in [tokens, *guided_events.values()]:
                     assert not any(str(event[0]) == request.handle for event in events)
 
-            management(
-                "aileron.Permissions.SetAppPermission",
-                app_id=app_id,
-                capability="language.generate",
-                allowed=True,
-            )
+            permission("grant", "allowed")
             for revoked in revoked_sessions:
                 request = xdp.Request(bus, interface)
                 response = request.call(

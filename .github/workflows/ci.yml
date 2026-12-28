@@ -36,14 +36,20 @@ jobs:
       - name: Install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends dbus-daemon libdbus-1-dev pkg-config skopeo
+          sudo apt-get install -y --no-install-recommends dbus-daemon jq libdbus-1-dev pkg-config skopeo
 
       - name: cargo fmt
         run: cargo fmt --all -- --check
 
+      - name: Check standalone headless builds
+        run: |
+          cargo check --locked -p aileron-assist
+          cargo check --locked -p aileron-daemon
+
       - name: cargo check (core crates only)
         run: >
           cargo check --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
@@ -54,6 +60,7 @@ jobs:
       - name: cargo test (core crates only)
         run: >
           cargo test --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
@@ -61,9 +68,15 @@ jobs:
           -p aileron-runtime
           -p aileron-runtime-wire
 
+      - name: Verify the recovery evidence format
+        run: |
+          cargo build --locked -p aileron-assist
+          python3 tests/assist/test_recovery.py
+
       - name: cargo clippy (core crates only)
         run: >
           cargo clippy --locked
+          -p aileron-assist
           -p aileron-portal-client
           -p aileron-varlink
           -p aileron-ipc
@@ -108,9 +121,11 @@ jobs:
             gcc \
             git \
             gtk4-devel \
+            jq \
             libadwaita-devel \
             openssl-devel \
             pkgconf-pkg-config \
+            rpm-build \
             tar \
             xz
 
@@ -131,6 +146,9 @@ jobs:
             target
           key: gtk-fedora-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: gtk-fedora-${{ runner.os }}-
+
+      - name: Check standalone management CLI
+        run: cargo check --locked -p aileronctl
 
       - name: cargo check (all crates)
         run: cargo check --locked --workspace
@@ -155,6 +173,22 @@ jobs:
 
       - name: cargo test (display-independent UI tests)
         run: cargo test --locked -p aileron -p aileronctl -p aileron-demo
+
+      - name: Install and verify the Fedora packages
+        env:
+          RPM_OUTPUT: ${{ runner.temp }}/preview
+        run: |
+          cargo build --locked -p aileronctl -p aileron-daemon -p aileron-assist
+          sh packaging/preview/build-rpm.sh "$GITHUB_RUN_NUMBER" debug
+          bash packaging/preview/check-rpm.sh
+
+      - name: Save the standalone Assist RPM for disposable guests
+        uses: actions/upload-artifact@v7
+        with:
+          name: assist-recovery-x86_64
+          path: ${{ runner.temp }}/preview/rpmbuild/RPMS/x86_64/aileron-assist-*.rpm
+          if-no-files-found: error
+          retention-days: 7
 
   model-portals:
     name: Patched frontend and real stub stack
@@ -200,7 +234,18 @@ jobs:
 
       - &portal-binaries
         name: Build real stack binaries
-        run: cargo build --locked -p aileron-daemon -p aileron-runtime
+        run: |
+          cargo build --locked -p aileron-daemon -p aileron-runtime -p aileronctl -p aileron-assist
+          cargo build --locked -p aileron-runtime --example partial_stream
+          cargo build --locked -p aileron-portal-client --example terminal_consent
+
+      - name: Offline task assignments and public availability
+        run: unshare --net python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --tasks-only
+
+      - name: Analyze stdin through the private portal
+        run: >
+          python3 tests/portal/ci_cgroups.py
+          python3 tests/portal/stack.py "$RUNNER_TEMP/xdp/build" --assist-only
 
       - name: Real portal, daemon and stub lifecycle
         run: >

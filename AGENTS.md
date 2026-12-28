@@ -35,6 +35,10 @@ defines their lookup order and which files belong to the user.
 
 ## Test without replacing the desktop portal
 
+For Assist boot comparisons, recovery, terminal permissions or offline
+inference, use the [recovery acceptance guide](tests/assist/README.md).
+Run destructive recovery checks only in disposable guests.
+
 Run the [portal integration tests](tests/portal/README.md) for changes that
 cross the portal and daemon. They start a private bus and daemon, use temporary
 stores, and run inference with a stub. No model download or service restart

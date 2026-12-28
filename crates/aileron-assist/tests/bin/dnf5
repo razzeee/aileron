@@ -1,0 +1,17 @@
+#!/bin/sh
+printf 'READ dnf5 %s\n' "$*" >> "$READS"
+[ "$*" = "--cacheonly --no-plugins history info --json last-4..last" ] || exit 2
+case "$FIXTURE" in
+    unavailable) exit 1 ;;
+    incomplete)
+        printf '%s\n' '[
+          {"id":41,"start_time":1796250000,"end_time":1796249999,"status":"Ok","packages":[]},
+          {"id":42,"start_time":1796251000,"end_time":0,"status":"Started","packages":[{"nevra":"kernel-7-1.fc45.x86_64","action":"Install"}]}
+        ]'
+        exit 0 ;;
+esac
+printf '%s\n' '[
+  {"id":41,"start_time":1796119100,"end_time":1796119101,"status":"Ok","packages":[{"nevra":"old-1-1.noarch","action":"Install"}]},
+  {"id":42,"start_time":1796250000,"end_time":1796250010,"status":"Ok","description":"private argument","packages":[{"nevra":"gdm-49-2.fc45.x86_64","action":"Upgrade"},{"nevra":"gdm-49-1.fc45.x86_64","action":"Replaced"},{"nevra":"game-1-1.noarch","action":"Install"}]},
+  {"id":43,"start_time":1796292010,"end_time":1796292020,"status":"Ok","packages":[{"nevra":"later-1-1.noarch","action":"Install"}]}
+]'

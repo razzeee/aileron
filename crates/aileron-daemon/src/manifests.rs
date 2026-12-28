@@ -766,25 +766,26 @@ impl RuntimeManifestStore {
     ) -> Vec<RuntimeCandidate> {
         let mut local = Vec::new();
         for candidate in self.candidates_for_profile(profile, detected) {
-            let legacy = candidate.image_ref.split_once('@').and_then(|(name, _)| {
-                let catalog_has_ref = |id: &str| {
-                    self.runtimes
-                        .get(id)?
-                        .images
-                        .get(candidate.variant.as_tag())
-                };
-                let in_catalog = catalog_has_ref(&profile.runtime_id) == Some(&candidate.image_ref)
-                    || (profile.source == "system"
-                        && catalog_has_ref(COMBINED_RUNTIME_ID) == Some(&candidate.image_ref));
-                if !in_catalog {
-                    return None;
-                }
-                let (_, tag) = aileron_varlink::models::image_name_and_tag(name);
-                (tag == Some(candidate.variant.as_tag())).then(|| RuntimeCandidate {
-                    variant: candidate.variant,
-                    image_ref: name.to_owned(),
-                })
-            });
+            let legacy =
+                legacy_tag(&candidate.image_ref, candidate.variant.as_tag()).and_then(|name| {
+                    let catalog_has_ref = |id: &str| {
+                        self.runtimes
+                            .get(id)?
+                            .images
+                            .get(candidate.variant.as_tag())
+                    };
+                    let in_catalog = catalog_has_ref(&profile.runtime_id)
+                        == Some(&candidate.image_ref)
+                        || (profile.source == "system"
+                            && catalog_has_ref(COMBINED_RUNTIME_ID) == Some(&candidate.image_ref));
+                    if !in_catalog {
+                        return None;
+                    }
+                    Some(RuntimeCandidate {
+                        variant: candidate.variant,
+                        image_ref: name.to_owned(),
+                    })
+                });
             local.push(candidate);
             local.extend(legacy);
         }
@@ -2093,6 +2094,12 @@ fn validate_tier(value: &str) -> Result<()> {
         "small" | "balanced" | "large" | "accelerated" => Ok(()),
         other => bail!("unsupported model tier: {other}"),
     }
+}
+
+pub(crate) fn legacy_tag<'a>(reference: &'a str, variant: &str) -> Option<&'a str> {
+    let (name, _) = reference.split_once('@')?;
+    let (_, tag) = aileron_varlink::models::image_name_and_tag(name);
+    (tag == Some(variant)).then_some(name)
 }
 
 fn validate_non_empty(field: &str, value: &str) -> Result<()> {

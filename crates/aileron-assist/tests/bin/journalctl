@@ -1,0 +1,86 @@
+#!/bin/sh
+printf 'READ %s\n' "$*" >> "$READS"
+case "$FIXTURE:$*" in
+    denied:*) printf 'Permission denied\n' >&2; exit 1 ;;
+    graphics-*:*--boot=*)
+        case "$*" in
+            *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*)
+                boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                time=1796119201
+                kernel=6.12 ;;
+            *--boot=dddddddddddddddddddddddddddddddd*)
+                boot=dddddddddddddddddddddddddddddddd
+                time=1796378401
+                kernel=6.13 ;;
+            *) exit 1 ;;
+        esac
+        entry() {
+            printf '{"_BOOT_ID":"%s","__REALTIME_TIMESTAMP":"%s000000","MESSAGE":"%s"%s}\n' "$boot" "$time" "$1" "$2"
+        }
+        case "$*" in
+            *'--grep=^Linux version '*) entry "Linux version $kernel" ;;
+            *UNIT=gdm.service*)
+                if [ "$kernel" = 6.12 ] || [ "$FIXTURE" = graphics-started ]; then
+                    entry "Started gdm.service - GNOME Display Manager."
+                elif [ "$FIXTURE" = graphics-desktop ]; then
+                    time=1796378403
+                    entry "Failed to start gdm.service" ',"_PID":"1","MESSAGE_ID":"be02cf6855d2428ba40df7e9d022f03d","UNIT":"gdm.service"'
+                fi ;;
+            *SYSLOG_IDENTIFIER=modprobe*)
+                if [ "$kernel" = 6.12 ] || [ "$FIXTURE" = graphics-desktop ] || [ "$FIXTURE" = graphics-started ]; then
+                    entry "[drm] Initialized nvidia-drm 0.0.0 for 0000:01:00.0 on minor 1"
+                elif [ "$FIXTURE" = graphics-missing ]; then
+                    entry "modprobe: FATAL: Module nvidia not found in directory /lib/modules/6.13"
+                elif [ "$FIXTURE" = graphics-rejected ]; then
+                    entry "modprobe: ERROR: could not insert 'nvidia': Key was rejected by service"
+                fi ;;
+            *) exit 1 ;;
+        esac
+        exit 0 ;;
+esac
+case "$*" in
+    *--boot=dddddddddddddddddddddddddddddddd*_SYSTEMD_UNIT=ostree-prepare-root.service*)
+        printf '%s\n' '{"_BOOT_ID":"dddddddddddddddddddddddddddddddd","__REALTIME_TIMESTAMP":"1796378400000000","MESSAGE":"Resolved OSTree target to: /sysroot/ostree/deploy/fedora/deploy/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.0"}'
+        exit 0 ;;
+    *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*_SYSTEMD_UNIT=ostree-prepare-root.service*)
+        printf '%s\n' '{"_BOOT_ID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","__REALTIME_TIMESTAMP":"1796119200000000","MESSAGE":"Resolved OSTree target to: /sysroot/ostree/deploy/fedora/deploy/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc.1"}'
+        exit 0 ;;
+    *--list-boots*)
+        printf 'IDX BOOT ID                          FIRST ENTRY                 LAST ENTRY\n'
+        if [ "$FIXTURE" != volatile ]; then
+            printf '%s\n' \
+                '-3 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa Tue 2026-12-01 10:00:00 UTC Tue 2026-12-01 11:00:00 UTC' \
+                '-2 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb Wed 2026-12-02 10:00:00 UTC Wed 2026-12-02 11:00:00 UTC' \
+                '-1 cccccccccccccccccccccccccccccccc Thu 2026-12-03 10:00:00 UTC Thu 2026-12-03 11:00:00 UTC'
+        fi
+        printf ' 0 dddddddddddddddddddddddddddddddd Fri 2026-12-04 10:00:00 UTC Fri 2026-12-04 11:00:00 UTC\n'
+        exit 0 ;;
+    *--boot=dddddddddddddddddddddddddddddddd*)
+        if [ "$FIXTURE" = partial ]; then
+            i=0
+            while [ "$i" -lt 20 ]; do
+                printf '%s\n' '{"_BOOT_ID":"dddddddddddddddddddddddddddddddd","__REALTIME_TIMESTAMP":"1796378401000000","MESSAGE":"firmware error","PRIORITY":"3"}'
+                i=$((i + 1))
+            done
+            exit 0
+        fi
+        printf '%s\n' '{"_BOOT_ID":"dddddddddddddddddddddddddddddddd","__REALTIME_TIMESTAMP":"1796378401000000","MESSAGE":"firmware error","PRIORITY":"3"}'
+        exit 0 ;;
+    *--boot=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb*)
+        if [ "$FIXTURE" = desktop ]; then
+            printf '%s\n' '{"_BOOT_ID":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","__REALTIME_TIMESTAMP":"1796205601000000","MESSAGE":"Failed again","_PID":"1","MESSAGE_ID":"d9b373ed55a64feb8242e02dbe79a49c","UNIT":"gdm.service"}'
+            exit 0
+        fi
+        printf 'Permission denied\n' >&2
+        exit 1 ;;
+    *--boot=cccccccccccccccccccccccccccccccc*)
+        printf '%s\n' \
+          '{"_BOOT_ID":"cccccccccccccccccccccccccccccccc","__REALTIME_TIMESTAMP":"1796292001000000","MESSAGE":"driver error password=hunter2 /home/alice ghp_ABC123","PRIORITY":"3"}' \
+          '{"_BOOT_ID":"cccccccccccccccccccccccccccccccc","__REALTIME_TIMESTAMP":"1796292002000000","MESSAGE":"Failed to start login","_PID":"1","MESSAGE_ID":"be02cf6855d2428ba40df7e9d022f03d","UNIT":"gdm.service"}'
+        exit 0 ;;
+    *--boot=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa*)
+        printf '%s\n' '{"_BOOT_ID":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","__REALTIME_TIMESTAMP":"1796119201000000","MESSAGE":"unrelated error","PRIORITY":"3"}'
+        exit 0 ;;
+esac
+printf 'Dec 01 10:00:00 host gdm: \033[31mStartup failed\033[0m\n'
+printf 'Dec 01 10:01:00 laptop gdm: Permission denied /home/alice token=secret123 alice@example.org 192.0.2.1 Authorization: Bearer abcdef\n'

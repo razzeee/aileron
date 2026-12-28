@@ -1,0 +1,22 @@
+#!/bin/sh
+printf 'RPM %s\n' "$*" >> "$READS"
+[ "$*" = "status --json" ] || exit 1
+case "$FIXTURE" in
+    unrelated)
+        printf '%s\n' '{"deployments":[
+          {"osname":"fedora","version":"44.2","checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","serial":0,"booted":true},
+          {"osname":"other","version":"44.1","checksum":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","serial":1},
+          {"osname":"fedora","version":"44.3","checksum":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serial":0,"staged":true}
+        ]}' ;;
+    deployments|atomic)
+        printf '%s\n' '{"deployments":[
+          {"osname":"fedora","version":"44.2","checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","serial":0,"booted":true},
+          {"osname":"fedora","version":"44.1","checksum":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","serial":1}
+        ]}' ;;
+    pending)
+        printf '%s\n' '{"deployments":[
+          {"osname":"fedora","version":"44.3","checksum":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","serial":0,"staged":true},
+          {"osname":"fedora","version":"44.2","checksum":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","serial":0,"booted":true}
+        ]}' ;;
+    *) exit 1 ;;
+esac

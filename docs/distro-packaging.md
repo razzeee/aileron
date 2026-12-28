@@ -11,6 +11,8 @@ Package these binaries from the Rust workspace:
 | `aileron-daemon` | User service, Varlink API, model/runtime manager, OCI bundle launcher |
 | `aileron` | GTK/libadwaita management UI |
 | `aileronctl` | Command-line diagnostics for the daemon and portal |
+| `aileron-assist` | Terminal diagnostics and recovery guidance |
+| `aileron-assist-journal` | Restricted journal reader launched through pkexec |
 | `aileron-demo` | Optional demo app |
 
 On headless or minimal systems, you can ship the daemon and portal without
@@ -75,6 +77,9 @@ Suggested install locations:
 | Source | Destination |
 |---|---|
 | `target/release/aileron-daemon` | `/usr/bin/aileron-daemon` |
+| `target/release/aileron-assist` | `/usr/bin/aileron-assist` |
+| `target/release/aileron-assist-journal` | `/usr/libexec/aileron-assist-journal` as root:root, mode 0755 |
+| `crates/aileron-assist/io.github.razzeee.aileron.Assist.desktop` | `/usr/share/applications/io.github.razzeee.aileron.Assist.desktop` |
 | `target/release/aileron` | `/usr/bin/aileron` |
 | `target/release/aileronctl` | `/usr/bin/aileronctl` |
 | `target/release/aileron-demo` | `/usr/bin/aileron-demo` |
@@ -119,7 +124,8 @@ Recommended package split:
 
 | Package | Contents | Notes |
 |---|---|---|
-| `aileron-daemon` | daemon binary, user service, Varlink support files | Depends on `skopeo` and `crun` |
+| `aileron-daemon` | daemon binary, aileronctl, user service, Varlink support files | Depends on `skopeo` and `crun` |
+| `aileron-assist` | terminal app, desktop identity and journal helper | Requires systemd and pkexec. The daemon is optional. |
 | `aileron` | management UI, launcher, icon and AppStream metainfo | Uses `aileron-daemon`; optional on minimal/headless systems |
 | `aileron-demo` | demo, launcher, icons and AppStream metainfo | Uses the model portals; optional |
 | `aileron-manifests` | runtime manifests under `/usr/share/aileron/manifests/runtimes/` | Recommended default catalog package |
@@ -350,6 +356,12 @@ System manifests are discovered from `/usr/share/aileron/manifests` and `/etc/ai
 ## Services
 
 Enable `aileron-daemon.service` according to distribution policy.
+
+In a text login with a user bus, check `systemctl --user status aileron-daemon.service xdg-desktop-portal.service`.
+If the installed portal supports and enables Language1 as described above, start
+the services with `systemctl --user start aileron-daemon.service xdg-desktop-portal.service`.
+Run `aileronctl doctor` and `aileron-assist prepare --test-cpu` as the same user.
+If the portal requires a graphical session, use `aileron-assist --no-ai`.
 
 The daemon listens on `$XDG_RUNTIME_DIR/aileron.socket`. The portal service connects to that socket and serves the public model interfaces over D-Bus.
 

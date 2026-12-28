@@ -14,6 +14,7 @@ type ProfileInfo (
     # these from runtime manifests; imported profiles carry their own refs.
     runtime_images: []RuntimeImage,
     runtime_missing: ?bool,
+    installed_candidate_variants: ?[]string,
     use_cases: []string,
     specializations: ?[]string,
     assigned_use_cases: []string,
@@ -112,6 +113,15 @@ method ListRuntimeManifests() -> (runtimes: []RuntimeManifestInfo)
 
 method CountInstalledRuntimeImages() -> (count: int)
 
+type LocalRuntimeImage (
+    runtime_id: string,
+    variant: string,
+    image_ref: string,
+    source: string
+)
+
+method ListLocalRuntimeImages() -> (images: []LocalRuntimeImage)
+
 method ListRuntimeImages() -> (images: []OciRuntimeImage, cache_bytes: ?int)
 
 method RefreshRuntimeUpdates() -> ()
@@ -202,11 +212,13 @@ method DeleteProfile(profile_id: string, force: bool) -> (cleanup_error: ?string
 # The profile must list the token in ProfileInfo.use_cases.
 # Only one profile may be assigned per use-case at a time; replaces any existing assignment.
 method AssignUseCase(profile_id: string, use_case: string) -> ()
+method UnassignUseCase(use_case: string) -> ()
 
 error ProfileNotFound(profile_id: string)
 error ProfileInUse(profile_id: string)
 error ProfileRemovalFailed(profile_id: string, reason: string)
 error AssignmentFailed(profile_id: string, use_case: string, reason: string)
+error UnassignmentFailed(use_case: string, reason: string)
 error InstallFailed(profile_id: string, reason: string)
 error RuntimeImageRemovalFailed(image_id: string, reason: string)
 error UnsupportedUseCase(profile_id: string, use_case: string)

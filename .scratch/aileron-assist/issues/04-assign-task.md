@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Show the active assignment and let the user select a compatible installed profile through the daemon. Do not trigger installation or change application consent.
-- [ ] Reject unknown or incompatible selections without losing the previous assignment. Support restoring the previous state, including an unassigned task.
-- [ ] Test with preinstalled user and distribution profiles, with the manager closed and network disabled. Verify the selection from another invocation and check public task availability.
+- [x] Show the active assignment and let the user select a compatible installed profile through the daemon. Do not trigger installation or change application consent.
+- [x] Reject unknown or incompatible selections without losing the previous assignment. Support restoring the previous state, including an unassigned task.
+- [x] Test with preinstalled user and distribution profiles, with the manager closed and network disabled. Verify the selection from another invocation and check public task availability.

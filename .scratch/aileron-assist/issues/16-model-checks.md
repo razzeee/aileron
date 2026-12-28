@@ -4,9 +4,9 @@
 
 **Blocked by:** 15: Ask follow-up questions about approved evidence
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Validate each tool name, arguments, target and scope. Reject unknown operations, arbitrary commands and attempts to expand access through log content.
-- [ ] Apply category consent and any separate privileged authorization. Return the approved result, refusal or failure with its matching call identifier.
-- [ ] Accept an answer without tool calls. If guided requests fail, preserve manual checks and text assistance where permitted. Never bypass denial.
-- [ ] Test approved, refused, malformed and repeated calls, a normal answer without a call and cancellation during a follow-up. Bound automatic retries.
+- [x] Validate each tool name, arguments, target and scope. Reject unknown operations, arbitrary commands and attempts to expand access through log content.
+- [x] Apply category consent and any separate privileged authorization. Return the approved result, refusal or failure with its matching call identifier.
+- [x] Accept an answer without tool calls. If guided requests fail, preserve manual checks and text assistance where permitted. Never bypass denial.
+- [x] Test approved, refused, malformed and repeated calls, a normal answer without a call and cancellation during a follow-up. Bound automatic retries.

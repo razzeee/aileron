@@ -442,6 +442,7 @@ mod tests {
             can_check_updates: None,
             can_recover_source: None,
             runtime_missing: None,
+            installed_candidate_variants: None,
             profile_id: "profile".to_string(),
             model_id: "model".to_string(),
             runtime_id: "runtime".to_string(),
