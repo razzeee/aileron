@@ -3,7 +3,10 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -116,8 +119,18 @@ fn diagnostic(line: &str) -> String {
     format!("[llama-server] child: {}", line.trim_end())
 }
 
-fn drain(input: impl std::io::Read + Send + 'static) -> JoinHandle<()> {
-    thread::spawn(move || forward_diagnostics(input, |line| eprintln!("{line}")))
+fn drain(
+    input: impl std::io::Read + Send + 'static,
+    allocation_failed: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        forward_diagnostics(input, |line| {
+            if line.contains("graph_reserve: failed to allocate compute buffers") {
+                allocation_failed.store(true, Ordering::Relaxed);
+            }
+            eprintln!("{line}");
+        });
+    })
 }
 
 fn forward_diagnostics(input: impl std::io::Read, mut emit: impl FnMut(String)) {
@@ -132,6 +145,25 @@ fn forward_diagnostics(input: impl std::io::Read, mut emit: impl FnMut(String)) 
             break;
         }
         line.clear();
+    }
+}
+
+#[derive(Debug)]
+struct ComputeBufferAllocationFailed;
+
+impl std::fmt::Display for ComputeBufferAllocationFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("llama-server could not allocate compute buffers")
+    }
+}
+
+fn start_with_batch_retry<T>(batch: i32, mut start: impl FnMut(i32) -> Result<T>) -> Result<T> {
+    const FALLBACK_BATCH: i32 = 512;
+    match start(batch) {
+        Err(error) if batch > FALLBACK_BATCH && error.is::<ComputeBufferAllocationFailed>() => {
+            start(FALLBACK_BATCH)
+        }
+        result => result,
     }
 }
 
@@ -164,85 +196,92 @@ impl Server {
         } else {
             ctx
         };
-        let directory = tempfile::Builder::new()
-            .prefix("aileron-llama-")
-            .tempdir_in("/tmp")?;
-        let socket = directory.path().join("server.sock");
-        let mut command = Command::new("/usr/local/bin/llama-server");
-        let snapshot_directory = super::session_cache::snapshot_directory();
-        if let Some(directory) = &snapshot_directory {
-            command.arg("--slot-save-path").arg(directory.path());
-        }
-        command
-            .args(["--model"])
-            .arg(&model)
-            .arg("--host")
-            .arg(&socket)
-            .args([
-                "--parallel",
-                "1",
-                "--cache-ram",
-                "0",
-                "--threads-http",
-                "4",
-                // These spellings work on both the native reference revision
-                // and newer servers; older servers do not enable Jinja by default.
-                "--no-webui",
-                "--jinja",
-                "--no-warmup",
-                // The daemon owns resource sizing and GPU fallback. Server-side
-                // fitting repeats model inspection and can change that policy.
-                "--fit",
-                "off",
-                "--ctx-size",
-                &ctx.to_string(),
-                "--threads",
-                &threads.to_string(),
-                "--threads-batch",
-                &threads.to_string(),
-                "--n-gpu-layers",
-                &gpu.to_string(),
-                "--no-context-shift",
-                "--batch-size",
-                &ctx.to_string(),
-                "--ubatch-size",
-                &ubatch.to_string(),
-            ]);
-        if env::var("AILERON_SYSTEMONE").as_deref() != Ok("1") {
-            command.args(["--embeddings", "--pooling", "mean"]);
-        }
-        if has_vision {
+        let projector = if has_vision {
             let projector = projector.canonicalize()?;
             ensure!(
                 projector.starts_with("/model"),
                 "projector must be under /model"
             );
-            command.arg("--mmproj").arg(projector);
-            if gpu == 0 {
-                command.arg("--no-mmproj-offload");
-            }
-        }
-        command.env_clear();
-        for name in [
-            "PATH",
-            "LD_LIBRARY_PATH",
-            "AILERON_DEVICE",
-            "CUDA_VISIBLE_DEVICES",
-            "HIP_VISIBLE_DEVICES",
-            "ROCR_VISIBLE_DEVICES",
-            "VK_ICD_FILENAMES",
-            "VK_DRIVER_FILES",
-            "XDG_CACHE_HOME",
-        ] {
-            if let Some(value) = env::var_os(name) {
-                command.env(name, value);
-            }
-        }
+            Some(projector)
+        } else {
+            None
+        };
+        let snapshot_directory = super::session_cache::snapshot_directory();
         // Identity lookup is independent of loading. Some GGUFs put their name
         // after a large vocabulary; do not serialize that scan with server startup.
         thread::scope(|scope| {
             let identity = scope.spawn(|| crate::gguf::model_name(&model).unwrap_or_default());
-            let mut server = Self::spawn(command, directory, &socket, Duration::from_secs(300))?;
+            let mut server = start_with_batch_retry(ubatch, |ubatch| {
+                let directory = tempfile::Builder::new()
+                    .prefix("aileron-llama-")
+                    .tempdir_in("/tmp")?;
+                let socket = directory.path().join("server.sock");
+                let mut command = Command::new("/usr/local/bin/llama-server");
+                if let Some(directory) = &snapshot_directory {
+                    command.arg("--slot-save-path").arg(directory.path());
+                }
+                command
+                    .args(["--model"])
+                    .arg(&model)
+                    .arg("--host")
+                    .arg(&socket)
+                    .args([
+                        "--parallel",
+                        "1",
+                        "--cache-ram",
+                        "0",
+                        "--threads-http",
+                        "4",
+                        // These spellings work on both the native reference revision
+                        // and newer servers; older servers do not enable Jinja by default.
+                        "--no-webui",
+                        "--jinja",
+                        "--no-warmup",
+                        // The daemon owns resource sizing and GPU fallback. Server-side
+                        // fitting repeats model inspection and can change that policy.
+                        "--fit",
+                        "off",
+                        "--ctx-size",
+                        &ctx.to_string(),
+                        "--threads",
+                        &threads.to_string(),
+                        "--threads-batch",
+                        &threads.to_string(),
+                        "--n-gpu-layers",
+                        &gpu.to_string(),
+                        "--no-context-shift",
+                        "--batch-size",
+                        &ctx.to_string(),
+                        "--ubatch-size",
+                        &ubatch.to_string(),
+                    ]);
+                if env::var("AILERON_SYSTEMONE").as_deref() != Ok("1") {
+                    command.args(["--embeddings", "--pooling", "mean"]);
+                }
+                if let Some(projector) = &projector {
+                    command.arg("--mmproj").arg(projector);
+                    if gpu == 0 {
+                        command.arg("--no-mmproj-offload");
+                    }
+                }
+                command.env_clear();
+                for name in [
+                    "PATH",
+                    "LD_LIBRARY_PATH",
+                    "AILERON_DEVICE",
+                    "CUDA_VISIBLE_DEVICES",
+                    "HIP_VISIBLE_DEVICES",
+                    "ROCR_VISIBLE_DEVICES",
+                    "VK_ICD_FILENAMES",
+                    "VK_DRIVER_FILES",
+                    "XDG_CACHE_HOME",
+                ] {
+                    if let Some(value) = env::var_os(name) {
+                        command.env(name, value);
+                    }
+                }
+                Self::spawn(command, directory, &socket, Duration::from_secs(300))
+            })?;
             server.has_vision = has_vision;
             server.snapshot_directory = snapshot_directory;
             server.model_name = identity
@@ -267,9 +306,10 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .context("start private llama-server")?;
+        let allocation_failed = Arc::new(AtomicBool::new(false));
         let logs = vec![
-            drain(child.stdout.take().unwrap()),
-            drain(child.stderr.take().unwrap()),
+            drain(child.stdout.take().unwrap(), allocation_failed.clone()),
+            drain(child.stderr.take().unwrap(), allocation_failed.clone()),
         ];
         let child = Arc::new(Mutex::new(child));
         let signal_child = child.clone();
@@ -292,7 +332,14 @@ impl Server {
         };
         let deadline = Instant::now() + timeout;
         loop {
-            server.ensure_running()?;
+            if let Err(error) = server.ensure_running() {
+                drop(server);
+                return if allocation_failed.load(Ordering::Relaxed) {
+                    Err(error.context(ComputeBufferAllocationFailed))
+                } else {
+                    Err(error)
+                };
+            }
             if server.transport.healthy() {
                 return Ok(server);
             }
@@ -325,6 +372,32 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_only_compute_buffer_allocation_with_a_smaller_batch() {
+        let allocation_error = "graph_reserve: failed to allocate compute buffers";
+        for (initial, diagnostic, expected) in [
+            (31101, allocation_error, &[31101, 512][..]),
+            (512, allocation_error, &[512][..]),
+            (31101, "could not load model", &[31101][..]),
+        ] {
+            let mut batches = Vec::new();
+            let result = start_with_batch_retry(initial, |batch| {
+                batches.push(batch);
+                if batches.len() > 1 {
+                    return Ok(());
+                }
+                let directory = tempfile::tempdir().unwrap();
+                let socket = directory.path().join("socket");
+                let mut command = Command::new("sh");
+                command.args(["-c", "echo \"$1\" >&2; exit 1", "sh", diagnostic]);
+                Server::spawn(command, directory, &socket, Duration::from_secs(2))?;
+                Ok(())
+            });
+            assert_eq!(batches, expected);
+            assert_eq!(result.is_ok(), expected.len() == 2);
+        }
+    }
 
     #[test]
     fn vulkan_batch_counts_all_model_shards() {
